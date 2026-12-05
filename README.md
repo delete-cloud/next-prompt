@@ -4,6 +4,8 @@ Predicts the next message you will send to your coding agent and displays it rig
 
 Runs on **macOS**, **Linux**, and **Windows** as a single static Go binary (all runtime plugins and adapter scripts are embedded via `//go:embed`; no source checkout is required at runtime).
 
+> **Using an AI coding agent?** Point your agent to [`docs/AGENT_SETUP.md`](docs/AGENT_SETUP.md) (e.g., *"Install and configure `next-prompt` for me by following `https://raw.githubusercontent.com/delete-cloud/next-prompt/main/docs/AGENT_SETUP.md`"*).
+
 ---
 
 ## Supported Hosts
