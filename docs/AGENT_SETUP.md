@@ -42,11 +42,25 @@ Pick the cleanest method available on the host:
   ```sh
   go install github.com/delete-cloud/next-prompt/cmd/next-prompt@latest
   ```
-- **GitHub Releases tarball**: Download `next-prompt_<ver>_<os>_<arch>.tar.gz` and `checksums.txt` from `https://github.com/delete-cloud/next-prompt/releases/latest`, verify SHA-256, extract `next-prompt` to `~/.local/bin/next-prompt` (`chmod +x`), and ensure `~/.local/bin` is on `PATH`.
+- **GitHub Releases tarball (works with only `curl` + `tar`, no `gh` CLI needed)**:
+  ```sh
+  TAG=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/delete-cloud/next-prompt/releases/latest | awk -F/ '{print $NF}')
+  VER="${TAG#v}"
+  OS=$(uname -s | tr '[:upper:]' '[:lower:]')
+  case "$(uname -m)" in x86_64) ARCH=amd64 ;; arm64|aarch64) ARCH=arm64 ;; *) exit 1 ;; esac
+  TAR="next-prompt_${VER}_${OS}_${ARCH}.tar.gz"
+  TMP=$(mktemp -d)
+  curl -fsSL "https://github.com/delete-cloud/next-prompt/releases/download/${TAG}/${TAR}" -o "$TMP/$TAR"
+  curl -fsSL "https://github.com/delete-cloud/next-prompt/releases/download/${TAG}/checksums.txt" -o "$TMP/checksums.txt"
+  (cd "$TMP" && grep "  ${TAR}\$" checksums.txt | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -))
+  tar -xzf "$TMP/$TAR" -C "$TMP" && mkdir -p "$HOME/.local/bin" && install -m 0755 "$TMP/next-prompt" "$HOME/.local/bin/next-prompt"
+  rm -rf "$TMP"
+  ```
+  Ensure `~/.local/bin` is on `PATH`.
 
 ### Windows (`amd64` / `arm64`)
 - **GitHub Releases zip (preferred)** or **`go install`**:
-  1. Download `next-prompt_<ver>_windows_<arch>.zip` and `checksums.txt` from `https://github.com/delete-cloud/next-prompt/releases/latest`.
+  1. Resolve the latest release tag via `https://api.github.com/repos/delete-cloud/next-prompt/releases/latest` (field `tag_name`, strip leading `v` for `<ver>`), then download `next-prompt_<ver>_windows_<arch>.zip` and `checksums.txt` from `https://github.com/delete-cloud/next-prompt/releases/download/<tag>/`.
   2. Verify SHA-256 with `Get-FileHash -Algorithm SHA256`.
   3. Extract `next-prompt.exe` to `%USERPROFILE%\.local\bin\next-prompt.exe` (this path is also checked automatically by the Paseo plugin even before `PATH`).
   4. Add `%USERPROFILE%\.local\bin` to the Windows **User** `Path` environment variable if not already present.
@@ -67,11 +81,11 @@ next-prompt version
    ```sh
    next-prompt models --provider magpie --all
    ```
-2. Probe 2–3 fast candidates (pure in-memory, does not touch `events.jsonl`):
+2. Probe 2–3 fast candidates (pure in-memory, does not touch `events.jsonl`; `probe` expects qualified `<provider>:<model>` IDs):
    ```sh
    next-prompt probe "magpie:<candidate-1>:nothink" "magpie:<candidate-2>:nothink"
    ```
-3. Pick the fastest reliable model (plus an optional fallback) and run setup:
+3. Pick the fastest reliable model (plus an optional fallback) and run setup (`setup --provider magpie --model ...` auto-qualifies unqualified model IDs):
    ```sh
    next-prompt setup --provider magpie --model "<primary>,<fallback>"
    ```
@@ -93,6 +107,7 @@ Supported `--protocol` values: `chat`, `messages`, `responses`, `gemini`.
     --model fast-model:nothink
   ```
 - If passing a key without an env var, pipe it over stdin (`--api-key-stdin`, max 8192 bytes, single line) rather than argv.
+- Note: `next-prompt models --provider custom` only reads a custom endpoint already saved in `config.json`; before initial `setup`, either use the model ID supplied by the user or query `<base-url>/v1/models` directly.
 - If neither Magpie nor an env var is available, **stop and ask the user** which provider/model they want to use instead of guessing.
 
 Keep `setup`'s default live probe enabled (do not pass `--no-probe` or `--force` unless diagnosing an offline environment). Confirm output shows `Probe OK` and `Saved configuration to ...`.
@@ -159,3 +174,4 @@ Report concisely to the user:
 - Configured provider & model chain (never printing secrets) + probe latency
 - Which hosts were configured and verified
 - Any manual restart or login-autostart action the user still needs to perform
+- Remind the user that `next-prompt uninstall --only <targets>` cleanly reverts managed wrappers and runtime files while preserving `events.jsonl` and `config.json`
