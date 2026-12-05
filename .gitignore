@@ -1,0 +1,28 @@
+# This directory is also next-prompt's data directory (event log, style samples, settings, backups).
+# Ignore everything, then list the code. Nothing else belongs in the repository.
+/*
+!/.gitignore
+!/.github/
+!/.goreleaser.yaml
+!/LICENSE
+!/README.md
+!/next_prompt.py
+!/bin/
+!/tests/
+!/t3-adapter/
+!/raycast/
+!/paseo-plugin/
+!/docs/
+!/go.mod
+!/go.sum
+!/assets.go
+!/cmd/
+!/internal/
+/bin/next-prompt
+
+__pycache__/
+*.log
+paseo-plugin/node_modules/
+# Runtime assets `next-prompt install` materializes, and T3 Code hook state, when this checkout is NEXT_PROMPT_HOME.
+/runtime/
+/t3/

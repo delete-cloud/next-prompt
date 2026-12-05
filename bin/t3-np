@@ -1,0 +1,88 @@
+#!/bin/sh
+# A second T3 Code server on this Mac, with the next-prompt suggestion patch loaded (t3-adapter/hook.mjs).
+# It uses the installed desktop app's own server code and its own data directory, so the app bundle and the
+# app's built-in server stay untouched. The desktop app connects to it as an extra environment.
+#
+#   t3-np service     what the LaunchAgent runs: `serve`, restarted when the app is updated
+#   t3-np connect     open a fresh pairing link in the desktop app (valid 15 minutes); --print only shows it
+#   t3-np pair        print pairing details, e.g. for a browser
+#   t3-np status      is it running, and did the patch apply to the current T3 Code build
+#   t3-np <anything>  passed to the t3 CLI for this server's data directory
+APP="${NP_T3_APP:-/Applications/T3 Code (Nightly).app}"
+PORT="${NP_T3_PORT:-3783}"
+# Works from a source checkout (repo/bin/t3-np) and as the copy `next-prompt install` materializes at
+# $NEXT_PROMPT_HOME/runtime/bin/t3-np. Runtime state (hook.log, alerted) lives in the data directory.
+DATA="${NEXT_PROMPT_HOME:-${NP_SHADOW_HOME:-$HOME/.local/share/next-prompt}}"
+case "$0" in
+	*/*) _dir=${0%/*}; SCRIPT_DIR=$(cd "${_dir:-/}" && pwd) ;;
+	*) SCRIPT_DIR=$PWD ;;
+esac
+if [ -f "$SCRIPT_DIR/../t3-adapter/hook.mjs" ]; then
+	HOOK_MJS="$(cd "$SCRIPT_DIR/../t3-adapter" && pwd)/hook.mjs"
+elif [ -f "$DATA/runtime/t3-adapter/hook.mjs" ]; then
+	HOOK_MJS="$DATA/runtime/t3-adapter/hook.mjs"
+else
+	echo "t3-np: t3-adapter/hook.mjs not found next to $SCRIPT_DIR or in $DATA/runtime; run: next-prompt install" >&2
+	exit 1
+fi
+export NEXT_PROMPT_T3_STATE="${NEXT_PROMPT_T3_STATE:-$DATA/t3}"
+LABEL="local.next-prompt.t3"
+export T3CODE_HOME="${NP_T3_HOME:-$HOME/.t3-np}"
+export ELECTRON_RUN_AS_NODE=1
+BIN="$APP/Contents/MacOS/$(basename "$APP" .app)"
+ENTRY="$APP/Contents/Resources/app.asar/apps/server/dist/bin.mjs"
+
+version() { /usr/bin/defaults read "$APP/Contents/Info" CFBundleVersion 2>/dev/null; }
+hook_url() {
+	printf '%s' "$HOOK_MJS" | /usr/bin/sed -e 's/%/%25/g' -e 's/#/%23/g' -e 's/?/%3F/g' -e 's/ /%20/g'
+}
+t3() { "$BIN" --import "file://$(hook_url)" "$ENTRY" "$@"; }
+
+case "${1:-}" in
+service)
+	# launchd starts jobs with a bare PATH; agents (claude, codex, git, ...) are found through the login shell's.
+	login_path=$(/bin/zsh -lic 'printf %s "$PATH"' 2>/dev/null </dev/null)
+	[ -n "$login_path" ] && export PATH="$login_path"
+	while [ -z "$(version)" ]; do sleep 20; done   # the app is being replaced by an update
+	started=$(version)
+	mkdir -p "$T3CODE_HOME"
+	# The app's built-in server has the same machine name; this label tells the two apart in "Run on".
+	default_host=$(/usr/sbin/scutil --get ComputerName 2>/dev/null || /bin/hostname -s 2>/dev/null || echo "Mac")
+	export T3CODE_ENVIRONMENT_LABEL="${NP_T3_LABEL:-$default_host · next-prompt}"
+	cd "$HOME" || exit 1
+	t3 serve --port "$PORT" --host 127.0.0.1 "$HOME" &
+	child=$!
+	trap 'kill "$child" 2>/dev/null; wait "$child"; exit 0' TERM INT HUP
+	# A T3 Code update replaces the files this server is running from: stop, and launchd starts the new build.
+	while kill -0 "$child" 2>/dev/null; do
+		sleep "${NP_T3_POLL:-60}" &
+		wait $!
+		[ "$(version)" = "$started" ] || { kill "$child" 2>/dev/null; break; }
+	done
+	wait "$child"
+	;;
+pair)
+	shift
+	[ $# -gt 0 ] || set -- --label "desktop app"
+	t3 pair --ttl 15m "$@" 2>&1 | /usr/bin/grep -v -E 'node_main|codesign_util'
+	;;
+connect)
+	# Mint a link and hand it to the desktop app, which asks before adding this server as an environment.
+	esc=$(printf '\033')
+	link=$(t3 pair --ttl 15m --label "desktop app" 2>&1 | /usr/bin/sed "s/$esc\[[0-9;]*m//g" | /usr/bin/sed -n 's/^App link: //p')
+	[ -n "$link" ] || { echo "could not mint a pairing link; is the service running? (t3-np status)"; exit 1; }
+	if [ "${2:-}" = "--print" ]; then echo "$link"; else /usr/bin/open "$link"; fi
+	;;
+status)
+	if /bin/launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; then
+		/bin/launchctl print "gui/$(id -u)/$LABEL" | /usr/bin/grep -E '^	(state|pid|last exit code) ='
+	else
+		echo "service not loaded"
+	fi
+	echo "T3 Code build: $(version)   port: $PORT   data: $T3CODE_HOME"
+	echo "patch: $(/usr/bin/tail -1 "$NEXT_PROMPT_T3_STATE/hook.log" 2>/dev/null)"
+	;;
+*)
+	t3 "$@"
+	;;
+esac

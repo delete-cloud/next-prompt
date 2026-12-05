@@ -1,0 +1,19 @@
+#!/bin/sh
+# next-prompt: launcher template for T3 Code's Devin ACP provider.
+np="${NEXT_PROMPT_BIN:-}"
+if [ -z "$np" ]; then
+  case "$0" in
+    */*) dir=${0%/*}; script_dir=$(cd "${dir:-/}" && pwd) ;;
+    *) script_dir=$PWD ;;
+  esac
+  for candidate in "$script_dir/next-prompt" "$(command -v next-prompt 2>/dev/null)" \
+      /opt/homebrew/bin/next-prompt /usr/local/bin/next-prompt "$HOME/.local/bin/next-prompt" "$HOME/go/bin/next-prompt"; do
+    if [ -n "$candidate" ] && [ -f "$candidate" ] && [ -x "$candidate" ]; then np=$candidate; break; fi
+  done
+fi
+if [ -z "$np" ]; then
+  echo "t3-devin: next-prompt binary not found in PATH or standard install locations; install next-prompt or set NEXT_PROMPT_BIN" >&2
+  exit 127
+fi
+exec "$np" acp-shim --source devin \
+  --real "$HOME/.local/bin/devin:/opt/homebrew/bin/devin" -- "$@"

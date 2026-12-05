@@ -1,0 +1,114 @@
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { accepted, readTurns, turnEnded, turnStarted } from "./server/turn";
+import { suggestionAccepted, suggestionFeed, type Suggestion } from "./shared/suggestions";
+
+type FeedEvent = { type: "show"; item: Suggestion } | { type: "clear"; agentId: string };
+
+/**
+ * Paseo's adapter for next-prompt. As a source it reports each agent's turn starting and ending to the
+ * core; as an app it shows what the core answers. The suggestion itself is the core's business.
+ */
+export default function contribute(server: PluginServerContext) {
+  const current = new Map<string, Suggestion>();
+  const generation = new Map<string, number>();
+  const startedAt = new Map<string, number>();
+  const inFlight = new Map<string, AbortController>();
+  const listeners = new Set<(event: FeedEvent) => void>();
+
+  // core -> app: its two messages, as this plugin's feed.
+  const show = (item: Suggestion) => {
+    current.set(item.agentId, item);
+    for (const push of listeners) push({ type: "show", item });
+  };
+  const clear = (agentId: string) => {
+    if (!current.delete(agentId)) return;
+    for (const push of listeners) push({ type: "clear", agentId });
+  };
+
+  server.handle(suggestionFeed, (_input, { push, signal }) => {
+    const send = (event: FeedEvent) => void push(event).catch(() => {});
+    void push({ type: "snapshot", items: [...current.values()] }).catch(() => {});
+    listeners.add(send);
+    signal.addEventListener("abort", () => listeners.delete(send), { once: true });
+  });
+
+  // app -> core
+  server.handle(suggestionAccepted, async ({ id }) => {
+    accepted(id);
+    return { ok: true };
+  });
+
+  // Agents Paseo starts would also run next-prompt's own CLI hooks; this plugin reports their turns.
+  server.addHook("agent.open.before", async ({ request }) => ({
+    ...request,
+    env: { ...request.env, NEXT_PROMPT_SHIM: "1" },
+  }));
+
+  const turnOf = (agent: { id: string; cwd: string; provider: string }) => ({
+    source: agent.provider.split("/")[0] || "paseo",
+    sid: agent.id,
+    cwd: agent.cwd,
+    host: { host: "paseo", provider: agent.provider },
+  });
+
+  // source -> core: turn_started. Paseo does not say what was sent; that comes with the turn's end.
+  server.addHook("agent.turn.before", async ({ agent }) => {
+    const now = Date.now() / 1000;
+    inFlight.get(agent.id)?.abort();
+    inFlight.delete(agent.id);
+    generation.set(agent.id, (generation.get(agent.id) ?? 0) + 1);
+    startedAt.set(agent.id, now);
+    clear(agent.id); // the core's answer to turn_started is always `clear`
+    if (!agent.background) turnStarted({ ...turnOf(agent), ts: now });
+  });
+
+  // source -> core: turn_ended, however the turn stopped. The core decides what that deserves.
+  server.addHook("agent.turn.after", async (event, { paseo }) => {
+    const { agent, outcome } = event;
+    if (agent.background) return;
+    const gen = generation.get(agent.id) ?? 0;
+    const page = await paseo.agents
+      .ref(agent.id)
+      .timeline.refetch({ direction: "tail", limit: 4, wholeTurns: true });
+    if ((generation.get(agent.id) ?? 0) !== gen) return;
+    const turn = readTurns(page.entries as never, event.turnId);
+    if (!turn) return; // a newer turn replaced this one; its own start and end are what count
+    inFlight.get(agent.id)?.abort();
+    const controller = new AbortController();
+    inFlight.set(agent.id, controller);
+    let message;
+    try {
+      message = await turnEnded(
+        {
+          ...turnOf(agent),
+          outcome: outcome.kind === "completed" ? "completed" : outcome.kind === "canceled" ? "cancelled" : "failed",
+          reason: outcome.kind === "completed" ? "end_turn" : outcome.kind === "canceled" ? outcome.reason : outcome.error.message,
+          assistant: turn.reply,
+          prompt: turn.prompt,
+          history: turn.history,
+          started_at: startedAt.get(agent.id),
+        },
+        20000,
+        controller.signal,
+      );
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      throw error;
+    } finally {
+      if (inFlight.get(agent.id) === controller) inFlight.delete(agent.id);
+    }
+    if (controller.signal.aborted || (generation.get(agent.id) ?? 0) !== gen) return; // the user already sent something else
+    if (message.type === "suggestion") {
+      console.log(`suggestion for ${agent.id} in ${message.ms ?? "?"}ms via ${message.model_id ?? "?"}`);
+      show({ agentId: agent.id, workspaceId: agent.workspaceId, text: message.text, id: message.id });
+    } else {
+      clear(agent.id);
+    }
+  });
+
+  return () => {
+    for (const controller of inFlight.values()) controller.abort();
+    inFlight.clear();
+    listeners.clear();
+  };
+}

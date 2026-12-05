@@ -1,0 +1,20 @@
+# Next prompt
+
+Suggests the next message you are likely to send to an agent. When a turn ends, a button above that agent's composer shows the suggestion. Press it to put the text in the composer, edit it if you want, and send it yourself. Nothing is ever sent for you.
+
+## How it works
+
+When a turn completes, the daemon side reads that turn and the three before it from the agent's timeline and hands them to the next-prompt predictor on the same machine, which asks a small, fast model for one short line in your own style. The suggestion stays until the next turn starts, so you can put it back after deleting it. Canceled and failed turns, and background agents, get no suggestion.
+
+## Setup
+
+Requires the next-prompt CLI, found in this order: `NEXT_PROMPT_BIN` if set; `next-prompt` in a directory on the daemon's `PATH`; then the standard install locations for the daemon's platform:
+
+- macOS and Linux: `/opt/homebrew/bin/next-prompt`, `/usr/local/bin/next-prompt`, `~/.local/bin/next-prompt` and `~/go/bin/next-prompt`.
+- Windows: `next-prompt.exe` on `PATH` (`;`-separated), then `%USERPROFILE%\.local\bin\next-prompt.exe`, `%USERPROFILE%\go\bin\next-prompt.exe`, `%USERPROFILE%\scoop\shims\next-prompt.exe` and `%LOCALAPPDATA%\next-prompt\next-prompt.exe`.
+
+If none is executable (on Windows, if none is a regular file), the plugin reports `next-prompt binary not found` in the daemon log and shows no suggestions; there is no Python fallback. `NEXT_PROMPT_SCRIPT` (with an optional `NEXT_PROMPT_PYTHON`) still runs an explicit script instead, for tests and legacy setups. `next-prompt install` keeps a copy of this plugin in `$NEXT_PROMPT_HOME/runtime/paseo-plugin` and registers that copy in Paseo's config. The model, its fallbacks and the model endpoint are next-prompt settings.
+
+## Data
+
+The text of the last few turns goes to the model next-prompt is configured to use. Turns, suggestions and accepted suggestions are logged in next-prompt's local event log for its hit-rate report. The plugin sets `NEXT_PROMPT_SHIM=1` in every agent it launches, so next-prompt's own CLI hooks do not record the same turn twice.

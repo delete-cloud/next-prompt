@@ -1,0 +1,174 @@
+# next-prompt 架构与设计说明
+
+本文档面向维护者与协作编码 agent，说明 Go 单二进制架构、「五句话」协议、统一 LLM 与 `setup` 安全边界、过滤与评估逻辑、三平台宿主接入以及测试体系。日常安装与命令速查见 [`README.md`](../README.md)。
+
+---
+
+## 1. 单二进制与运行期资源解耦
+
+核心、CLI、hook 处理、ACP stdio 代理、Claude Code `stream-json` 代理及安装器均编译为单一静态 Go 二进制 `next-prompt`（`cmd/next-prompt/` + `internal/llm/`，支持 `CGO_ENABLED=0` 交叉编译 6 个目标：`darwin`/`linux`/`windows` × `amd64`/`arm64`）。
+
+- **内嵌资源（`assets.go` + `runtime_assets.go`）**：通过 `//go:embed` 将 `paseo-plugin/` 的 6 个运行期文件（`paseo-plugin.json`、`OVERVIEW.md`、`index.client.tsx`、`index.server.ts`、`server/turn.ts`、`shared/suggestions.ts`）、`t3-adapter/{hook.mjs,patch.mjs}` 与 `bin/t3-np` 打入二进制。
+- **运行期释放与清单校验**：`next-prompt install` 在数据目录 `$NEXT_PROMPT_HOME/runtime/` 下生成当前平台对应的 launcher（Unix 为 POSIX `sh` 脚本，Windows 为 `.cmd` 脚本）并解出内置插件/适配器，同时写入带 SHA-256 校验值的 `runtime/.manifest.json`（全程受 `.next-prompt-runtime.lock` 排他锁保护，拒绝写入符号链接目录）。
+- **安全卸载**：`next-prompt uninstall` 仅删除哈希与 `.manifest.json` 匹配的托管文件，保留任何用户自建或手动修改过的文件，以及 `events.jsonl`、`config.json`、`backups/` 等用户数据。
+- **代码目录与数据目录分离**：数据目录默认 `~/.local/share/next-prompt`（Windows 为 `%USERPROFILE%\.local\share\next-prompt`），可通过 `NEXT_PROMPT_HOME` 覆盖。`installExecutablePath()` 会保留 Homebrew 等稳定符号链接路径，避免升级后指向失效的版本化安装目录（如 Cellar / Caskroom）。
+
+---
+
+## 2. 「五句话」协议与核心不变量
+
+核心把接入端拆成两半：**来源（source）** 报告回合生命周期，**应用（app）** 展示/撤销建议并可选回报采纳：
+
+| 方向 | 消息 | 必填字段 | 可选字段 | 核心行为 |
+| :--- | :--- | :--- | :--- | :--- |
+| source → core | `turn_started` | `sid` | `source`、`prompt`、`cwd`、`host`、`ts` | 记录 `kind="prompt"`（无文本时记 `kind="start"`），固定返回 `clear` |
+| source → core | `turn_ended` | `sid`、`outcome`、`assistant` | `source`、`cwd`、`host`、`ts`、`reason`、`history`、`prompt`、`started_at` | 记录 `kind="stop"`（生成 `stop_id`）；按规则决定预测或直接 `clear` |
+| core → app | `suggestion` | `session`、`text`、`id` | `ms`、`model_id` | 展示建议；`id` 即对应的 `stop_id` |
+| core → app | `clear` | `session` | `reason` | 移除该会话当前建议 |
+| app → core | `accepted` | `id` | `via`、`source` | 记录用户将建议填入输入框，按 `stop_id` 去重 |
+
+### 核心不变量
+
+1. **只预测正常结束的回合**：`outcome` 仅接受 `completed` / `cancelled` / `failed`（其余按 `failed` 处理）。非 `completed`、助手回复以错误横幅开头或回复为空时，写入 `skip`、不调用模型并输出 `clear`。
+2. **单会话至多一条有效建议**：新回合开始或任意回合结束都会作废上一条建议，因此即使来源无法上报 `turn_started`（如 AGY），也不会残留过期建议。
+3. **过期保护（stale check）**：模型返回前检查 `events.jsonl` 是否已出现该 `sid` 更新的 `prompt` / `start` / 非 `continuation` `stop`；若已推进则标记 `stale: true` 并改发 `clear`。
+4. **续跑不视为回合结束**：收到 `stop_hook_active` / `stopHookActive` / `continuationActive` 时只记 `skip: "continuation"`，不预测、不清旧建议、不参与配对。
+5. **原子每日上限**：当日预测数达到 `NEXT_PROMPT_DAILY_CAP`（默认 `400`）后不再请求模型，记录 `text: null, filter: "daily_cap"` 并返回 `clear`。
+6. **跨进程协议命令**：外部插件（如 Paseo）直接调用 `next-prompt turn-start`、`next-prompt turn` 与 `next-prompt accepted <id> [--via <name>]`。所有 JSON stdin 读取（`readObject`）及配置解码都会剥离前导 UTF-8 BOM，以兼容 Windows PowerShell 5.1 管道。
+
+---
+
+## 3. 统一 LLM 客户端与 `next-prompt setup`
+
+- **多协议直连（`internal/llm/`）**：支持 4 种协议（`chat`、`messages`、`responses`、`gemini`）与 10 个 provider 标识（`magpie`、`custom`、`openai`、`anthropic`、`deepseek`、`openrouter`、`google`、`moonshot`、`zai`、`ollama`）。模型 ID 采用 `<provider>:<model>[:nothink]` 格式；同时向后兼容遗留裸模型名（依赖 `NEXT_PROMPT_BASE_URL` + `NEXT_PROMPT_TOKEN`）。
+- **持久化配置（`config.json`）**：
+  - `custom` 配置沿用 `config.json["custom"]`（`base_url`、`api_key`、`protocol`、`dual_auth`）。
+  - 其他内置 provider 的持久化覆盖存于 `config.json["providers"][name]`，使 Lody / Paseo 等 GUI 宿主无需依赖登录 shell 环境变量即可调用模型；解码时按目标 provider 隔离读取，避免无关坏字段影响当前 provider。
+- **并发与安全边界（`setup.go` + `store.go` + `platform_*.go`）**：
+  - **无回显与有界读取**：交互式输入密钥使用 `golang.org/x/term.ReadPassword` 关闭终端回显；`--api-key-stdin` 单行有界读取（上限 8192 字节，读到换行即停且拒绝超长截断）。
+  - **防跨源密钥泄露**：`validateBaseURL` 拒绝内嵌 userinfo、query string 与 fragment 且错误消息不回显原始 URL；变更 `base_url` origin 时清除继承的旧密钥、要求显式选择凭据（或 `--clear-api-key`），并拒绝将内置 provider 的环境变量密钥静默发往外部源。
+  - **受保护文件权限**：Unix 以 `0600` 创建配置与备份文件；Windows 在 `CreateFile` 时直接附加受保护的仅当前用户可读 DACL（`SE_DACL_PROTECTED` + 当前用户 SID `GENERIC_ALL`），消除共享数据目录的继承 ACL 窗口。
+  - **锁内合并与 CAS**：`mutateConfig` 在 `.next-prompt-config.lock` 排他锁下重读最新 `config.json`，校验目标 provider 的快照未被并发修改（冲突即报错退出），并仅合并当前 provider，保留其他 provider 的并发变更。
+
+---
+
+## 4. 上下文拼装、口吻样本与过滤
+
+### 4.1 上下文段落（`context.go`）
+
+按顺序拼装（均做头尾截断）：
+- `<earlier_turns>`：最多前 3 轮的 `USER` 与 `AGENT (end of reply)`（来自历史提供者或 `events.jsonl`，不足时回退到 harness transcript）。
+- `<user_message_that_started_this_turn>`：经 `cleanPrompt` 剥离宿主包装标签后的本轮用户输入。
+- `<agent_final_reply>`：agent 本轮最终回复。
+- `<git_status>`：回合 `cwd` 下的 `git status --short --branch`（最多 25 行，3 秒超时）。
+- `<style_samples>`：最多 25 条去重近期短消息（不足时由 `style_seed.json` 补齐）。
+
+### 4.2 输出清洗与过滤（`filter.go` + `wait.go`）
+
+提取最后一个 `<next>...</next>` 内容并剥离成对引号后，依次检查以下过滤规则（命中即抑制展示并记录 `filter`）：
+- `empty` / `truncated` / `no_model` / `daily_cap`
+- `none`（模型显式回复 `NONE` / `nothing` / `no suggestion` / `stay silent` 等）
+- `meta`（整条被括号包裹）
+- `formatting`（含换行、`**` 或以 `#` / `- ` / `* ` 开头）
+- `label`（带 `suggestion:` / `next:` 等前缀）
+- `error_text`（含 `api error` / `prompt is too long` / `request timed out` 等）
+- `too_long`（超过 100 字符或 `words*5 + cjk*2 > 60`）
+- `too_few_words`（无 CJK 字符、少于 2 个英文词、非 `/` 命令且不在 `allowedSingle` 白名单）
+- `multi_sentence` / `question` / `evaluative` / `agent_voice`
+- `empty_wait`（纯等待话术，除非助手最后在发问）
+- `self_action`（用户宣告自己去做的动作，除非助手最后在发问）
+
+---
+
+## 5. 命中率评估与回放
+
+`next-prompt report` 将每条非 `continuation` 的 `stop` 与同会话下一条人工输入配对，分离统计两个指标：
+
+1. **采纳回执（`taken` / `accepted`）**：统计 `kind="accepted"`（目前由 Paseo 与 `next-prompt paste` 上报）及其实际发出后命中情况。
+2. **文本匹配与语义裁判（覆盖全部宿主）**：
+   - 文本匹配（`report.go`）：NFKC 归一化去标点空白后计算 `exact` / `near`（`SequenceMatcher` 比率 `>= 0.7` 或子串规则）/ `miss`，输出 `precision`、覆盖率、`filt-hit` 与 `late`。
+   - 语义裁判（`--judge`，标准 `v2`）：调用裁判模型判定 `SAME` / `PARTIAL` / `DIFFERENT`，结果按模型与版本缓存。
+   - 模型回放（`replay --models a,b`）：按历史回合上下文离线重跑指定模型并可配合 `--judge` 对比。
+
+---
+
+## 6. `NEXT_PROMPT_SHIM=1` 去重机制
+
+同一台机器常同时安装 CLI hooks 与 Lody / Paseo / T3 适配器。去重分两层：
+1. **宿主接管标记**：Go ACP 代理、Claude shim 与 Paseo 插件的 `agent.open.before` 都会向子进程注入 `NEXT_PROMPT_SHIM=1`。`next-prompt hook` 检测到 `NEXT_PROMPT_SHIM`（或旧名 `NP_SHADOW_SHIM`）、`LODY_TITLE_AGENT` 或 `disabled` 标记时立即静默退出；协议命令 `turn-start` / `turn` / `accepted` 不受其影响。
+2. **短窗口内容去重**：针对同时读取多家 hook 文件的 harness（如 Grok），`hook` 在 `dedupe/` 下以 `sha1(sid|event|sha1(content))` 建立排他标记，20 秒内丢弃重复事件。
+
+---
+
+## 7. 跨平台宿主实现细节
+
+### 7.1 平台抽象（`platform_{unix,windows}.go`、`output_{darwin,linux,windows}.go`）
+
+- **文件锁**：Unix 用 `syscall.Flock`，Windows 用 `golang.org/x/sys/windows.LockFileEx`（写日志时使用读写句柄以满足 Windows 强制锁要求）。
+- **后台分离**：Unix 用 `Setsid`，Windows 用 `CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS` + `HideWindow: true`。
+- **可执行检测与透传**：Unix 走 `syscall.Access` 与 `syscall.Exec`；Windows 走 `PATHEXT` 与子进程透传。
+- **Hook 命令格式化**：Windows 下无空格路径直接输出（PowerShell 与 `cmd.exe` 通用），含空格路径对 Claude/Codex 输出 `& '...'` 以兼容 PowerShell。
+- **剪贴板与通知**：macOS 用 `pbcopy` + `System Events` 粘贴与 `terminal-notifier`；Linux 依次尝试 `wl-copy`/`xclip`/`xsel` 与 `notify-send`；Windows 用 Base64 UTF-8 传给 PowerShell `Set-Clipboard`。
+
+### 7.2 Go ACP 代理与 Claude Code Shim（`acp_*.go`、`claude_*.go`）
+
+- **ACP 代理（`next-prompt acp-shim` / `next-prompt np-acp`）**：挟持 `stdin`/`stdout` JSON-RPC 2.0 流；在 `initialize` 协商 `_meta.lody.promptSuggestions: {version: 1}`；按 `session/prompt` 与 `session/update` 跟踪回合（跳过 `subagent` 元数据、遇 `tool_call` 重置片段）；回合结束后异步预测并注入 `_lody/session/prompt_suggestion` 通知。非 ACP 调用（`--version`、`--help`、`--login` 等）、暂停态或嵌套 `NEXT_PROMPT_SHIM=1` 时直接透传。
+- **Claude Code Shim（`next-prompt claude-shim`）**：按 `LODY_DATA_DIR/agent-binaries/claude-code/<ver>/<platform>/metadata.json`（及 `NEXT_PROMPT_CLAUDE_REAL` / `~/.local/bin` 回退）定位真实 `claude(.exe)`；非 `--output-format stream-json` 直接透传；流式模式下拦截 `user`/`assistant`/`result`/`prompt_suggestion`，默认以自建预测替换原生建议并将原生建议记为 `prediction_alt`（可通过 `claude_suggestion: "native"` 切回展示原生）。
+
+### 7.3 Lody 托管 Launcher（`lody_install.go`、`lody_launcher.go`）
+
+- 扫描 `agent-binaries/{devin,antigravity,kimi-code,pi}` 与 `acp-bin`（12 个 binary-only Registry agent，带 `.lody-complete`）。
+- **Unix**：原生二进制写 POSIX shell launcher，JS 入口（`.js`/`.mjs`/`.cjs`）写 Node ESM/CJS launcher，原件硬链接保存为 `.next-prompt-orig`。
+- **Windows**：对 `.exe` 入口复制当前 `next-prompt.exe` 到目标位置，旁边写 `<target>.next-prompt-launcher.json` sidecar（含 `source`、`real`、`always`、`shim_sha256`）。`main()` 启动时先检查自身同路径 sidecar，命中即自派发进入 `acp-shim`。若 Lody 原地修复覆盖了 `.exe`，`shim_sha256` 不匹配会被识别并安全保护新原件，不误覆盖；`uninstall` 幂等还原。
+
+### 7.4 Paseo 插件（`paseo_install.go` + `paseo-plugin/`）
+
+- `next-prompt install` 在排他锁下读取、备份并更新 `~/.paseo/config.json`：写入 `plugins.next-prompt`（首次默认 `enabled: true`，已有受管条目保留其 `enabled` 值，并严格校验归属以免误动非托管条目）。安装器不会擅自修改全局 `pluginsEnabled`；当 Paseo `0.18.1+` 的 `pluginsEnabled` 为 `false` 或缺失时仅打印提示，需用户自行开启并重启 Paseo。
+- `paseo-plugin/server/turn.ts` 按平台规则（含 Windows `;` 分隔与带引号 `PATH`、`next-prompt.exe`、`windowsHide: true`）解析 `next-prompt` 二进制，无 Python 回退。
+
+### 7.5 T3 Code 加载时补丁（macOS Experimental，`t3-adapter/` + `bin/t3-np`）
+
+- 使用已安装 T3 Code 的 Electron 运行时，以 `ELECTRON_RUN_AS_NODE=1` 和 `--import file://<percent-encoded-hook.mjs>` 启动独立服务端（端口 `3783`，`T3CODE_HOME=~/.t3-np`）。
+- `t3-adapter/hook.mjs` 通过 Node `module.registerHooks` 在内存中应用 `patch.mjs`，不改动磁盘上的 `.app` 包；任意匹配点不唯一时安全跳过并记录状态到 `$NEXT_PROMPT_HOME/t3/hook.log`。
+
+#### T3 Code LaunchAgent 模板
+
+路径：`~/Library/LaunchAgents/local.next-prompt.t3.plist`（将 `<HOME>` 替换为实际家目录路径，例如 `/Users/yourname`）：
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.next-prompt.t3</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string><HOME>/.local/share/next-prompt/runtime/bin/t3-np</string>
+    <string>service</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+  <key>Umask</key>
+  <integer>63</integer>
+  <key>StandardOutPath</key>
+  <string><HOME>/.t3-np/service.log</string>
+  <key>StandardErrorPath</key>
+  <string><HOME>/.t3-np/service.log</string>
+</dict>
+</plist>
+```
+
+---
+
+## 8. 测试与发布流水线
+
+- **Unix 全量套件（`sh tests/run.sh`）**：运行 `go vet`、`go test -race ./...`、CLI/ACP/Lody/Standalone/T3/Claude 黑盒脚本以及 Node `test_paseo_turn.mjs` / `test_t3_patch.mjs`。
+- **跨平台纯 Go 黑盒 E2E（`cmd/next-prompt/e2e_blackbox_test.go`）**：零 Python/Node 依赖，通过 `TestMain` fixture 模式与本地 `httptest` 假模型，在 macOS / Linux / Windows 上直接驱动真实 `next-prompt(.exe)` 验证 `hook -> detached worker -> prediction`、`turn/turn-start`、`np-acp` + `runtime/launchers/np-acp(.cmd)`（含双空格路径）、`claude-shim`、Lody 原生包装与还原，以及 `setup --api-key-stdin` 鉴权闭环。
+- **Windows 独立 PowerShell E2E（`.github/scripts/test-windows-e2e.ps1`）**：在 Windows PowerShell 5.1 下验证空格路径安装、hook 管道执行、Paseo 配置与卸载。
+- **CI & 发版（`.github/workflows/{ci,release}.yml` + `.goreleaser.yaml`）**：PR 与 `main` 自动跑 `ubuntu-latest` / `macos-latest` / `windows-latest` + 6 平台交叉编译 + GoReleaser 配置校验；打 `v*` tag 时由 GoReleaser v2 发布 6 平台压缩包、SHA-256 校验和及可选 Homebrew Cask。

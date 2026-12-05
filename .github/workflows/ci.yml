@@ -1,0 +1,122 @@
+name: CI
+
+on:
+  pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-crossbuild:
+    name: Lint, typecheck & cross-build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: paseo-plugin/package-lock.json
+
+      - name: Check POSIX shell syntax
+        run: |
+          sh -n \
+            bin/agy bin/claude-np bin/devin bin/np-acp bin/t3-devin bin/t3-np bin/t3/agy \
+            raycast/paste-next-prompt.sh raycast/templates/paste-next-prompt.sh.in \
+            tests/run.sh
+
+      - name: Typecheck paseo-plugin
+        working-directory: paseo-plugin
+        run: |
+          npm ci
+          npx tsc --noEmit --incremental false
+
+      - name: Cross-compile all release targets (CGO_ENABLED=0)
+        run: |
+          for target in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
+            os=${target%/*}
+            arch=${target#*/}
+            echo "Building $os/$arch..."
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" \
+              go build -ldflags "-s -w -X main.version=ci" -o /dev/null ./cmd/next-prompt
+          done
+
+      - name: Validate .goreleaser.yaml
+        uses: goreleaser/goreleaser-action@v6
+        with:
+          version: '~> v2'
+          args: check
+
+  test-unix:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run full test suite (go vet, go test -race, black-box & standalone E2E)
+        run: sh tests/run.sh
+
+  test-windows:
+    name: Test (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: go vet & go test
+        shell: pwsh
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+
+      - name: Build Windows binary
+        shell: pwsh
+        run: go build -o next-prompt.exe ./cmd/next-prompt
+
+      - name: Test Paseo plugin wire on Windows
+        shell: pwsh
+        run: node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON tests/test_paseo_turn.mjs .
+
+      - name: Run Windows standalone PowerShell E2E
+        shell: powershell
+        run: .\.github\scripts\test-windows-e2e.ps1 -BinaryPath .\next-prompt.exe

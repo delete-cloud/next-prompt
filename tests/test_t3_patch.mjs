@@ -1,0 +1,110 @@
+// The T3 Code patch (t3-adapter/patch.mjs): its registry's timing rules, all-or-nothing anchors on a synthetic
+// bundle, and, when T3 Code is installed, the real server bundle.
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import vm from "node:vm";
+
+const SRC = process.argv[2];
+const { patchAcpAdapter, REGISTRY, MARK, METHOD } = await import(`file://${SRC}/t3-adapter/patch.mjs`);
+const failures = [];
+const check = (ok, what) => {
+	console.log(`${ok ? "ok  " : "FAIL"} ${what}`);
+	if (!ok) failures.push(what);
+};
+
+// --- registry
+const g = {};
+vm.runInNewContext(REGISTRY, { globalThis: g });
+const np = g.__nextPromptT3;
+const emit = (event) => ({ emitted: event });
+const msg = (sessionId, text) => ({ sessionId, result: { type: "completed", text } });
+const turn = { threadId: "thread-1", runId: "run-1" };
+
+np.started("s1");
+check(np.received(msg("s1", "提交吧")) === null, "a suggestion before the turn settles waits");
+let out = np.settled("s1", turn, emit, "devin");
+check(out?.emitted?.text === "提交吧" && out.emitted.type === "prompt_suggestion.updated" && out.emitted.runId === "run-1" && out.emitted.driver === "devin",
+	"settling a completed turn sends the waiting suggestion for that run");
+out = np.received(msg("s1", "推送吧"));
+check(out?.emitted?.text === "推送吧" && out.emitted.threadId === "thread-1", "a suggestion after the turn settled is sent at once");
+np.started("s1");
+check(np.received(msg("s1", "x")) === null && np.settled("s1", null, emit, "devin") === null, "a failed or cancelled turn sends nothing");
+check(np.received(msg("s1", "late")) === null, "after a failed turn a suggestion only waits");
+np.started("s1");
+check(np.settled("s1", turn, emit, "devin") === null, "a new turn drops what was waiting");
+np.started("s2");
+np.received(msg("s2", "a"));
+np.received(msg("s2", ""));
+check(np.settled("s2", turn, emit, "agy") === null, "empty text withdraws a waiting suggestion");
+check(np.received({ sessionId: "s1", result: { type: "failed" } }) === null && np.received(null) === null, "malformed params are ignored");
+check(np.received(msg("other", "z")) === null, "a session never seen only waits");
+
+// --- synthetic bundle
+const client = `// ../../packages/effect-acp/src/client.ts
+const dispatch = (notification) => {
+	switch (notification._tag) {
+		case "ExtNotification": {
+			const handler = extNotificationHandlers.get(notification.method);
+			if (handler) return handler(notification.params);
+			return void_$1;
+		}
+	}
+};
+`;
+const adapter = `// ../../packages/provider-acp/src/server/adapter.ts
+const driver = flavor.driver;
+const emitProviderEvent = (event) => offer$1(events, event).pipe(asVoid);
+const caps = { ...flavor.clientCapabilitiesMeta ? { _meta: flavor.clientCapabilitiesMeta } : {} };
+const finalizeTurn = fnUntraced(function* (context, status) {
+	const settledStatus = context.interrupted ? "interrupted" : status;
+	if (context.input.runId) {}
+	yield* set$2(activeTurn, null);
+});
+const start = fnUntraced(function* (context) {
+	yield* set$2(activeTurn, context);
+	void context.nativeThreadId;
+});
+`;
+const bundle = client + adapter + "// ../../packages/other/src/x.ts\nconst y = 1;\n";
+let r = patchAcpAdapter(bundle);
+check(r.applied && r.source.split(MARK).length - 1 === 5, "the synthetic bundle is patched at every anchor");
+check(r.source.includes(`if (notification.method === ${JSON.stringify(METHOD)}`) && r.source.indexOf(METHOD) < r.source.indexOf("const handler"),
+	"the tap runs before the registered handlers");
+check(patchAcpAdapter(r.source).reason === "already patched", "a patched bundle is not patched twice");
+r = patchAcpAdapter(bundle.replace("yield* set$2(activeTurn, null);", "yield* set$2(activeTurn, undefined);"));
+check(!r.applied && r.source === bundle.replace("yield* set$2(activeTurn, null);", "yield* set$2(activeTurn, undefined);") && /anchors not found: settled/.test(r.reason),
+	"a missing anchor changes nothing and names it");
+r = patchAcpAdapter(adapter);
+check(!r.applied && r.reason === "ACP client section not found", "without the ACP client the adapter is left alone");
+r = patchAcpAdapter(bundle.replace("$2", "$9"));
+check(r.applied, "bundler-renamed helpers do not matter");
+
+// --- the installed T3 Code, if any
+const app = process.env.NEXT_PROMPT_T3_APP || "/Applications/T3 Code (Nightly).app";
+const bin = join(app, "Contents/MacOS", app.split("/").pop().replace(/\.app$/, ""));
+if (existsSync(bin)) {
+	const dir = mkdtempSync(join(tmpdir(), "next-prompt-t3-"));
+	try {
+		execFileSync(bin, ["-e", `const fs=require("fs"),p=require("path");const d=process.argv[1]+"/Contents/Resources/app.asar/apps/server/dist";for(const n of fs.readdirSync(d).filter(n=>/^runtimeLayer-.*\\.mjs$/.test(n)))fs.writeFileSync(p.join(process.argv[2],n),fs.readFileSync(p.join(d,n)))`, app, dir],
+			{ env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" }, stdio: "ignore" });
+		const files = readdirSync(dir).map((n) => readFileSync(join(dir, n), "utf8")).filter((s) => s.includes("// ../../packages/provider-acp/src/server/adapter.ts"));
+		r = files.length === 1 ? patchAcpAdapter(files[0]) : { applied: false, reason: `${files.length} candidate files` };
+		check(r.applied, `the installed T3 Code server bundle is patched (${r.reason})`);
+		if (r.applied) {
+			const out = join(dir, "patched.mjs");
+			writeFileSync(out, r.source);
+			let parsed = true;
+			try { execFileSync(process.execPath, ["--check", out], { stdio: "ignore" }); } catch { parsed = false; }
+			check(parsed, "the patched bundle parses");
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+} else {
+	console.log("skip T3 Code not installed");
+}
+
+console.log(failures.length ? `\n${failures.length} FAILED` : "\nALL PASSED");
+process.exit(failures.length ? 1 : 0);

@@ -1,0 +1,24 @@
+package main
+
+import (
+	"fmt"
+	"os"
+)
+
+const (
+	lockExclusive = iota + 1
+	lockShared
+)
+
+func isExecutableFile(path string) bool { return checkExecutableAccess(path) == nil }
+
+func checkRegularFile(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s must be an executable regular file", path)
+	}
+	return nil
+}
