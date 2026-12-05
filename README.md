@@ -1,31 +1,31 @@
 # next-prompt
 
-预测你下一句会对编码 agent 说什么，在回合结束后显示到输入框里；按 Tab 或点按钮填入，由你决定发不发，从不代发。
+Predicts the next message you will send to your coding agent and displays it right in the composer when a turn finishes. Press **Tab** or click a suggestion button to insert it—you decide whether to edit or send, and it never sends on your behalf.
 
-支持 **macOS**、**Linux** 与 **Windows**，单一静态 Go 二进制运行（运行期所需插件与适配器脚本均已内置嵌入，不再依赖源码仓库目录）。
+Runs on **macOS**, **Linux**, and **Windows** as a single static Go binary (all runtime plugins and adapter scripts are embedded via `//go:embed`; no source checkout is required at runtime).
 
 ---
 
-## 支持的宿主
+## Supported Hosts
 
-| 宿主 | 平台支持 | 显示方式 | 接入方式 |
+| Host | Platforms | UI | Integration |
 | :--- | :--- | :--- | :--- |
-| **Lody**（Devin / Antigravity / Kimi / Pi / 12 个 binary-only ACP Registry agent） | macOS / Linux / Windows | 输入框灰字，按 Tab 填入 | `next-prompt install` 自动套 launcher（Unix 写 shell/JS launcher，Windows 写原生 `.exe` sidecar 包装器） |
-| **Lody**（npx / uvx / local 类 Registry agent，及任意自定义 ACP agent） | macOS / Linux / Windows | 输入框灰字，按 Tab 填入 | 新建 Custom ACP，command 指向 `runtime/launchers/np-acp`（Windows 为 `np-acp.cmd`）或 `next-prompt np-acp` |
-| **Lody（Claude Code）** | macOS / Linux / Windows | 替换/对比原生灰字 | Lody 中将 Claude Code 可执行文件覆盖设为 `runtime/launchers/claude-np`（Windows 为 `claude-np.cmd`）或 `next-prompt claude-shim` |
-| **Paseo**（`>= 0.18.1`，任意 provider） | macOS / Linux / Windows | 输入框上方建议按钮，点击填入 | `next-prompt install` 自动释放内置 [`paseo-plugin/`](paseo-plugin/OVERVIEW.md) 到 `$NEXT_PROMPT_HOME/runtime/paseo-plugin` 并登记到 `~/.paseo/config.json`（需开启 Paseo 插件总开关 `pluginsEnabled: true` 并重启 Paseo） |
-| **T3 Code**（Devin / Antigravity） | **macOS（Experimental）** | 输入框灰字，按 Tab 填入 | 通过 `$NEXT_PROMPT_HOME/runtime/bin/t3-np` 另起带加载时内存补丁的独立服务（端口 `3783`） |
-| **CLI Hooks**（Claude Code / Codex / Devin CLI / AGY；Grok 复用前两者） | macOS / Linux / Windows | 无界面，后台记录与预测；可配合 `next-prompt paste` 或桌面通知 | `next-prompt install` 写入各家 hook |
+| **Lody** (Devin / Antigravity / Kimi Code / Pi / 12 binary-only ACP Registry agents) | macOS / Linux / Windows | Ghost text in composer (Tab to accept) | `next-prompt install` wraps managed binaries automatically (POSIX shell/JS launcher on Unix; native `.exe` + sidecar wrapper on Windows) |
+| **Lody** (`npx` / `uvx` / `local` Registry agents & any custom ACP agent) | macOS / Linux / Windows | Ghost text in composer (Tab to accept) | Add a Custom ACP agent pointing to `runtime/launchers/np-acp` (`np-acp.cmd` on Windows) or `next-prompt np-acp` |
+| **Lody (Claude Code)** | macOS / Linux / Windows | Replaces or compares against native ghost text | Set Claude Code executable override in Lody to `runtime/launchers/claude-np` (`claude-np.cmd` on Windows) or `next-prompt claude-shim` |
+| **Paseo** (`>= 0.18.1`, any provider) | macOS / Linux / Windows | Suggestion button above composer | `next-prompt install` materializes the embedded [`paseo-plugin/`](paseo-plugin/OVERVIEW.md) to `$NEXT_PROMPT_HOME/runtime/paseo-plugin` and registers it in `~/.paseo/config.json` (requires `pluginsEnabled: true` and a Paseo restart) |
+| **T3 Code** (Devin / Antigravity) | **macOS (Experimental)** | Ghost text in composer (Tab to accept) | Runs a separate load-time-patched service on port `3783` via `$NEXT_PROMPT_HOME/runtime/bin/t3-np` |
+| **CLI Hooks** (Claude Code / Codex / Devin CLI / AGY; Grok reuses the first two) | macOS / Linux / Windows | Headless background logging & prediction (use `next-prompt paste` or desktop notifications) | `next-prompt install` writes hook entries for each CLI |
 
 ---
 
-## 快速开始
+## Quick Start
 
-### 1. 安装 `next-prompt`
+### 1. Install `next-prompt`
 
-**方式 A：从 GitHub Releases 下载预编译二进制**（提供 `darwin` / `linux` / `windows` × `amd64` / `arm64` 静态二进制），解压后将 `next-prompt`（Windows 为 `next-prompt.exe`）放入 `PATH` 目录（例如 `~/.local/bin` 或 `%USERPROFILE%\.local\bin`）。
+**Option A: Download a prebuilt binary from GitHub Releases** (`darwin` / `linux` / `windows` × `amd64` / `arm64` static binaries), extract it, and place `next-prompt` (`next-prompt.exe` on Windows) on your `PATH` (for example `~/.local/bin` or `%USERPROFILE%\.local\bin`).
 
-**方式 B：从源码构建（需要 Go 1.21+）**
+**Option B: Build from source (Go 1.21+)**
 
 ```sh
 git clone https://github.com/delete-cloud/next-prompt.git
@@ -33,23 +33,23 @@ cd next-prompt
 go build -o ~/.local/bin/next-prompt ./cmd/next-prompt
 ```
 
-> Homebrew tap（`delete-cloud/homebrew-tap`）尚未发布，v0.1.0 请先使用方式 A 或方式 B。代码目录与运行数据目录已完全解耦，单二进制可放在任意位置独立运行，无需将仓库克隆到数据目录。
+> Homebrew tap (`delete-cloud/homebrew-tap`) is not published yet for v0.1.0—use Option A or Option B. The source checkout and runtime data directory are completely decoupled; the binary runs standalone from any location.
 
-### 2. 配置模型提供方（`next-prompt setup`）
+### 2. Configure a Model Provider (`next-prompt setup`)
 
-运行交互式首次配置向导（支持自动探测本地多模型代理 Magpie、无回显输入 API key、实时拉取 `/v1/models`、保存前跑 1 次 live probe 验证）：
+Run the interactive setup wizard (auto-detects a local Magpie proxy if running, reads API keys without terminal echo, queries `/v1/models`, and runs a live probe before saving):
 
 ```sh
 next-prompt setup
 ```
 
-也支持纯非交互脚本模式（推荐通过 `--api-key-stdin` 或 `--api-key-env` 传入密钥，避免出现在 shell 历史和进程参数中）：
+Non-interactive / scripted setup is also supported (prefer `--api-key-stdin` or `--api-key-env` so keys never land in shell history or process arguments):
 
 ```sh
-# 1) 本地多模型代理 Magpie（默认 http://127.0.0.1:3425，如已部署）
+# 1) Local multi-model proxy Magpie (default http://127.0.0.1:3425, if deployed)
 next-prompt setup --provider magpie --model deepseek/deepseek-flash:nothink
 
-# 2) 任意 OpenAI / Anthropic / Gemini 兼容自定义网关
+# 2) Any OpenAI / Anthropic / Gemini-compatible custom gateway
 printf '%s\n' "$MY_API_KEY" | next-prompt setup \
   --provider custom \
   --protocol chat \
@@ -57,129 +57,129 @@ printf '%s\n' "$MY_API_KEY" | next-prompt setup \
   --api-key-stdin \
   --model your-fast-model:nothink
 
-# 3) 内置直连 provider（openai / anthropic / deepseek / openrouter / google / moonshot / zai / ollama）
+# 3) Built-in direct providers (openai / anthropic / deepseek / openrouter / google / moonshot / zai / ollama)
 next-prompt setup --provider deepseek --api-key-env DEEPSEEK_API_KEY --model deepseek-chat
 ```
 
-支持的协议（`--protocol`）：`chat`（OpenAI Chat Completions）、`messages`（Anthropic Messages）、`responses`（OpenAI Responses）、`gemini`（Google Gemini）。任意模型 ID 末尾可加 `:nothink` 关闭思考以降低延迟；多个模型用逗号分隔作为回退链（如 `fast:nothink,backup`）。
+Supported protocols (`--protocol`): `chat` (OpenAI Chat Completions), `messages` (Anthropic Messages), `responses` (OpenAI Responses), and `gemini` (Google Gemini). Append `:nothink` to any model ID to disable reasoning tokens for lower latency, and separate multiple models with commas to define a fallback chain (e.g., `fast:nothink,backup`).
 
-### 3. 安装宿主集成并检查状态
+### 3. Install Host Integrations & Check Status
 
 ```sh
-next-prompt install          # 释放 runtime 资源，写入 CLI hooks、Lody launcher 与 Paseo 插件配置
-next-prompt seed             # 可选：从近期 Claude Code 记录提取初始短消息口吻样本
-next-prompt status           # 检查各宿主接入、模型提供方（密钥已脱敏）与事件统计
+next-prompt install          # Materialize runtime assets and install CLI hooks, Lody launchers & Paseo plugin
+next-prompt seed             # Optional: seed initial writing-style samples from recent Claude Code sessions
+next-prompt status           # Inspect host integrations, redacted provider/model chain, and event stats
 ```
 
 ---
 
-## 隐私、密钥与数据目录
+## Privacy, Credentials & Data Directory
 
-- **发往模型的内容**：仅在回合正常结束（`completed`）并触发预测时，发送最近几轮对话片段、当前工作目录 `git status --short --branch`（最多 25 行）与近期短消息口吻样本；主模型失败时按回退链依次尝试。`replay --models a,b` 与 `report --judge` 仅在你显式运行时发送对应历史回合。
-- **凭据存储与安全**：`next-prompt setup` 将模型与 provider 配置原子写入 `$NEXT_PROMPT_HOME/config.json`（Unix 权限 `0600`；Windows 创建时直接施加受保护的仅当前用户可读 DACL，含配置备份），保证 Lody / Paseo 等 GUI 宿主在不继承 shell 环境变量时也能正常工作。CLI 输出、错误摘要与 `status` 均不打印原始 API key；变更 `--base-url` 的 origin 时会拒绝静默复用旧密钥或转发环境变量中的密钥（可通过 `--clear-api-key` 显式清理）。
-- **留在本地的数据**：所有事件日志（`events.jsonl`）、口吻样本（`style_seed.json`）、配置（`config.json`）、配置备份（`backups/`）与释放出的运行期适配器（`runtime/`）均存放在数据目录 `$NEXT_PROMPT_HOME`：
-  - macOS / Linux 默认：`~/.local/share/next-prompt`
-  - Windows 默认：`%USERPROFILE%\.local\share\next-prompt`
-- **干净卸载**：`next-prompt uninstall` 按 SHA-256 清单（`runtime/.manifest.json`）仅清理未修改的托管文件、移除 hook 与 Paseo 登记并还原 Lody 包装，保留你的 `events.jsonl` 与配置数据。
+- **What is sent to the model**: Only when a turn finishes normally (`completed`) and triggers prediction, `next-prompt` sends truncated excerpts from the last few turns, `git status --short --branch` in the turn's working directory (up to 25 lines), and recent short-message style samples. Fallback models are tried in order if the primary fails. `replay --models a,b` and `report --judge` only send historical turns when you explicitly run them.
+- **Credential storage & safety**: `next-prompt setup` atomically writes provider/model configuration to `$NEXT_PROMPT_HOME/config.json` (`0600` on Unix; created with a protected owner-only DACL on Windows, including backups), allowing GUI hosts like Lody and Paseo to work without inheriting login shell environment variables. CLI output, error summaries, and `status` never print raw API keys. Changing the origin of `--base-url` refuses to silently reuse stored keys or forward ambient environment keys (use `--clear-api-key` to clear explicitly).
+- **Local-only data**: Event logs (`events.jsonl`), style seeds (`style_seed.json`), configuration (`config.json`), config backups (`backups/`), and materialized runtime adapters (`runtime/`) all live under `$NEXT_PROMPT_HOME`:
+  - macOS / Linux default: `~/.local/share/next-prompt`
+  - Windows default: `%USERPROFILE%\.local\share\next-prompt`
+- **Clean uninstall**: `next-prompt uninstall` checks the SHA-256 manifest (`runtime/.manifest.json`) to remove only unmodified managed files, unregisters hooks and Paseo entries, and restores wrapped Lody binaries while keeping your `events.jsonl` and configuration intact.
 
 ---
 
-## 各宿主接入说明
+## Host Setup Guides
 
-### 1. Lody（Tier 1）
+### 1. Lody (Tier 1)
 
-`next-prompt install`（或 `--only lody`）会自动扫描 Lody 数据目录（默认 `~/.lody`，可通过 `LODY_DATA_DIR` 覆盖）：
+`next-prompt install` (or `--only lody`) scans the Lody data directory (default `~/.lody`, overridable via `LODY_DATA_DIR`):
 
-- **零配置托管 agent**：自动包装 `agent-binaries` 下的 Devin、Antigravity、Kimi Code、Pi，以及 `acp-bin` 下 12 个 binary-only ACP Registry agent（`amp-acp`、`autohand`、`cortex-code`、`corust-agent`、`crow-cli`、`harn`、`kimchi`、`kiro`、`muse-code`、`opencode-v2`、`poolside`、`vtcode`）。
-  - macOS / Linux：以硬链接保留原件并原子写入极小 shell / JS launcher。
-  - Windows：以原生 `.exe` 自派发副本 + `.next-prompt-launcher.json` sidecar（含 `shim_sha256` 校验）包装，支持 Lody 原地修复覆盖保护与 `uninstall` 幂等还原。
-  - 注意：如果在 Lody Agent Config 中手填了自定义运行时路径，托管目录 launcher 不会生效。
-- **npx / uvx / local 类 Registry agent 与自定义 ACP**：在 Lody 中新建一条 **Custom ACP**，command 指向 `runtime/launchers/np-acp`（Windows 为 `runtime\launchers\np-acp.cmd`）：
+- **Zero-config managed agents**: Automatically wraps Devin, Antigravity, Kimi Code, and Pi under `agent-binaries`, plus 12 binary-only ACP Registry agents under `acp-bin` (`amp-acp`, `autohand`, `cortex-code`, `corust-agent`, `crow-cli`, `harn`, `kimchi`, `kiro`, `muse-code`, `opencode-v2`, `poolside`, `vtcode`).
+  - macOS / Linux: Preserves the original binary via hard link and atomically installs a minimal shell/JS launcher.
+  - Windows: Installs a self-dispatching native `.exe` copy alongside a `.next-prompt-launcher.json` sidecar (with `shim_sha256` verification) to guard against in-place Lody repairs and support idempotent `uninstall`.
+  - Note: Managed launchers do not activate if you manually configured a custom runtime path in Lody Agent Config.
+- **`npx` / `uvx` / `local` Registry agents & Custom ACP**: Create a **Custom ACP** agent in Lody pointing to `runtime/launchers/np-acp` (`runtime\launchers\np-acp.cmd` on Windows):
   ```jsonc
   {
     "command": "~/.local/share/next-prompt/runtime/launchers/np-acp",
     "args": ["--source", "goose", "--", "goose", "--acp=true"]
   }
   ```
-- **Claude Code**：在 Lody 中将 Claude Code 可执行文件覆盖设为 `runtime/launchers/claude-np`（Windows 为 `claude-np.cmd`），可在保留传输稳定性的同时用自定义预测模型替代或对比 Claude 原生建议。
+- **Claude Code**: Set the Claude Code executable override in Lody to `runtime/launchers/claude-np` (`claude-np.cmd` on Windows) to replace or compare against Claude's native suggestions while preserving stream transport stability.
 
-### 2. Paseo（Tier 1）
+### 2. Paseo (Tier 1)
 
-支持 Paseo `>= 0.18.1` 的所有 provider：
+Supports all providers on Paseo `>= 0.18.1`:
 
-- 运行 `next-prompt install`（或 `next-prompt install --only paseo`）会自动把内置插件释放到 `$NEXT_PROMPT_HOME/runtime/paseo-plugin`，并在已存在的 `~/.paseo/config.json`（支持 `PASEO_HOME` 覆盖；文件不存在时自动跳过）中登记 `plugins.next-prompt`（首次写入 `enabled: true`，改写前自动备份到 `backups/`）。
-- `install` **不会**自动修改 Paseo 的全局开关 `pluginsEnabled`；Paseo `>= 0.18.1` 默认该开关为 `false`，请确认在 Paseo 设置中启用插件（或将 `~/.paseo/config.json` 的 `"pluginsEnabled": true`）后重启 Paseo 生效。详见 [`paseo-plugin/OVERVIEW.md`](paseo-plugin/OVERVIEW.md)。
+- Running `next-prompt install` (or `next-prompt install --only paseo`) materializes the embedded plugin to `$NEXT_PROMPT_HOME/runtime/paseo-plugin` and registers `plugins.next-prompt` (`enabled: true` on first install, with an automatic backup in `backups/`) in an existing `~/.paseo/config.json` (overridable via `PASEO_HOME`; skipped automatically if the file does not exist yet).
+- `install` **does not** modify Paseo's global `pluginsEnabled` switch. Paseo `>= 0.18.1` defaults `pluginsEnabled` to `false`, so enable plugins in Paseo Settings (or set `"pluginsEnabled": true` in `~/.paseo/config.json`) and restart Paseo. See [`paseo-plugin/OVERVIEW.md`](paseo-plugin/OVERVIEW.md) for details.
 
-### 3. T3 Code（macOS Experimental）
+### 3. T3 Code (macOS Experimental)
 
-T3 Code 目前仅支持 **macOS（实验性）**。`next-prompt install` 会把脚本释放到 `$NEXT_PROMPT_HOME/runtime/t3-adapter/` 与 `$NEXT_PROMPT_HOME/runtime/bin/t3-np`，通过独立服务端（端口 `3783`，数据目录 `~/.t3-np`）在加载期做内存补丁，不修改磁盘上的 `.app` 包：
+T3 Code integration is currently **macOS-only (experimental)**. `next-prompt install` materializes scripts into `$NEXT_PROMPT_HOME/runtime/t3-adapter/` and `$NEXT_PROMPT_HOME/runtime/bin/t3-np`, running a separate service (port `3783`, data directory `~/.t3-np`) that patches in memory at load time without modifying the `.app` bundle on disk:
 
-1. 手动建立 LaunchAgent `~/Library/LaunchAgents/local.next-prompt.t3.plist`（模板见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#t3-code-launchagent-模板)），执行 `launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/local.next-prompt.t3.plist`。
-2. 在 `~/.t3-np/userdata/settings.json` 开启 `"promptSuggestionsEnabled": true`，并将 `devin` / `antigravity` 分别配置为展开后的绝对路径（默认数据目录下为 `<HOME>/.local/share/next-prompt/runtime/launchers/t3-devin` 与 `<HOME>/.local/share/next-prompt/runtime/launchers/t3/agy`，若自定义了 `NEXT_PROMPT_HOME` 请替换为对应绝对路径）。
-3. 运行配对命令将其连接为第二个环境，并在该环境内打开会话：
+1. Create LaunchAgent `~/Library/LaunchAgents/local.next-prompt.t3.plist` (template in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#t3-code-launchagent-模板)) and load it with `launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/local.next-prompt.t3.plist`.
+2. In `~/.t3-np/userdata/settings.json`, set `"promptSuggestionsEnabled": true` and configure `devin` / `antigravity` with resolved absolute paths (`<HOME>/.local/share/next-prompt/runtime/launchers/t3-devin` and `<HOME>/.local/share/next-prompt/runtime/launchers/t3/agy` under the default data directory, or substitute your custom `NEXT_PROMPT_HOME` absolute path).
+3. Run the pairing command to connect it as a second environment, then open a session there:
    ```sh
    "${NEXT_PROMPT_HOME:-${NP_SHADOW_HOME:-$HOME/.local/share/next-prompt}}/runtime/bin/t3-np" connect
    ```
 
-### 4. CLI Hooks 与终端回退
+### 4. CLI Hooks & Terminal Fallback
 
-- `next-prompt install` 支持 `--only claude,codex,devin,agy,lody,paseo,t3,runtime` 按项安装或卸载：
-  - Claude Code：`~/.claude/settings.json`（`Stop` + `UserPromptSubmit`）
-  - Codex：`~/.codex/hooks.json`（`Stop` + `UserPromptSubmit`）
-  - Devin：`~/.config/devin/config.json`（`Stop` + `UserPromptSubmit`）
-  - AGY：`~/.gemini/config/hooks.json`（仅 `Stop`）
-  - Grok 复用 Claude Code / Codex hook 文件，无需单独安装。
-- **取用建议（`next-prompt paste`）**：
-  - macOS：复制到剪贴板并尝试通过 `System Events` 自动粘贴（需辅助功能权限；无权限时保留在剪贴板中）。[`raycast/paste-next-prompt.sh`](raycast/paste-next-prompt.sh) 仅作 macOS Raycast 快捷键示例。
-  - Linux：自动尝试 `wl-copy`（Wayland）/ `xclip` / `xsel`（X11）复制到剪贴板。
-  - Windows：通过 UTF-8 Base64 传输调用 `Set-Clipboard` 复制到剪贴板。
-- **桌面通知（`next-prompt notify on`）**：无界面 hook 产出建议时，macOS 通过 `terminal-notifier`、Linux 通过 `notify-send` 弹出提示（有界面的宿主不会重复弹）。
+- `next-prompt install` supports `--only claude,codex,devin,agy,lody,paseo,t3,runtime` for selective install or uninstall:
+  - Claude Code: `~/.claude/settings.json` (`Stop` + `UserPromptSubmit`)
+  - Codex: `~/.codex/hooks.json` (`Stop` + `UserPromptSubmit`)
+  - Devin: `~/.config/devin/config.json` (`Stop` + `UserPromptSubmit`)
+  - AGY: `~/.gemini/config/hooks.json` (`Stop` only)
+  - Grok reuses Claude Code / Codex hook files; no separate install needed.
+- **Using suggestions (`next-prompt paste`)**:
+  - macOS: Copies to clipboard and attempts auto-paste via `System Events` (requires Accessibility permission; otherwise stays on the clipboard). [`raycast/paste-next-prompt.sh`](raycast/paste-next-prompt.sh) provides a macOS Raycast hotkey example.
+  - Linux: Tries `wl-copy` (Wayland), `xclip`, or `xsel` (X11) to copy to the clipboard.
+  - Windows: Copies via UTF-8 Base64 piped to PowerShell `Set-Clipboard`.
+- **Desktop notifications (`next-prompt notify on`)**: Sends notifications for headless hook predictions via `terminal-notifier` (macOS) or `notify-send` (Linux). UI hosts do not double-notify.
 
 ---
 
-## 常用命令速查
+## Command Reference
 
-| 命令 | 作用 |
+| Command | Description |
 | :--- | :--- |
-| `next-prompt setup` | 交互式或参数化配置 provider、API key 与预测模型（含 probe 验证） |
-| `next-prompt install [--only ...]` | 释放 `runtime/` 资源并安装 CLI hooks、Lody launcher 与 Paseo 插件 |
-| `next-prompt uninstall [--only ...]` | 清理托管资源、移除 hooks/Paseo 登记并还原 Lody 托管原程序 |
-| `next-prompt status` | 查看各宿主状态、脱敏后的 provider/模型链、事件统计与最近报错 |
-| `next-prompt models [--provider <name>] [--all] [filter]` | 列举当前主端点或指定 provider 的可用模型 |
-| `next-prompt model [id1,id2]` / `judge [id]` | 查看或设置主/备用模型与语义裁判模型 |
-| `next-prompt probe [id ...]` | 向指定模型发送一条测试预测并测量耗时与输出 token |
-| `next-prompt last [--json]` / `paste` | 输出或复制/粘贴最新一条有效建议 |
-| `next-prompt report [--days 7] [--show 15] [--judge]` | 统计文本命中率、采纳数与可选语义裁判结果 |
-| `next-prompt replay --models a,b` | 用历史回合对比多个模型（`--run <name>` 查看已存结果） |
-| `next-prompt off` / `on` | 立即暂停或恢复全部 hook 与 launcher（直通原程序） |
-| `next-prompt ignore <sid>` | 将测试会话排除出风格样本与报告统计 |
-| `next-prompt seed [--days 30]` | 从近期 Claude Code 会话记录生成初始口吻样本 |
-| `next-prompt version` | 输出版本号 |
+| `next-prompt setup` | Interactive or scripted provider, API key, and model setup (with live probe) |
+| `next-prompt install [--only ...]` | Materialize `runtime/` assets and install CLI hooks, Lody launchers, and Paseo plugin |
+| `next-prompt uninstall [--only ...]` | Remove managed assets, unregister hooks/Paseo, and restore wrapped Lody binaries |
+| `next-prompt status` | Show host integration status, redacted provider/model chain, event stats, and recent errors |
+| `next-prompt models [--provider <name>] [--all] [filter]` | List available models from the active endpoint or a specified provider |
+| `next-prompt model [id1,id2]` / `judge [id]` | Show or update primary/fallback models and the semantic judge model |
+| `next-prompt probe [id ...]` | Send a test prediction to target model(s) and report latency and output tokens |
+| `next-prompt last [--json]` / `paste` | Print or copy/paste the latest valid suggestion |
+| `next-prompt report [--days 7] [--show 15] [--judge]` | Report text hit rate, acceptance counts, and optional semantic judge scores |
+| `next-prompt replay --models a,b` | Replay historical turns across multiple models (`--run <name>` to view saved runs) |
+| `next-prompt off` / `on` | Immediately pause or resume all hooks and launchers (pass-through mode) |
+| `next-prompt ignore <sid>` | Exclude a test session from style samples and report metrics |
+| `next-prompt seed [--days 30]` | Seed initial style samples from recent Claude Code transcripts |
+| `next-prompt version` | Print version |
 
-### 常见排查
+### Troubleshooting
 
-- **当天突然不出建议**：检查是否触及每日上限 `NEXT_PROMPT_DAILY_CAP`（默认 `400`）；超限后会记录 `filter: "daily_cap"` 并清掉旧建议。
-- **Lody 没灰字**：运行 `next-prompt status` 确认对应条目为 `launcher`，且未在 Lody Agent Config 中手填运行时路径覆盖；走 Custom ACP 时检查 `events.jsonl` 是否有对应 `source` 的 `kind="adapter", state="active"`。
-- **Windows PowerShell hook 异常**：`next-prompt` 已自动剥离 PowerShell 管道可能附带的前导 UTF-8 BOM，并为含空格路径生成 `& '...'` 调用格式；排查错误可直接查看 `$NEXT_PROMPT_HOME/errors.log`。
+- **Suggestions stop mid-day**: Check whether the daily prediction cap `NEXT_PROMPT_DAILY_CAP` (default `400`) was reached; excess turns log `filter: "daily_cap"` and clear stale suggestions.
+- **No ghost text in Lody**: Run `next-prompt status` to confirm entries show `launcher` and that no custom runtime path override is set in Lody Agent Config. For Custom ACP, check `events.jsonl` for `kind="adapter", state="active"` under the expected `source`.
+- **Windows PowerShell hook issues**: `next-prompt` strips leading UTF-8 BOMs from PowerShell pipes and quotes spaced paths with `& '...'`. Check `$NEXT_PROMPT_HOME/errors.log` for details.
 
 ---
 
-## 开发与测试
+## Development & Testing
 
 ```sh
-# macOS / Linux 完整测试套件（go vet, go test -race, 黑盒 CLI/ACP/Claude/Lody/Standalone/Paseo 测试）
+# Full Unix test suite (go vet, go test -race, CLI/ACP/Claude/Lody/Standalone/Paseo black-box tests)
 sh tests/run.sh
 
-# 跨平台纯 Go 测试（含无 Python 依赖的黑盒 E2E）
+# Cross-platform pure-Go test suite (including zero-Python black-box E2E tests)
 go test -race -count=1 ./...   # macOS / Linux
-go test -count=1 ./...         # Windows（无需 CGO）
+go test -count=1 ./...         # Windows (no CGO required)
 ```
 
-完整架构、协议规范、过滤规则、跨平台实现与安全细节见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)。
+For full architecture, wire protocol, filtering rules, cross-platform details, and security boundaries, see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) (Chinese).
 
-## 历史命名兼容
+## Legacy Naming Compatibility
 
-项目曾用名 `np-shadow`（`np-acp`、`t3-np` 中的 `np` 为 `next-prompt` 缩写）。环境变量优先读取 `NEXT_PROMPT_*`，同时继续兼容 `NP_SHADOW_*`；`install` / `uninstall` 也会识别并清理旧版 hook 标记。
+This project was previously named `np-shadow` (`np` in `np-acp` and `t3-np` stands for `next-prompt`). Environment variables prefer `NEXT_PROMPT_*` while remaining compatible with `NP_SHADOW_*`; `install` and `uninstall` also recognize and clean up legacy hook markers.
 
 ## License
 
