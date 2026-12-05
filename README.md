@@ -31,7 +31,7 @@ Runs on **macOS**, **Linux**, and **Windows** as a single static Go binary (all 
 brew install --cask delete-cloud/tap/next-prompt
 ```
 
-*(If Homebrew prompts to trust the third-party tap first, run `brew trust delete-cloud/tap` and re-run the install command.)*
+*(Requires Homebrew `>= 7.0.11` for declarative `postflight_steps` and GoReleaser v2.20+ cask syntax; if Homebrew prompts to trust the third-party tap first, run `brew trust delete-cloud/tap` and re-run. On Linuxbrew, if Paseo's daemon does not inherit `/home/linuxbrew/.linuxbrew/bin` on `PATH`, set `NEXT_PROMPT_BIN` or symlink into `~/.local/bin/next-prompt`.)*
 
 **Option B: Download a prebuilt binary from GitHub Releases** (`darwin` / `linux` / `windows` × `amd64` / `arm64` static binaries), extract it, and place `next-prompt` (`next-prompt.exe` on Windows) on your `PATH` (for example `~/.local/bin` or `%USERPROFILE%\.local\bin`).
 
@@ -55,17 +55,17 @@ go build -o ~/.local/bin/next-prompt ./cmd/next-prompt
 
 ### 2. Configure a Model Provider (`next-prompt setup`)
 
-Run the interactive setup wizard (auto-detects a local Magpie proxy if running, reads API keys without terminal echo, queries `/v1/models`, and runs a live probe before saving):
+Run the interactive setup wizard (auto-detects a local Magpie proxy if running, reads API keys without terminal echo, queries the provider's model-list endpoint, and runs a live probe before saving):
 
 ```sh
 next-prompt setup
 ```
 
-Non-interactive / scripted setup is also supported (prefer `--api-key-stdin` or `--api-key-env` so keys never land in shell history or process arguments):
+Non-interactive / scripted setup is also supported (prefer `--api-key-stdin` or `--api-key-env` so keys never land in shell history or process arguments; in a TTY shell without `--api-key-stdin`, redirect stdin such as `</dev/null` to skip interactive prompts):
 
 ```sh
 # 1) Local multi-model proxy Magpie (default http://127.0.0.1:3425, if deployed)
-next-prompt setup --provider magpie --model deepseek/deepseek-flash:nothink
+next-prompt setup --provider magpie --model deepseek/deepseek-flash:nothink </dev/null
 
 # 2) Any OpenAI / Anthropic / Gemini-compatible custom gateway
 printf '%s\n' "$MY_API_KEY" | next-prompt setup \
@@ -76,10 +76,10 @@ printf '%s\n' "$MY_API_KEY" | next-prompt setup \
   --model your-fast-model:nothink
 
 # 3) Built-in direct providers (openai / anthropic / deepseek / openrouter / google / moonshot / zai / ollama)
-next-prompt setup --provider deepseek --api-key-env DEEPSEEK_API_KEY --model deepseek-chat
+next-prompt setup --provider deepseek --api-key-env DEEPSEEK_API_KEY --model deepseek-chat </dev/null
 ```
 
-Supported protocols (`--protocol`): `chat` (OpenAI Chat Completions), `messages` (Anthropic Messages), `responses` (OpenAI Responses), and `gemini` (Google Gemini). Append `:nothink` to any model ID to disable reasoning tokens for lower latency, and separate multiple models with commas to define a fallback chain (e.g., `fast:nothink,backup`).
+Supported protocols (`--protocol`): `chat` (OpenAI Chat Completions), `messages` (Anthropic Messages), `responses` (OpenAI Responses), and `gemini` (Google Gemini). Append `:nothink` to request disabled or reduced reasoning tokens for lower latency (exact behavior depends on the provider and model, and may be a no-op where unsupported); separate multiple models with commas to define a fallback chain (e.g., `fast:nothink,backup`).
 
 ### 3. Install Host Integrations & Check Status
 
@@ -132,7 +132,7 @@ Supports all providers on Paseo `>= 0.18.1`:
 
 T3 Code integration is currently **macOS-only (experimental)**. `next-prompt install` materializes scripts into `$NEXT_PROMPT_HOME/runtime/t3-adapter/` and `$NEXT_PROMPT_HOME/runtime/bin/t3-np`, running a separate service (port `3783`, data directory `~/.t3-np`) that patches in memory at load time without modifying the `.app` bundle on disk:
 
-1. Create LaunchAgent `~/Library/LaunchAgents/local.next-prompt.t3.plist` (template in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#t3-code-launchagent-模板)) and load it with `launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/local.next-prompt.t3.plist`.
+1. Create LaunchAgent `~/Library/LaunchAgents/local.next-prompt.t3.plist` (template in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#t3-code-launchagent-模板)) and load it with `launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/local.next-prompt.t3.plist`. Note: `t3-np` defaults `NP_T3_APP` to `/Applications/T3 Code (Nightly).app` and waits if that bundle is absent—if you use stable `/Applications/T3 Code.app` or another path, set `NP_T3_APP` in the LaunchAgent `EnvironmentVariables` (and in your shell before running `t3-np connect`).
 2. In `~/.t3-np/userdata/settings.json`, set `"promptSuggestionsEnabled": true` and configure `devin` / `antigravity` with resolved absolute paths (`<HOME>/.local/share/next-prompt/runtime/launchers/t3-devin` and `<HOME>/.local/share/next-prompt/runtime/launchers/t3/agy` under the default data directory, or substitute your custom `NEXT_PROMPT_HOME` absolute path).
 3. Run the pairing command to connect it as a second environment, then open a session there:
    ```sh

@@ -61,6 +61,26 @@ func TestResolveVersionFrom(t *testing.T) {
 			want: "dev+6564c99-dirty",
 		},
 		{
+			name:    "devel build with short vcs revision keeps full revision",
+			ldflags: "dev",
+			info: &debug.BuildInfo{
+				Main: debug.Module{Version: "(devel)"},
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.revision", Value: "abcd"},
+					{Key: "vcs.modified", Value: "false"},
+				},
+			},
+			want: "dev+abcd",
+		},
+		{
+			name:    "devel build without vcs metadata falls back to dev",
+			ldflags: "dev",
+			info: &debug.BuildInfo{
+				Main: debug.Module{Version: "(devel)"},
+			},
+			want: "dev",
+		},
+		{
 			name:    "nil build info falls back to dev",
 			ldflags: "dev",
 			info:    nil,

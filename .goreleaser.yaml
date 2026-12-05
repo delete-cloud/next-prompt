@@ -57,6 +57,7 @@ homebrew_casks:
       - next-prompt
     hooks:
       post:
+        # Requires GoReleaser >= 2.19 (emits Homebrew declarative postflight_steps).
         install_steps: |
           on_macos do
             run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/next-prompt"]
