@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"time"
 )
@@ -16,6 +17,42 @@ import (
 const adapterPredictionLimit = 18 * time.Second
 
 var version = "dev"
+
+func resolveVersion() string {
+	info, _ := debug.ReadBuildInfo()
+	return resolveVersionFrom(version, info)
+}
+
+func resolveVersionFrom(ldflagsVersion string, info *debug.BuildInfo) string {
+	if v := strings.TrimSpace(ldflagsVersion); v != "" && v != "dev" {
+		return v
+	}
+	if info != nil {
+		if v := strings.TrimSpace(info.Main.Version); v != "" && v != "(devel)" {
+			return v
+		}
+		var rev string
+		var dirty bool
+		for _, s := range info.Settings {
+			switch s.Key {
+			case "vcs.revision":
+				rev = strings.TrimSpace(s.Value)
+			case "vcs.modified":
+				dirty = s.Value == "true"
+			}
+		}
+		if rev != "" {
+			if len(rev) > 7 {
+				rev = rev[:7]
+			}
+			if dirty {
+				return "dev+" + rev + "-dirty"
+			}
+			return "dev+" + rev
+		}
+	}
+	return "dev"
+}
 
 const commands = "setup, hook, worker, turn-start, turn, accepted, last, paste, off, on, notify, history, model, models, probe, acp-shim, np-acp, claude-shim, install, uninstall, status, report, replay, judge, ignore, seed, version"
 
@@ -156,7 +193,7 @@ func run(args []string) int {
 		return 2
 	}
 	if cmd == "version" {
-		fmt.Println("next-prompt", version)
+		fmt.Println("next-prompt", resolveVersion())
 		return 0
 	}
 
