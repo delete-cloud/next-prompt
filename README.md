@@ -23,9 +23,17 @@ Runs on **macOS**, **Linux**, and **Windows** as a single static Go binary (all 
 
 ### 1. Install `next-prompt`
 
-**Option A: Download a prebuilt binary from GitHub Releases** (`darwin` / `linux` / `windows` × `amd64` / `arm64` static binaries), extract it, and place `next-prompt` (`next-prompt.exe` on Windows) on your `PATH` (for example `~/.local/bin` or `%USERPROFILE%\.local\bin`).
+**Option A: Homebrew (macOS / Linux)**
 
-**Option B: Install with `go install` (Go 1.21+)**
+```sh
+brew install --cask delete-cloud/tap/next-prompt
+```
+
+*(If Homebrew prompts to trust the third-party tap first, run `brew trust delete-cloud/tap` and re-run the install command.)*
+
+**Option B: Download a prebuilt binary from GitHub Releases** (`darwin` / `linux` / `windows` × `amd64` / `arm64` static binaries), extract it, and place `next-prompt` (`next-prompt.exe` on Windows) on your `PATH` (for example `~/.local/bin` or `%USERPROFILE%\.local\bin`).
+
+**Option C: Install with `go install` (Go 1.21+)**
 
 ```sh
 go install github.com/delete-cloud/next-prompt/cmd/next-prompt@latest
@@ -33,7 +41,7 @@ go install github.com/delete-cloud/next-prompt/cmd/next-prompt@latest
 
 Make sure `$(go env GOPATH)/bin` (or `GOBIN`) is on your `PATH`.
 
-**Option C: Build from source (Go 1.21+)**
+**Option D: Build from source (Go 1.21+)**
 
 ```sh
 git clone https://github.com/delete-cloud/next-prompt.git
@@ -41,7 +49,7 @@ cd next-prompt
 go build -o ~/.local/bin/next-prompt ./cmd/next-prompt
 ```
 
-> Homebrew tap (`delete-cloud/homebrew-tap`) is not published yet—use Option A, B, or C. The source checkout and runtime data directory are completely decoupled; the binary runs standalone from any location.
+> The source checkout and runtime data directory are completely decoupled; the binary runs standalone from any location.
 
 ### 2. Configure a Model Provider (`next-prompt setup`)
 

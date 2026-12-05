@@ -55,6 +55,12 @@ homebrew_casks:
     description: Next-prompt prediction engine for coding agents
     binaries:
       - next-prompt
+    hooks:
+      post:
+        install_steps: |
+          on_macos do
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/next-prompt"]
+          end
     repository:
       owner: delete-cloud
       name: homebrew-tap
