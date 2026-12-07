@@ -114,14 +114,19 @@ next-prompt version
 
 ### Case B: Built-in direct provider (env var already set)
 Supported built-in providers: `openai`, `anthropic`, `deepseek`, `openrouter`, `google`, `moonshot`, `zai`, `ollama`.
-```sh
-# macOS / Linux
-next-prompt setup --provider deepseek --api-key-env DEEPSEEK_API_KEY --model deepseek-chat </dev/null
-```
-```powershell
-# Windows PowerShell (with next-prompt on current $env:PATH, or substitute the resolved executable path)
-"" | next-prompt setup --provider deepseek --api-key-env DEEPSEEK_API_KEY --model deepseek-chat
-```
+1. Verify the provider's live model IDs instead of guessing (works directly with the provider's env var such as `DEEPSEEK_API_KEY`):
+   ```sh
+   next-prompt models --provider deepseek --all
+   ```
+2. Run non-interactive setup (use `--api-key-env <VAR>` or pipe via `--api-key-stdin`; append `:nothink` where supported to reduce latency, and retry without `:nothink` if the upstream endpoint rejects the thinking parameter during probe):
+   ```sh
+   # macOS / Linux
+   next-prompt setup --provider deepseek --api-key-env DEEPSEEK_API_KEY --model "<model-id>:nothink" </dev/null
+   ```
+   ```powershell
+   # Windows PowerShell (with next-prompt on current $env:PATH, or substitute the resolved executable path)
+   "" | next-prompt setup --provider deepseek --api-key-env DEEPSEEK_API_KEY --model "<model-id>:nothink"
+   ```
 *(Because `next-prompt setup` persists credentials into `$NEXT_PROMPT_HOME/config.json` with `0600` on Unix / protected owner-only DACL on Windows, GUI hosts like Lody and Paseo will work even when they do not inherit shell environment variables.)*
 
 ### Case C: Custom OpenAI / Anthropic / Gemini-compatible gateway

@@ -195,10 +195,6 @@ go test -count=1 ./...         # Windows (no CGO required)
 
 For full architecture, wire protocol, filtering rules, cross-platform details, and security boundaries, see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) (Chinese).
 
-## Legacy Naming Compatibility
-
-This project was previously named `np-shadow` (`np` in `np-acp` and `t3-np` stands for `next-prompt`). Environment variables prefer `NEXT_PROMPT_*` while remaining compatible with `NP_SHADOW_*`; `install` and `uninstall` also recognize and clean up legacy hook markers.
-
 ## License
 
 [MIT](LICENSE)
