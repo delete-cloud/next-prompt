@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 type Request struct {
@@ -155,18 +156,48 @@ func exchange(ctx context.Context, target Target, endpoint *url.URL, body map[st
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		const summaryLimit = 240
-		summary, _ := io.ReadAll(io.LimitReader(resp.Body, summaryLimit+1))
-		message := string(summary)
-		if target.APIKey != "" {
-			message = strings.ReplaceAll(message, target.APIKey, "[redacted]")
-		}
-		if len(message) > summaryLimit {
-			message = message[:summaryLimit] + "…"
-		}
+		// Read one key length past the limit, so a key that starts before the
+		// cut is redacted whole instead of leaking the part before the cut.
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, int64(summaryLimit+len(target.APIKey)+1)))
+		message := errorSummary(string(raw), target.APIKey, summaryLimit)
 		return fmt.Errorf("llm %s HTTP %d: %s", target.Provider, resp.StatusCode, strings.TrimSpace(message))
 	}
 	if err := json.NewDecoder(resp.Body).Decode(reply); err != nil {
 		return fmt.Errorf("llm %s: decode response: %w", target.Provider, err)
 	}
 	return nil
+}
+
+// errorSummary keeps the first limit bytes of an upstream error body, with
+// every copy of key replaced by [redacted]. Redaction runs before the cut, so
+// a key straddling the limit never leaves a fragment, and the cut never splits
+// a UTF-8 character. An ellipsis marks a body that went on.
+func errorSummary(body, key string, limit int) string {
+	var b strings.Builder
+	i := 0
+	for i < limit && i < len(body) {
+		next := -1
+		if key != "" {
+			if j := strings.Index(body[i:], key); j >= 0 {
+				next = i + j
+			}
+		}
+		if next >= 0 && next < limit {
+			b.WriteString(body[i:next])
+			b.WriteString("[redacted]")
+			i = next + len(key)
+			continue
+		}
+		end := min(limit, len(body))
+		for end > i && end < len(body) && !utf8.RuneStart(body[end]) {
+			end--
+		}
+		b.WriteString(body[i:end])
+		i = end
+		break
+	}
+	if i < len(body) {
+		b.WriteString("…")
+	}
+	return b.String()
 }
