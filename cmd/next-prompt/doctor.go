@@ -1,0 +1,200 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+)
+
+type doctorDelivery struct {
+	handed, shadow, undelivered int
+}
+
+// doctor runs strictly read-only health diagnostics over config, host integrations, and recent
+// delivery telemetry. Exit code contract: 0 = healthy or advisory warnings only; 1 = actionable
+// hard errors (invalid config.json, no model configured, broken Paseo path, or failed --probe).
+func (a app) doctor(days float64, runProbe bool) (int, error) {
+	if days <= 0 {
+		days = 7
+	}
+	var hardErrors, warnings []string
+
+	if a.paused() {
+		warnings = append(warnings, "next-prompt is disabled (run 'next-prompt on' to resume)")
+	}
+
+	cfg, cfgErr := a.loadConfig()
+	if cfgErr != nil {
+		hardErrors = append(hardErrors, cfgErr.Error())
+		cfg = make(configuration)
+	}
+	models := modelChain(cfg)
+	if cfgErr == nil && len(models) == 0 {
+		hardErrors = append(hardErrors, "no model configured (run 'next-prompt setup')")
+	}
+
+	paseo, paseoErr := a.paseoPluginState()
+	if paseoErr != nil {
+		hardErrors = append(hardErrors, fmt.Sprintf("paseo config invalid: %v", paseoErr))
+	} else if paseo.present {
+		switch {
+		case paseo.broken:
+			hardErrors = append(hardErrors, fmt.Sprintf("paseo plugin %s (%s)", paseo.label, paseo.display))
+		case strings.HasPrefix(paseo.label, "disabled"):
+			warnings = append(warnings, fmt.Sprintf("paseo plugin %s (%s)", paseo.label, paseo.display))
+		}
+	}
+
+	if state := t3PatchState(a); strings.HasPrefix(state, "NOT APPLIED") || strings.HasPrefix(state, "ERROR") {
+		warnings = append(warnings, "T3 Code patch "+state)
+	}
+
+	if lodyEnabled(cfg) {
+		rt, reg := a.lodyRoots()
+		for _, entry := range lodyEntries(rt, reg) {
+			if !isLodyWrapped(entry.path) {
+				warnings = append(warnings, fmt.Sprintf("Lody %s %s is NOT WRAPPED (%s; run 'next-prompt install --only lody')", entry.source, entry.version, entry.path))
+			}
+		}
+	}
+
+	events, err := a.events(0)
+	if err != nil {
+		return 1, err
+	}
+	since := timestamp(time.Now()) - days*86400
+	stops := make(map[string]record)
+	for _, e := range events {
+		if e["kind"] == "stop" {
+			stops[str(e["stop_id"])] = e
+		}
+	}
+	ignored := ignoredSessions(events)
+	byBucket := make(map[string]*doctorDelivery)
+	var bucketNames []string
+	var totalPreds, apiErrors, dailyCapHits int
+	// claudeNotified and claudeAccepted intentionally span all Claude hosts (conservative: avoids
+	// false-positive missing-shim warnings for deliberate hook-only notify/paste users).
+	var claudeLodySDKShadow, claudeNotified, claudeAccepted int
+
+	for _, e := range events {
+		if number(e["ts"], 0) < since {
+			continue
+		}
+		switch e["kind"] {
+		case "accepted":
+			src := str(e["source"])
+			if src == "" {
+				src = str(stops[str(e["stop_id"])]["source"])
+			}
+			if src == "claude" {
+				claudeAccepted++
+			}
+		case "prediction":
+			if ignored[str(e["sid"])] {
+				continue
+			}
+			st := stops[str(e["stop_id"])]
+			host := object(st["host"])
+			if st != nil && isOrchestrated(host) {
+				continue
+			}
+			totalPreds++
+			outcome := predictionDeliveryOutcome(e)
+			src := stringOr(e["source"], "?")
+			if src == "claude" {
+				if notified, _ := e["notified"].(bool); notified {
+					claudeNotified++
+				}
+			}
+			switch outcome {
+			case "api_error":
+				apiErrors++
+			case "daily_cap":
+				dailyCapHits++
+			case "handed", "shadow", "undelivered":
+				bucket := src + "@" + stringOr(host["host"], "?")
+				row := byBucket[bucket]
+				if row == nil {
+					row = &doctorDelivery{}
+					byBucket[bucket] = row
+					bucketNames = append(bucketNames, bucket)
+				}
+				switch outcome {
+				case "handed":
+					row.handed++
+				case "shadow":
+					row.shadow++
+				case "undelivered":
+					row.undelivered++
+				}
+				if outcome == "shadow" && src == "claude" && st != nil &&
+					str(host["host"]) == "lody" &&
+					object(host["env"])["CLAUDE_CODE_ENTRYPOINT"] == "sdk-ts" {
+					claudeLodySDKShadow++
+				}
+			}
+		}
+	}
+
+	if claudeLodySDKShadow >= 3 && claudeNotified == 0 && !exists(a.path("notify")) && claudeAccepted == 0 {
+		warnings = append(warnings, fmt.Sprintf("claude@lody had %d shadow predictions via sdk-ts without claude-np shim (configure Lody Claude Code override to claude-np)", claudeLodySDKShadow))
+	}
+	if apiErrors > 0 && (apiErrors >= 3 || apiErrors*10 >= totalPreds) {
+		warnings = append(warnings, fmt.Sprintf("api_error: %d/%d predictions failed in last %.6g day(s)", apiErrors, totalPreds, days))
+	}
+	if dailyCapHits > 0 {
+		warnings = append(warnings, fmt.Sprintf("daily_cap hit %d time(s) in last %.6g day(s)", dailyCapHits, days))
+	}
+
+	probeSummary := ""
+	if runProbe && cfgErr == nil && len(models) > 0 {
+		rec := predict(context.Background(), probePrompt, "", models, cfg, 45*time.Second, 2)
+		if rec["text"] == nil {
+			hardErrors = append(hardErrors, fmt.Sprintf("probe failed (%s): %s", strings.Join(models, ", "), runePrefix(str(rec["error"]), 160)))
+		} else {
+			probeSummary = fmt.Sprintf("probe: ok (%s, %vms)", stringOr(rec["model_id"], models[0]), rec["ms"])
+		}
+	}
+
+	fmt.Printf("next-prompt doctor (last %.6g day(s))\n", days)
+	if len(models) > 0 {
+		fmt.Printf("  model: %s\n", strings.Join(models, ", "))
+	}
+	if probeSummary != "" {
+		fmt.Println("  " + probeSummary)
+	}
+	if len(bucketNames) > 0 {
+		slices.Sort(bucketNames)
+		fmt.Printf("\n  %-22s %7s %7s %11s\n", "bucket", "handed", "shadow", "undelivered")
+		for _, name := range bucketNames {
+			row := byBucket[name]
+			fmt.Printf("  %-22s %7d %7d %11d\n", runePrefix(name, 22), row.handed, row.shadow, row.undelivered)
+		}
+	}
+	if len(hardErrors) > 0 {
+		fmt.Println("\nerrors:")
+		for _, item := range hardErrors {
+			fmt.Println("  - " + item)
+		}
+	}
+	if len(warnings) > 0 {
+		fmt.Println("\nwarnings:")
+		for _, item := range warnings {
+			fmt.Println("  - " + item)
+		}
+	}
+	switch {
+	case len(hardErrors) > 0:
+		fmt.Printf("\nstatus: FAIL (%d error(s), %d warning(s))\n", len(hardErrors), len(warnings))
+		return 1, nil
+	case len(warnings) > 0:
+		fmt.Printf("\nstatus: OK (%d warning(s))\n", len(warnings))
+		return 0, nil
+	default:
+		fmt.Println("\nstatus: OK")
+		return 0, nil
+	}
+}

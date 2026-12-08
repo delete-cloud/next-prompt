@@ -54,7 +54,7 @@ func resolveVersionFrom(ldflagsVersion string, info *debug.BuildInfo) string {
 	return "dev"
 }
 
-const commands = "setup, hook, worker, turn-start, turn, accepted, last, paste, off, on, notify, history, model, models, probe, acp-shim, np-acp, claude-shim, install, uninstall, status, report, replay, judge, ignore, seed, version"
+const commands = "setup, hook, worker, turn-start, turn, accepted, last, paste, off, on, notify, history, model, models, probe, acp-shim, np-acp, claude-shim, install, uninstall, status, doctor, report, replay, judge, ignore, seed, version"
 
 func main() {
 	name := filepath.Base(os.Args[0])
@@ -106,7 +106,7 @@ func run(args []string) int {
 	var reportDays float64
 	var show int
 	var maxAge float64
-	var asJSON, all, judge bool
+	var asJSON, all, judge, doctorProbe bool
 	var replay replayOptions
 	var setupOpts setupOptions
 	var reason string
@@ -128,6 +128,9 @@ func run(args []string) int {
 		flags.BoolVar(&setupOpts.install, "install", false, "run next-prompt install after saving configuration")
 	case "install", "uninstall":
 		flags.StringVar(&only, "only", "", "comma-separated install targets")
+	case "doctor":
+		flags.BoolVar(&doctorProbe, "probe", false, "run a live test prediction against the configured model")
+		flags.Float64Var(&reportDays, "days", 7, "days of history to inspect")
 	case "report":
 		flags.BoolVar(&judge, "judge", false, "grade predictions with a model")
 		flags.Float64Var(&reportDays, "days", 7, "days to include")
@@ -136,6 +139,8 @@ func run(args []string) int {
 	case "replay":
 		flags.StringVar(&replay.models, "models", "", "comma-separated model IDs for a new replay")
 		flags.StringVar(&replay.run, "run", "", "read an existing run")
+		flags.StringVar(&replay.scope, "scope", "all", "turn selection scope: all or shadow")
+		flags.StringVar(&replay.since, "since", "", "earliest stop timestamp (RFC3339, YYYY-MM-DD, or unix seconds; intersects with explicit --days)")
 		flags.Float64Var(&replay.days, "days", 30, "days to include")
 		flags.IntVar(&replay.limit, "limit", 40, "newest turns to replay")
 		flags.BoolVar(&replay.show, "show", false, "show each turn")
@@ -211,9 +216,12 @@ func run(args []string) int {
 		err = a.install(only, cmd == "uninstall")
 	case "status":
 		err = a.status()
+	case "doctor":
+		status, err = a.doctor(reportDays, doctorProbe)
 	case "report":
 		err = a.report(reportDays, show, all, judge)
 	case "replay":
+		replay.daysSet = setFlag(flags, "days")
 		err = a.replay(replay)
 	case "ignore":
 		err = a.ignore(positional, reason)

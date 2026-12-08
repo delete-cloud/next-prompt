@@ -40,6 +40,67 @@ func t3PatchState(a app) string {
 	return fmt.Sprintf("ERROR at %s: %s", when, runePrefix(what, 200))
 }
 
+type paseoState struct {
+	present bool
+	label   string
+	display string
+	broken  bool
+}
+
+func (a app) paseoPluginState() (paseoState, error) {
+	paseoPath := a.paseoConfigPath()
+	data, err := os.ReadFile(paseoPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return paseoState{}, nil
+	}
+	if err != nil {
+		return paseoState{}, err
+	}
+	paseoCfg, plugins, err := decodePaseoConfig(paseoPath, data)
+	if err != nil {
+		return paseoState{}, err
+	}
+	raw, ok := plugins["next-prompt"]
+	if !ok {
+		return paseoState{present: true, label: "MISSING", display: paseoPath}, nil
+	}
+	entry := object(raw)
+	pluginDir := str(entry["path"])
+	display := stringOr(pluginDir, paseoPath)
+	globalEnabled, _ := paseoCfg["pluginsEnabled"].(bool)
+	entryEnabled, hasEnabled := entry["enabled"].(bool)
+	switch {
+	case !globalEnabled:
+		return paseoState{present: true, label: "disabled (pluginsEnabled=false)", display: display}, nil
+	case hasEnabled && !entryEnabled:
+		return paseoState{present: true, label: "disabled", display: display}, nil
+	case str(entry["source"]) == "directory" && pluginDir != "" && !exists(pluginDir):
+		return paseoState{present: true, label: "BROKEN (missing path)", display: display, broken: true}, nil
+	default:
+		return paseoState{present: true, label: "configured", display: display}, nil
+	}
+}
+
+// predictionDeliveryOutcome classifies a prediction event for status and doctor.
+// Live report's shadow column equals status's shadow + undelivered.
+func predictionDeliveryOutcome(e record) string {
+	outcome := str(e["filter"])
+	if outcome == "" && truthy(e["stale"]) {
+		outcome = "stale"
+	}
+	if outcome == "" {
+		switch {
+		case predictionHanded(e):
+			return "handed"
+		case hasDeliveryChannel(e):
+			return "undelivered"
+		default:
+			return "shadow"
+		}
+	}
+	return outcome
+}
+
 func (a app) status() error {
 	state := "enabled"
 	if exists(a.path("disabled")) {
@@ -79,33 +140,12 @@ func (a app) status() error {
 		fmt.Printf("  ACP adapter %-8s %s np-acp  (any agent: Custom ACP command)\n", "np-acp", exe)
 		fmt.Printf("  Claude Code %s claude-shim  (Lody executable override via claude-np)\n", exe)
 	}
-	paseoPath := a.paseoConfigPath()
-	if data, err := os.ReadFile(paseoPath); err == nil {
-		paseoCfg, plugins, err := decodePaseoConfig(paseoPath, data)
-		if err != nil {
-			return err
-		}
-		if raw, ok := plugins["next-prompt"]; ok {
-			entry := object(raw)
-			pluginDir := str(entry["path"])
-			display := stringOr(pluginDir, paseoPath)
-			globalEnabled, _ := paseoCfg["pluginsEnabled"].(bool)
-			entryEnabled, hasEnabled := entry["enabled"].(bool)
-			switch {
-			case !globalEnabled:
-				fmt.Printf("  paseo plugin   disabled (pluginsEnabled=false)  (%s)\n", display)
-			case hasEnabled && !entryEnabled:
-				fmt.Printf("  paseo plugin   disabled  (%s)\n", display)
-			case str(entry["source"]) == "directory" && pluginDir != "" && !exists(pluginDir):
-				fmt.Printf("  paseo plugin   BROKEN (missing path)  (%s)\n", display)
-			default:
-				fmt.Printf("  paseo plugin   configured  (%s)\n", display)
-			}
-		} else {
-			fmt.Printf("  paseo plugin   MISSING  (%s)\n", paseoPath)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	paseo, err := a.paseoPluginState()
+	if err != nil {
 		return err
+	}
+	if paseo.present {
+		fmt.Printf("  paseo plugin   %s  (%s)\n", paseo.label, paseo.display)
 	}
 	cfg := a.config()
 	if lodyEnabled(cfg) {
@@ -162,22 +202,7 @@ func (a app) status() error {
 		}
 		counts[k] = count
 		if k.kind == "prediction" {
-			outcome := str(e["filter"])
-			if outcome == "" && truthy(e["stale"]) {
-				outcome = "stale"
-			}
-			// Live report's shadow column equals status's shadow + undelivered.
-			if outcome == "" {
-				switch {
-				case predictionHanded(e):
-					outcome = "handed"
-				case hasDeliveryChannel(e):
-					outcome = "undelivered"
-				default:
-					outcome = "shadow"
-				}
-			}
-			filters[outcome]++
+			filters[predictionDeliveryOutcome(e)]++
 			usage := object(e["usage"])
 			in += int(number(usage["input_tokens"], 0))
 			out += int(number(usage["output_tokens"], 0))

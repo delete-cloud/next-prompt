@@ -296,6 +296,16 @@ func reportMean(values []int) any {
 	return sum / len(values)
 }
 
+func acceptedStopIDs(events []record) map[string]bool {
+	taken := make(map[string]bool)
+	for _, e := range events {
+		if e["kind"] == "accepted" {
+			taken[str(e["stop_id"])] = true
+		}
+	}
+	return taken
+}
+
 func (a app) report(days float64, show int, all, grade bool) error {
 	events, err := a.events(0)
 	if err != nil {
@@ -322,12 +332,7 @@ func (a app) report(days float64, show int, all, grade bool) error {
 		}
 		fmt.Printf("judged %d new predictions\n\n", count)
 	}
-	taken := make(map[string]bool)
-	for _, e := range events {
-		if e["kind"] == "accepted" {
-			taken[str(e["stop_id"])] = true
-		}
-	}
+	taken := acceptedStopIDs(events)
 	type comparison struct {
 		primary, alt reportStats
 		primaryName  string

@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -11,18 +14,55 @@ import (
 )
 
 type replayOptions struct {
-	models, run string
-	days        float64
-	limit       int
-	show, judge bool
+	models, run, scope, since string
+	days                      float64
+	daysSet                   bool
+	limit                     int
+	show, judge               bool
 }
 
 type replayTurn struct {
-	stop, actual string
-	predictions  map[string]record
+	stop, source, actual string
+	predictions          map[string]record
+}
+
+func parseReplaySince(raw string) (float64, error) {
+	trimmed := trim(raw)
+	if trimmed == "" {
+		return 0, fmt.Errorf("invalid --since %q (expected RFC3339, YYYY-MM-DD, or unix timestamp)", raw)
+	}
+	if ts, err := strconv.ParseFloat(trimmed, 64); err == nil && !math.IsNaN(ts) && !math.IsInf(ts, 0) && ts > 0 {
+		return ts, nil
+	}
+	if t, err := time.Parse(time.RFC3339, trimmed); err == nil {
+		return timestamp(t), nil
+	}
+	if t, err := time.ParseInLocation("2006-01-02", trimmed, time.Local); err == nil {
+		return timestamp(t), nil
+	}
+	return 0, fmt.Errorf("invalid --since %q (expected RFC3339, YYYY-MM-DD, or unix timestamp)", raw)
 }
 
 func (a app) replay(options replayOptions) error {
+	scope := strings.ToLower(trim(options.scope))
+	if scope == "" {
+		scope = "all"
+	}
+	if scope != "all" && scope != "shadow" {
+		return fmt.Errorf("invalid --scope %q (expected all or shadow)", options.scope)
+	}
+	since := timestamp(time.Now()) - options.days*86400
+	if options.since != "" {
+		parsed, err := parseReplaySince(options.since)
+		if err != nil {
+			return err
+		}
+		if options.daysSet {
+			since = max(since, parsed)
+		} else {
+			since = parsed
+		}
+	}
 	models := commaList(options.models)
 	if options.run == "" {
 		if len(models) < 2 {
@@ -39,17 +79,17 @@ func (a app) replay(options replayOptions) error {
 		return err
 	}
 	cfg := a.config()
-	pairs, _ := reportPairs(events, timestamp(time.Now())-options.days*86400)
+	pairs, _ := reportPairs(events, since)
 	run := options.run
 	var turns []replayTurn
 	if run != "" {
-		models, turns = storedReplay(events, pairs, run)
+		models, turns = storedReplay(events, pairs, run, scope)
 		if len(turns) == 0 {
-			return fmt.Errorf("no stored replay named %s", run)
+			return fmt.Errorf("no stored replay named %s matching scope %s", run, scope)
 		}
 	} else {
 		run = replayID(events, time.Now())
-		turns, err = a.runReplay(events, cfg, pairs, models, run, options.limit)
+		turns, err = a.runReplay(events, cfg, pairs, models, run, scope, options.limit)
 		if err != nil {
 			return err
 		}
@@ -80,6 +120,8 @@ func (a app) replay(options replayOptions) error {
 		}
 	}
 	printComparison(fmt.Sprintf("\nreplay %s, same turns and same context:", run), models, rows)
+	printReplayUtility(models, rows)
+	printReplayBySource(models, turns, judges)
 	if options.show {
 		fmt.Println()
 		for _, turn := range turns {
@@ -119,10 +161,68 @@ func replayID(events []record, now time.Time) string {
 	return id
 }
 
-func storedReplay(events []record, pairs []reportPair, run string) ([]string, []replayTurn) {
+func printReplayUtility(models []string, rows []reportStats) {
+	hasJudged := false
+	for _, r := range rows {
+		if r.judged > 0 {
+			hasJudged = true
+			break
+		}
+	}
+	if !hasJudged {
+		return
+	}
+	fmt.Println("\njudge utility (precision=same/shown, coverage=same/turns, U(λ)=same-λ*different):")
+	for i, r := range rows {
+		diff := r.judged - r.same - r.partial
+		prec := 100 * float64(r.same) / float64(max(1, r.shown))
+		cov := 100 * float64(r.same) / float64(max(1, r.pairs))
+		u05 := float64(r.same) - 0.5*float64(diff)
+		u10 := float64(r.same) - float64(diff)
+		fmt.Printf("  %-40s prec=%4.0f%%  cov=%4.0f%%  diff=%4d  U(0.5)=%6.1f  U(1.0)=%6.1f\n",
+			runePrefix(models[i], 40), prec, cov, diff, u05, u10)
+	}
+}
+
+func printReplayBySource(models []string, turns []replayTurn, judges map[judgeID]string) {
+	bySource := make(map[string][]replayTurn)
+	for _, turn := range turns {
+		src := stringOr(turn.source, "?")
+		bySource[src] = append(bySource[src], turn)
+	}
+	if len(bySource) < 2 {
+		return
+	}
+	var sources []string
+	for src := range bySource {
+		sources = append(sources, src)
+	}
+	slices.Sort(sources)
+	for _, src := range sources {
+		subset := bySource[src]
+		rows := make([]reportStats, len(models))
+		for i, model := range models {
+			rows[i].pairs = len(subset)
+			for _, turn := range subset {
+				rec := turn.predictions[model]
+				rows[i].tally(rec, turn.actual, judges[judgeID{turn.stop, str(rec["text"])}], false, 0, true)
+			}
+		}
+		printComparison(fmt.Sprintf("\nreplay breakdown, source=%s (%d turns):", src, len(subset)), models, rows)
+	}
+}
+
+func storedReplay(events []record, pairs []reportPair, run, scope string) ([]string, []replayTurn) {
+	accepted := acceptedStopIDs(events)
 	actuals := make(map[string]string)
+	sources := make(map[string]string)
 	for _, pair := range pairs {
-		actuals[str(pair.stop["stop_id"])] = str(pair.prompt["prompt"])
+		if scope == "shadow" && !replayEligible(pair, scope, accepted) {
+			continue
+		}
+		id := str(pair.stop["stop_id"])
+		actuals[id] = str(pair.prompt["prompt"])
+		sources[id] = str(pair.stop["source"])
 	}
 	modelSeen := make(map[string]bool)
 	turns := make(map[string]replayTurn)
@@ -135,7 +235,7 @@ func storedReplay(events []record, pairs []reportPair, run string) ([]string, []
 		}
 		turn, exists := turns[id]
 		if !exists {
-			turn = replayTurn{id, actual, make(map[string]record)}
+			turn = replayTurn{id, stringOr(sources[id], str(e["source"])), actual, make(map[string]record)}
 			turns[id] = turn
 			ids = append(ids, id)
 		}
@@ -155,14 +255,31 @@ func storedReplay(events []record, pairs []reportPair, run string) ([]string, []
 	return models, complete
 }
 
-func (a app) runReplay(events []record, cfg configuration, pairs []reportPair, models []string, run string, limit int) ([]replayTurn, error) {
+func replayEligible(pair reportPair, scope string, accepted map[string]bool) bool {
+	if !pair.typed(false) || truthy(pair.stop["skip"]) || trim(str(pair.stop["assistant"])) == "" {
+		return false
+	}
+	if scope != "shadow" {
+		return true
+	}
+	if pair.primary == nil || hasDeliveryChannel(pair.primary) || predictionHanded(pair.primary) {
+		return false
+	}
+	return !accepted[str(pair.stop["stop_id"])]
+}
+
+func (a app) runReplay(events []record, cfg configuration, pairs []reportPair, models []string, run, scope string, limit int) ([]replayTurn, error) {
+	accepted := acceptedStopIDs(events)
 	var eligible []reportPair
 	for _, pair := range pairs {
-		if pair.typed(false) && !truthy(pair.stop["skip"]) && trim(str(pair.stop["assistant"])) != "" {
+		if replayEligible(pair, scope, accepted) {
 			eligible = append(eligible, pair)
 		}
 	}
 	todo := recent(eligible, limit)
+	if scope == "shadow" {
+		fmt.Printf("scope=shadow: %d eligible turns (excludes live-channel, notified, accepted, and Confer turns; note: pre-P0-1 notification exposure is unknown and non-shim claude@lody may still show Claude native ghost text)\n", len(eligible))
+	}
 	fmt.Printf("replaying %d turns x %d models = %d requests\n", len(todo), len(models), len(todo)*len(models))
 	var turns []replayTurn
 	ctx := context.Background()
@@ -190,7 +307,7 @@ func (a app) runReplay(events []record, cfg configuration, pairs []reportPair, m
 			}(i, model)
 		}
 		workers.Wait()
-		turn := replayTurn{id, str(pair.prompt["prompt"]), make(map[string]record)}
+		turn := replayTurn{id, source, str(pair.prompt["prompt"]), make(map[string]record)}
 		for i, pred := range preds {
 			model := models[i]
 			pred["v"], pred["kind"], pred["run"], pred["stop_id"] = 1, "replay", run, id
