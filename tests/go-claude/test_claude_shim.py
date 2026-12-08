@@ -121,8 +121,11 @@ class ClaudeShimTests(unittest.TestCase):
             rest.append(json.loads(line))
 
     def events(self, kind):
-        path = self.data / "events.jsonl"
-        rows = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+        rows = []
+        for name in ("events.jsonl", "eval.jsonl"):
+            path = self.data / name
+            if path.is_file():
+                rows.extend(path.read_text(encoding="utf-8").splitlines())
         return [event for event in map(json.loads, rows) if event["kind"] == kind]
 
     def wait_for(self, predicate):

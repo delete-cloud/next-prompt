@@ -51,10 +51,10 @@ func sortedSIDs(set map[string]bool) []string {
 	return out
 }
 
-// readIgnoredFile reads ignored.json without locking. Safe because writes use rename-atomic
-// atomicFile and Windows reads use FILE_SHARE_DELETE via readFileShareDelete.
+// readIgnoredFileUnlocked reads and parses ignored.json without taking .next-prompt-ignored.lock.
+// Callers must either already hold .next-prompt-ignored.lock or go through readIgnoredFile.
 // Corrupt JSON or unsupported future versions are classified cleanly instead of bricking readers.
-func (a app) readIgnoredFile() (ignoredStore, ignoredFileStatus, error) {
+func (a app) readIgnoredFileUnlocked() (ignoredStore, ignoredFileStatus, error) {
 	data, err := readFileShareDelete(a.path("ignored.json"))
 	if errors.Is(err, os.ErrNotExist) {
 		return ignoredStore{}, ignoredFileMissing, nil
@@ -80,6 +80,22 @@ func (a app) readIgnoredFile() (ignoredStore, ignoredFileStatus, error) {
 		return ignoredStore{}, ignoredFileCorrupt, nil
 	}
 	return store, ignoredFileOK, nil
+}
+
+// readIgnoredFile reads ignored.json, taking a shared lock on .next-prompt-ignored.lock when it
+// exists so concurrent atomic rewrites do not collide on Windows. It never creates the lock file,
+// preserving strict read-only behavior for commands like doctor, report, and replay.
+func (a app) readIgnoredFile() (ignoredStore, ignoredFileStatus, error) {
+	lock, err := os.OpenFile(a.path(".next-prompt-ignored.lock"), os.O_RDONLY, 0)
+	if err == nil {
+		defer lock.Close()
+		if err := flock(lock, lockShared); err != nil {
+			return ignoredStore{}, ignoredFileMissing, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return ignoredStore{}, ignoredFileMissing, err
+	}
+	return a.readIgnoredFileUnlocked()
 }
 
 func (a app) writeIgnoredFile(sids map[string]bool, offset int64) error {
@@ -163,7 +179,7 @@ func (a app) checkIgnoredWritableLocked() error {
 		return err
 	}
 	defer lock.Close()
-	saved, status, err := a.readIgnoredFile()
+	saved, status, err := a.readIgnoredFileUnlocked()
 	if err != nil {
 		return err
 	}
@@ -181,7 +197,7 @@ func (a app) syncIgnoredLocked(allEvents []record, eventsSize int64) error {
 		return err
 	}
 	defer lock.Close()
-	saved, status, err := a.readIgnoredFile()
+	saved, status, err := a.readIgnoredFileUnlocked()
 	if err != nil {
 		return err
 	}
@@ -239,7 +255,7 @@ func (a app) reconcileAndLoadIgnored() (map[string]bool, error) {
 	}
 	defer lock.Close()
 
-	saved, status, err = a.readIgnoredFile()
+	saved, status, err = a.readIgnoredFileUnlocked()
 	if err != nil {
 		return nil, err
 	}

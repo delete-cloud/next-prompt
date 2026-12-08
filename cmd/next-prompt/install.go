@@ -262,7 +262,7 @@ func atomicFile(path string, data []byte, mode os.FileMode) error {
 		return err
 	}
 	defer os.Remove(staged)
-	return os.Rename(staged, path)
+	return replaceFile(staged, path)
 }
 
 func writeExactBackup(path string, data []byte) error {

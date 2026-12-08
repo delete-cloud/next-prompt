@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -41,26 +42,69 @@ func eventOpenFlags(flags int) int {
 	return flags
 }
 
-// readFileShareDelete opens a file for reading with FILE_SHARE_DELETE so concurrent
-// atomicFile renames (MoveFileExW) do not fail with a sharing violation on Windows.
+func isWindowsTransientShareErr(err error) bool {
+	var se syscall.Errno
+	if errors.As(err, &se) {
+		switch windows.Errno(se) {
+		case windows.ERROR_ACCESS_DENIED, windows.ERROR_SHARING_VIOLATION, windows.ERROR_LOCK_VIOLATION:
+			return true
+		}
+	}
+	var we windows.Errno
+	if errors.As(err, &we) {
+		switch we {
+		case windows.ERROR_ACCESS_DENIED, windows.ERROR_SHARING_VIOLATION, windows.ERROR_LOCK_VIOLATION:
+			return true
+		}
+	}
+	return false
+}
+
+// replaceFile atomically replaces dst with src, retrying briefly on transient Windows
+// sharing/access errors when an uncoordinated reader (e.g., AV/indexer or pre-lock read)
+// holds a handle to dst during MoveFileExW.
+func replaceFile(src, dst string) error {
+	var err error
+	for attempt := 0; attempt < 25; attempt++ {
+		err = os.Rename(src, dst)
+		if err == nil || !isWindowsTransientShareErr(err) {
+			return err
+		}
+		time.Sleep(time.Duration(min(2*(attempt+1), 10)) * time.Millisecond)
+	}
+	return err
+}
+
+// readFileShareDelete opens a file for reading with FILE_SHARE_DELETE and retries
+// briefly on transient Windows sharing/access errors during concurrent atomic renames.
 func readFileShareDelete(path string) ([]byte, error) {
 	namePtr, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return nil, err
 	}
-	h, err := windows.CreateFile(
-		namePtr,
-		windows.GENERIC_READ,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
-		nil,
-		windows.OPEN_EXISTING,
-		windows.FILE_ATTRIBUTE_NORMAL,
-		0,
-	)
-	if err != nil {
+	var h windows.Handle
+	for attempt := 0; attempt < 25; attempt++ {
+		h, err = windows.CreateFile(
+			namePtr,
+			windows.GENERIC_READ,
+			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+			nil,
+			windows.OPEN_EXISTING,
+			windows.FILE_ATTRIBUTE_NORMAL,
+			0,
+		)
+		if err == nil {
+			break
+		}
 		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
 			return nil, os.ErrNotExist
 		}
+		if !isWindowsTransientShareErr(err) {
+			return nil, err
+		}
+		time.Sleep(time.Duration(min(2*(attempt+1), 10)) * time.Millisecond)
+	}
+	if err != nil {
 		return nil, err
 	}
 	f := os.NewFile(uintptr(h), path)

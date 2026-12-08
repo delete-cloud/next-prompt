@@ -34,6 +34,8 @@ func eventOpenFlags(flags int) int { return flags }
 
 func readFileShareDelete(path string) ([]byte, error) { return os.ReadFile(path) }
 
+func replaceFile(src, dst string) error { return os.Rename(src, dst) }
+
 func createPrivateFileExclusive(path string) (*os.File, error) {
 	return os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
 }

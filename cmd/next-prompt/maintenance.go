@@ -43,7 +43,7 @@ func (a app) ignore(sessions []string, reason string) error {
 		}
 	}
 	inEvents := ignoredSessions(events)
-	saved, status, err := a.readIgnoredFile()
+	saved, status, err := a.readIgnoredFileUnlocked()
 	if err != nil {
 		return err
 	}

@@ -571,7 +571,15 @@ func TestIgnoredConcurrentReadAndAtomicRewrite(t *testing.T) {
 	if err := a.ensureDirs(); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.writeIgnoredFile(map[string]bool{"s0": true}, 10); err != nil {
+	writeLocked := func(sids map[string]bool, offset int64) error {
+		lock, err := a.openIgnoredLock()
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+		return a.writeIgnoredFile(sids, offset)
+	}
+	if err := writeLocked(map[string]bool{"s0": true}, 10); err != nil {
 		t.Fatal(err)
 	}
 	var wg sync.WaitGroup
@@ -594,7 +602,7 @@ func TestIgnoredConcurrentReadAndAtomicRewrite(t *testing.T) {
 		sids := map[string]bool{"s0": true}
 		for i := 1; i <= 40; i++ {
 			sids[fmt.Sprintf("s%d", i)] = true
-			if err := a.writeIgnoredFile(sids, int64(10+i)); err != nil {
+			if err := writeLocked(sids, int64(10+i)); err != nil {
 				errCh <- fmt.Errorf("writer failed at %d: %v", i, err)
 				return
 			}
@@ -604,5 +612,9 @@ func TestIgnoredConcurrentReadAndAtomicRewrite(t *testing.T) {
 	close(errCh)
 	for err := range errCh {
 		t.Fatal(err)
+	}
+	saved, status, err := a.readIgnoredFile()
+	if err != nil || status != ignoredFileOK || len(saved.SIDs) != 41 || saved.SyncedOffset != 50 {
+		t.Fatalf("final ignored.json = (%+v, %v, %v), want 41 sids at offset 50", saved, status, err)
 	}
 }
