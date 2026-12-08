@@ -361,13 +361,20 @@ func skipACP(args []string, always bool) bool {
 
 func runACP(source string, argv, args []string, always bool) int {
 	if skipACP(args, always) {
-		return execPassthrough(argv)
+		return passthroughExec(argv)
 	}
 	a, err := newApp()
-	if err != nil || a.paused() || a.ensureDirs() != nil {
-		return execPassthrough(argv)
+	if err != nil || a.paused() {
+		return passthroughExec(argv)
 	}
-	return a.proxyACP(source, argv)
+	_, host := hostInfo(source)
+	if isOrchestrated(host) {
+		return passthroughExec(argv)
+	}
+	if a.ensureDirs() != nil {
+		return passthroughExec(argv)
+	}
+	return a.proxyACP(source, argv, host)
 }
 
 func acpExecStatus(err error) int {

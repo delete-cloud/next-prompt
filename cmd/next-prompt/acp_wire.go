@@ -44,6 +44,7 @@ type acpWork struct {
 type acpProxy struct {
 	app          app
 	source       string
+	host         record
 	output       io.Writer
 	outMu        sync.Mutex
 	boundary     bool
@@ -64,9 +65,17 @@ type acpProxy struct {
 }
 
 func newACPProxy(a app, source string, output io.Writer) *acpProxy {
+	return newACPProxyWithHost(a, source, output, nil)
+}
+
+func newACPProxyWithHost(a app, source string, output io.Writer, host record) *acpProxy {
 	ctx, cancel := context.WithCancel(context.Background())
+	if host != nil {
+		host = copyRecord(host)
+		host["shim"] = true
+	}
 	s := &acpProxy{
-		app: a, source: source, output: output, boundary: true, pending: make(map[string]acpPending),
+		app: a, source: source, host: host, output: output, boundary: true, pending: make(map[string]acpPending),
 		sessions: make(map[string]*acpSession), wake: make(chan struct{}, 1), done: make(chan struct{}), cancel: cancel,
 	}
 	go s.persist(ctx)
@@ -110,7 +119,7 @@ func (s *acpProxy) persist(ctx context.Context) {
 	defer close(s.done)
 	var predictors sync.WaitGroup
 	defer predictors.Wait()
-	var host record
+	host := s.host
 	for range s.wake {
 		s.mu.Lock()
 		work, closed := s.queue, s.closed

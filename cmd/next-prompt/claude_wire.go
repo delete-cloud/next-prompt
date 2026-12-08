@@ -36,9 +36,13 @@ type claudeShim struct {
 	workers             sync.WaitGroup
 }
 
-func newClaudeShim(a app, sid string, out io.Writer) *claudeShim {
+func newClaudeShim(a app, sid string, out io.Writer, host record) *claudeShim {
 	ctx, cancel := context.WithCancel(context.Background())
-	_, host := hostInfo("claude")
+	if host == nil {
+		_, host = hostInfo("claude")
+	} else {
+		host = copyRecord(host)
+	}
 	host["shim"] = true
 	cwd, _ := os.Getwd()
 	return &claudeShim{app: a, output: out, sid: sid, cwd: cwd, host: host, showNative: a.claudeNative(),

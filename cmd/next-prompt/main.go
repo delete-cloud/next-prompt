@@ -318,12 +318,25 @@ func (a app) adapterStart(input io.Reader, output io.Writer) {
 	a.logError("turn-start", a.handleAdapterStart(input, output))
 }
 
-func (a app) handleAdapterStart(input io.Reader, output io.Writer) error {
-	if err := a.ensureDirs(); err != nil {
-		return err
+func isOrchestratedAdapter(turn record) bool {
+	if isOrchestrated(object(turn["host"])) {
+		return true
 	}
+	// Primary Confer ancestry coverage lives in hooks and shims; checking procHost here
+	// also guards direct Confer-spawned adapter CLI invocations whose JSON omits chain.
+	_, procHost := hostInfo(str(turn["source"]))
+	return isOrchestrated(procHost)
+}
+
+func (a app) handleAdapterStart(input io.Reader, output io.Writer) error {
 	turn, err := adapterInput(input)
 	if err != nil {
+		return err
+	}
+	if isOrchestratedAdapter(turn) {
+		return writeJSON(output, clear(stringOr(turn["sid"], "unknown"), "orchestrated"))
+	}
+	if err := a.ensureDirs(); err != nil {
 		return err
 	}
 	message, err := a.turnStarted(turn)
@@ -356,14 +369,18 @@ func (a app) adapterEnd(input io.Reader, output *os.File) {
 }
 
 func (a app) handleAdapterEnd(input io.Reader, sid *any, deliver deliverMessage) error {
-	if err := a.ensureDirs(); err != nil {
-		return err
-	}
 	turn, err := adapterInput(input)
 	if err != nil {
 		return err
 	}
 	*sid = stringOr(turn["sid"], "unknown")
+	if isOrchestratedAdapter(turn) {
+		_, err := deliver(clear(*sid, "orchestrated"))
+		return err
+	}
+	if err := a.ensureDirs(); err != nil {
+		return err
+	}
 	cfg := a.config()
 	stop, err := a.recordTurnEnd(turn, cfg)
 	if err != nil {

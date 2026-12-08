@@ -205,10 +205,17 @@ func runClaude(args []string) int {
 	// must refer to the actual executable, even when the override is a symlink.
 	argv := append([]string{real}, args...)
 	if claudeOption(args, "--output-format") != "stream-json" || env("SHIM") != "" ||
-		os.Getenv("LODY_TITLE_AGENT") != "" || a.paused() || a.ensureDirs() != nil {
-		return execPassthrough(argv)
+		os.Getenv("LODY_TITLE_AGENT") != "" || a.paused() {
+		return passthroughExec(argv)
+	}
+	_, host := hostInfo("claude")
+	if isOrchestrated(host) {
+		return passthroughExec(argv)
+	}
+	if a.ensureDirs() != nil {
+		return passthroughExec(argv)
 	}
 	sid := stringOr(claudeOption(args, "--resume", "-r"), claudeOption(args, "--session-id"))
-	shim := newClaudeShim(a, sid, os.Stdout)
+	shim := newClaudeShim(a, sid, os.Stdout, host)
 	return runStdioProxy("claude-np", argv, shim.readInput, shim.writeOutput, shim.closeOutput, shim.drain)
 }

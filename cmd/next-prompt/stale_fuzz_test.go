@@ -63,8 +63,15 @@ func FuzzStaleCheckMatchesFullScan(f *testing.F) {
 			if i == followAt {
 				kind := []string{"prompt", "start", "stop"}[rng.Intn(3)]
 				e := record{"v": 1, "kind": kind, "sid": "s1", "ts": now + float64(1+rng.Intn(30))}
-				if rng.Intn(4) == 0 {
-					e["skip"] = "continuation"
+				if kind == "stop" {
+					switch rng.Intn(4) {
+					case 0:
+						e["skip"] = "continuation"
+					case 1:
+						e["skip"], e["outcome"], e["reason"], e["assistant"], e["assistant_len"] = "failed", "failed", "shutdown", "", float64(0)
+					case 2:
+						e["skip"], e["reason"], e["assistant"], e["assistant_len"] = "reason:shutdown", "shutdown", "", float64(0)
+					}
 				}
 				events = append(events, e)
 			}

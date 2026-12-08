@@ -34,8 +34,8 @@ const (
 	proxyDisconnectKill  = 350 * time.Millisecond
 )
 
-func (a app) proxyACP(source string, argv []string) int {
-	proxy := newACPProxy(a, source, os.Stdout)
+func (a app) proxyACP(source string, argv []string, host record) int {
+	proxy := newACPProxyWithHost(a, source, os.Stdout, host)
 	// Agent EOF leaves the host connected, so drain may still deliver; a failed host write closes output.
 	return runStdioProxy("np-acp", argv, proxy.fromHost, proxy.forwardAgent, func() {}, proxy.drain)
 }

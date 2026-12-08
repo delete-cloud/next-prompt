@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-func (a app) notification(text, source string) {}
+func (a app) notification(text, source string) bool { return false }
 
 func (a app) paste(maxAge float64, source string) (int, error) {
 	pred, _, err := a.latestSuggestion(maxAge, source)

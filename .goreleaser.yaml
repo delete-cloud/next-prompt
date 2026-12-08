@@ -45,9 +45,7 @@ changelog:
   sort: asc
   filters:
     exclude:
-      - "^docs:"
-      - "^test:"
-      - "^chore:"
+      - '^(docs|test|chore|ci)(\([^)]*\))?!?:'
 
 homebrew_casks:
   - name: next-prompt

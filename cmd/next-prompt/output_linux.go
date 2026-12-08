@@ -11,13 +11,13 @@ import (
 	"time"
 )
 
-func (a app) notification(text, source string) {
+func (a app) notification(text, source string) bool {
 	if !exists(a.path("notify")) {
-		return
+		return false
 	}
 	exe, err := exec.LookPath("notify-send")
 	if err != nil {
-		return
+		return false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -26,7 +26,9 @@ func (a app) notification(text, source string) {
 			err = ctx.Err()
 		}
 		a.logError("notify", err)
+		return false
 	}
+	return true
 }
 
 func (a app) paste(maxAge float64, source string) (int, error) {

@@ -23,12 +23,14 @@ var (
 	hostEnvNames  = strings.Fields("T3 CONFER DEVIN CODEX AGY ANTIGRAVITY PASEO LODY")
 	harnessBins   = strings.Fields("claude codex devin grok agy gemini")
 	hosts         = [][2]string{
-		{"t3code", "t3 code"}, {"lody", "lody"}, {"paseo", "paseo"}, {"confer", "confer"},
+		{"confer", "confer"},
+		{"t3code", "t3 code"}, {"lody", "lody"}, {"paseo", "paseo"},
 		{"vscode", "code helper"}, {"vscode", "visual studio code"}, {"antigravity", "antigravity.app"},
 		{"ghostty", "ghostty"}, {"warp", "warp"}, {"tmux", "tmux"}, {"terminal", "terminal.app"}, {"iterm", "iterm"},
 	}
-	cancelReason = regexp.MustCompile(`(?i)cancel|abort|interrupt`)
-	notEventName = regexp.MustCompile(`[^a-z]`)
+	processAncestry = ancestry
+	cancelReason    = regexp.MustCompile(`(?i)cancel|abort|interrupt`)
+	notEventName    = regexp.MustCompile(`[^a-z]`)
 )
 
 func ancestry() []string {
@@ -68,20 +70,49 @@ func ancestry() []string {
 	return chain
 }
 
-func hostInfo(source string) (string, record) {
-	chain := ancestry()
-	var host, harness string
+func hostFromChain(chain []string) string {
 	for _, entry := range hosts {
 		for _, path := range chain {
 			if strings.Contains(strings.ToLower(path), entry[1]) {
-				host = entry[0]
-				break
+				return entry[0]
 			}
 		}
-		if host != "" {
-			break
+	}
+	return ""
+}
+
+// isOrchestrated reports whether host belongs to a non-interactive peer orchestrator (Confer).
+// Live hostInfo scans up to 12 ancestry levels on Unix via /bin/ps before truncating stored
+// chain to 8 entries / 40-char basenames; on Windows ancestry() is unavailable and orchestrated
+// runs use NEXT_PROMPT_DISABLE=1.
+func isOrchestrated(host record) bool {
+	if host == nil {
+		return false
+	}
+	if strings.EqualFold(str(host["host"]), "confer") {
+		return true
+	}
+	switch chain := host["chain"].(type) {
+	case []string:
+		for _, entry := range chain {
+			if strings.Contains(strings.ToLower(entry), "confer") {
+				return true
+			}
+		}
+	case []any:
+		for _, entry := range chain {
+			if strings.Contains(strings.ToLower(str(entry)), "confer") {
+				return true
+			}
 		}
 	}
+	return false
+}
+
+func hostInfo(source string) (string, record) {
+	chain := processAncestry()
+	host := hostFromChain(chain)
+	var harness string
 	for _, path := range chain {
 		path = strings.ToLower(path)
 		base := filepath.Base(path)
@@ -329,6 +360,13 @@ func (a app) handleHook(source, requestedEvent string, input *os.File) error {
 	if a.paused() || isTerminal(input) || env("SHIM") != "" || os.Getenv("LODY_TITLE_AGENT") != "" {
 		return nil
 	}
+	// Check orchestration before ensureDirs/lodySync/readObject so Confer seats make no
+	// filesystem writes or launcher syncs. Skipping stdin matches paused()/LODY_TITLE_AGENT
+	// above (callers writing >64 KB without ignoring SIGPIPE may observe EPIPE).
+	source, host := hostInfo(source)
+	if isOrchestrated(host) {
+		return nil
+	}
 	if err := a.ensureDirs(); err != nil {
 		return err
 	}
@@ -340,7 +378,6 @@ func (a app) handleHook(source, requestedEvent string, input *os.File) error {
 	if err != nil || payload == nil {
 		return err
 	}
-	source, host := hostInfo(source)
 	event := normEvent(stringOr(pick(payload, "hook_event_name", "hookEventName"), requestedEvent))
 	if !includes([]string{"prompt", "stop"}, event) {
 		return nil
@@ -376,10 +413,19 @@ func (a app) handleHook(source, requestedEvent string, input *os.File) error {
 		a.logError("transcript", err)
 	}
 	assistant := stringOr(str(pick(payload, "last_assistant_message", "lastAssistantMessage", "prompt_response")), fallback)
+	reason := pick(payload, "reason", "terminationReason")
+	late := str(payload["lastUserInput"])
+	if strings.EqualFold(str(reason), "shutdown") && trim(assistant) == "" {
+		if trim(late) != "" && !a.duplicate(sid, "prompt", late) {
+			turn["prompt"] = late
+			_, err := a.turnStarted(turn)
+			return err
+		}
+		return nil
+	}
 	if a.duplicate(sid, "stop", assistant+stringOr(pick(payload, "promptId", "turn_id", "executionNum"), "")) {
 		return nil
 	}
-	reason := pick(payload, "reason", "terminationReason")
 	if truthy(pick(payload, "stop_hook_active", "stopHookActive", "continuationActive")) {
 		stop := turnBase(turn)
 		stop["kind"], stop["ts"], stop["stop_id"] = "stop", now, stopID(source, sid, now)
@@ -394,7 +440,6 @@ func (a app) handleHook(source, requestedEvent string, input *os.File) error {
 			outcome = "cancelled"
 		}
 	}
-	late := str(payload["lastUserInput"])
 	if late != "" && !a.duplicate(sid, "prompt", late) {
 		turn["prompt"] = late
 	}

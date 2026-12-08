@@ -10,6 +10,7 @@ import (
 	"os"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 )
@@ -176,10 +177,25 @@ func (a app) reserveDailyCap(cap int, recent []record) (bool, error) {
 	return allowed, nil
 }
 
+// isEmptyShutdownStop reports trailing shutdown Stop hooks with no assistant reply
+// (both current skip:"failed" and legacy skip:"reason:shutdown" records).
+func isEmptyShutdownStop(e record) bool {
+	return e["kind"] == "stop" &&
+		strings.EqualFold(str(e["reason"]), "shutdown") &&
+		number(e["assistant_len"], 0) == 0 &&
+		trim(str(e["assistant"])) == ""
+}
+
+// nonSupersedingStop reports stops that do not represent a new turn superseding the prior
+// completed stop (continuation hooks and empty shutdown hooks).
+func nonSupersedingStop(e record) bool {
+	return e["skip"] == "continuation" || isEmptyShutdownStop(e)
+}
+
 func movedOn(events []record, stop record) bool {
 	for _, e := range events {
 		kind := str(e["kind"])
-		if str(e["sid"]) == str(stop["sid"]) && e["skip"] != "continuation" &&
+		if str(e["sid"]) == str(stop["sid"]) && !nonSupersedingStop(e) &&
 			includes([]string{"prompt", "start", "stop"}, kind) && number(e["ts"], 0) > number(stop["ts"], 0) {
 			return true
 		}
@@ -263,6 +279,7 @@ func (a app) suggest(ctx context.Context, stop record, cfg configuration, transc
 		}
 	}
 	shown := false
+	notified := false
 	if text != "" && filter == "" {
 		msg := record{"type": "suggestion", "session": sid, "text": text, "id": stop["stop_id"],
 			"ms": rec["ms"], "model_id": rec["model_id"]}
@@ -272,13 +289,15 @@ func (a app) suggest(ctx context.Context, stop record, cfg configuration, transc
 			rec["stale"] = true
 			rec["filter"] = "stale"
 		} else if deliver == nil {
-			a.notification(text, source)
+			notified = a.notification(text, source)
 		}
 	} else {
 		a.handOver(deliver, clear(sid, filter))
 	}
 	if deliver != nil {
 		rec["delivered"] = shown
+	} else if notified {
+		rec["notified"] = true
 	}
 	base["ts"], base["reader"], base["ctx_chars"] = timestamp(time.Now()), reader, utf8.RuneCountInString(user)
 	for key, value := range rec {
@@ -332,7 +351,7 @@ func (a app) latestSuggestion(maxAge float64, source string) (prediction, stop r
 		if kind == "stop" {
 			stops[str(e["stop_id"])] = e
 		}
-		if kind == "prompt" || kind == "start" || kind == "stop" && e["skip"] != "continuation" {
+		if kind == "prompt" || kind == "start" || kind == "stop" && !nonSupersedingStop(e) {
 			latest[sid] = max(latest[sid], number(e["ts"], 0))
 		}
 	}
@@ -345,7 +364,7 @@ func (a app) latestSuggestion(maxAge float64, source string) (prediction, stop r
 		}
 		st := stops[str(e["stop_id"])]
 		sid := str(e["sid"])
-		if st != nil && !ignored[sid] && latest[sid] <= number(st["ts"], 0) {
+		if st != nil && !ignored[sid] && !isOrchestrated(object(st["host"])) && latest[sid] <= number(st["ts"], 0) {
 			return e, st, nil
 		}
 	}

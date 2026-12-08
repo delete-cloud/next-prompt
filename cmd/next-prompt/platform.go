@@ -10,6 +10,8 @@ const (
 	lockShared
 )
 
+var passthroughExec = execPassthrough
+
 func isExecutableFile(path string) bool { return checkExecutableAccess(path) == nil }
 
 func checkRegularFile(path string) error {

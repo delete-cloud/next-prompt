@@ -11,15 +11,15 @@ import (
 	"time"
 )
 
-func (a app) notification(text, source string) {
+func (a app) notification(text, source string) bool {
 	if !exists(a.path("notify")) {
-		return
+		return false
 	}
 	exe, err := exec.LookPath("terminal-notifier")
 	if err != nil {
 		exe = "/opt/homebrew/bin/terminal-notifier"
 		if !exists(exe) {
-			return
+			return false
 		}
 	}
 	if hasPrefix(text, "-", "[") {
@@ -28,11 +28,15 @@ func (a app) notification(text, source string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	err = exec.CommandContext(ctx, exe, "-title", "next prompt · "+source, "-message", text, "-group", "next-prompt").Run()
+	if err == nil {
+		return true
+	}
 	if ctx.Err() != nil {
 		a.logError("notify", ctx.Err())
 	} else if _, exited := err.(*exec.ExitError); !exited {
 		a.logError("notify", err)
 	}
+	return false
 }
 
 func (a app) paste(maxAge float64, source string) (int, error) {

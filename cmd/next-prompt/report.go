@@ -31,12 +31,12 @@ func reportPairs(events []record, since float64) ([]reportPair, int) {
 	var pairs []reportPair
 	for _, e := range events {
 		sid := str(e["sid"])
-		if ignored[sid] {
+		if ignored[sid] || isOrchestrated(object(e["host"])) {
 			continue
 		}
 		switch e["kind"] {
 		case "stop":
-			if e["skip"] != "continuation" {
+			if !nonSupersedingStop(e) {
 				open[sid] = e
 			}
 		case "start":
@@ -161,12 +161,45 @@ func reportModel(e record) string {
 	return id
 }
 
+func predictionHanded(pred record) bool {
+	delivered, _ := pred["delivered"].(bool)
+	notified, _ := pred["notified"].(bool)
+	return delivered || notified
+}
+
+func hasDeliveryChannel(pred record) bool {
+	_, ok := pred["delivered"]
+	return ok
+}
+
 type reportStats struct {
-	pairs, typed, shown, exact, near, judged, same, partial, filtered, late, taken, sent int
-	ms, output                                                                           []int
+	pairs, typed, shown, shadow                                      int
+	exact, near, judged, same, partial, filtered, late, taken, sent  int
+	shadowExact, shadowNear, shadowJudged, shadowSame, shadowPartial int
+	attempts, noneCount, channelAttempts, channelNone                int
+	ms, output                                                       []int
 }
 
 func (r *reportStats) tally(pred record, actual, verdict string, taken bool, when float64, compare bool) {
+	if pred == nil {
+		return
+	}
+	reason := str(pred["filter"])
+	if reason == "" && truthy(pred["stale"]) {
+		reason = "stale"
+	}
+	if !compare && !isNonModelFilter(reason) && reason != "api_error" && reason != "stale" {
+		r.attempts++
+		if reason == "none" {
+			r.noneCount++
+		}
+		if hasDeliveryChannel(pred) {
+			r.channelAttempts++
+			if reason == "none" {
+				r.channelNone++
+			}
+		}
+	}
 	if !compare && !truthy(pred["text"]) {
 		return
 	}
@@ -180,13 +213,33 @@ func (r *reportStats) tally(pred record, actual, verdict string, taken bool, whe
 		return
 	}
 	level := reportMatch(str(pred["text"]), actual)
-	reason := str(pred["filter"])
-	if reason == "" && truthy(pred["stale"]) {
-		reason = "stale"
-	}
 	if reason != "" {
 		if (level != "miss" || verdict == "SAME") && reason != "none" && reason != "stale" && (!compare || !unjudgeable(reason)) {
 			r.filtered++
+		}
+		return
+	}
+	if taken {
+		r.taken++
+		if level != "miss" {
+			r.sent++
+		}
+	}
+	if !compare && !predictionHanded(pred) {
+		r.shadow++
+		switch level {
+		case "exact":
+			r.shadowExact++
+		case "near":
+			r.shadowNear++
+		}
+		if verdict != "" {
+			r.shadowJudged++
+			if verdict == "SAME" {
+				r.shadowSame++
+			} else if verdict == "PARTIAL" {
+				r.shadowPartial++
+			}
 		}
 		return
 	}
@@ -203,12 +256,6 @@ func (r *reportStats) tally(pred record, actual, verdict string, taken bool, whe
 			r.same++
 		} else if verdict == "PARTIAL" {
 			r.partial++
-		}
-	}
-	if taken {
-		r.taken++
-		if level != "miss" {
-			r.sent++
 		}
 	}
 	if number(pred["ts"], 0) > when {
@@ -326,8 +373,8 @@ func (a app) report(days float64, show int, all, grade bool) error {
 		headless = ""
 	}
 	fmt.Printf("typed = follow-ups up to 240 chars that are not slash commands or machine text%s\n\n", headless)
-	fmt.Printf("%-22s %6s %6s %6s %6s %6s %7s %8s %9s %7s %7s %6s\n", "bucket", "pairs", "typed", "shown",
-		"exact", "near", "judged", "same", "filt-hit", "late", "p50ms", "taken")
+	fmt.Printf("%-22s %6s %6s %6s %6s %6s %6s %7s %8s %9s %7s %7s %6s\n", "bucket", "pairs", "typed", "handed",
+		"shadow", "exact", "near", "judged", "same", "filt-hit", "late", "p50ms", "taken")
 	slices.SortStableFunc(names, func(a, b string) int {
 		if a == b {
 			return 0
@@ -342,15 +389,36 @@ func (a app) report(days float64, show int, all, grade bool) error {
 	})
 	for _, key := range names {
 		r := rows[key]
-		fmt.Printf("%-22s %6d %6d %6d %6d %6d %7d %8d %9d %7d %7v %6d\n", runePrefix(key, 22), r.pairs, r.typed,
-			r.shown, r.exact, r.near, r.judged, r.same, r.filtered, r.late, reportMedian(r.ms), r.taken)
+		fmt.Printf("%-22s %6d %6d %6d %6d %6d %6d %7d %8d %9d %7d %7v %6d\n", runePrefix(key, 22), r.pairs, r.typed,
+			r.shown, r.shadow, r.exact, r.near, r.judged, r.same, r.filtered, r.late, reportMedian(r.ms), r.taken)
 	}
 	if r := rows["ALL"]; r != nil && r.typed != 0 {
-		hits := r.exact + r.near
-		fmt.Printf("\ntext match: %d/%d shown = %.0f%% precision, %d/%d typed = %.0f%% of typed follow-ups\n",
-			hits, r.shown, 100*float64(hits)/float64(max(1, r.shown)), hits, r.typed, 100*float64(hits)/float64(r.typed))
-		if r.judged != 0 {
-			fmt.Printf("judged same intent: %d/%d judged (+%d partial)\n", r.same, r.judged, r.partial)
+		fmt.Println()
+		if r.shown > 0 {
+			hits := r.exact + r.near
+			fmt.Printf("handed text match: %d/%d handed = %.0f%% precision, %d/%d typed = %.0f%% of typed follow-ups\n",
+				hits, r.shown, 100*float64(hits)/float64(r.shown), hits, r.typed, 100*float64(hits)/float64(r.typed))
+			if r.judged != 0 {
+				fmt.Printf("handed judged same intent: %d/%d judged (+%d partial)\n", r.same, r.judged, r.partial)
+			}
+		}
+		if r.shadow > 0 {
+			shadowHits := r.shadowExact + r.shadowNear
+			fmt.Printf("shadow text match: %d/%d shadow = %.0f%% match (not handed to host UI)\n",
+				shadowHits, r.shadow, 100*float64(shadowHits)/float64(r.shadow))
+			if r.shadowJudged != 0 {
+				fmt.Printf("shadow judged same intent: %d/%d judged (+%d partial)\n", r.shadowSame, r.shadowJudged, r.shadowPartial)
+			}
+		}
+		if r.attempts > 0 {
+			if r.channelAttempts > 0 {
+				fmt.Printf("none rate: %d/%d = %.1f%% (live channel), %d/%d = %.1f%% (all model attempts)\n",
+					r.channelNone, r.channelAttempts, 100*float64(r.channelNone)/float64(r.channelAttempts),
+					r.noneCount, r.attempts, 100*float64(r.noneCount)/float64(r.attempts))
+			} else {
+				fmt.Printf("none rate: %d/%d = %.1f%% (all model attempts)\n",
+					r.noneCount, r.attempts, 100*float64(r.noneCount)/float64(r.attempts))
+			}
 		}
 		fmt.Printf("taken into the input box: %d, of which %d were then sent as suggested or nearly (only Paseo and the paste hotkey report this; the text match above covers every host)\n", r.taken, r.sent)
 	}
@@ -369,10 +437,17 @@ func (a app) report(days float64, show int, all, grade bool) error {
 		for _, p := range recent(pairs, show) {
 			pred, actual := str(p.primary["text"]), str(p.prompt["prompt"])
 			flag := reportMatch(pred, actual)
+			deliveryFlag := ""
 			if why := str(p.primary["filter"]); why != "" {
 				flag = "FILTERED:" + why
 			} else if truthy(p.primary["stale"]) {
 				flag = "FILTERED:stale"
+			} else if pred != "" && !predictionHanded(p.primary) {
+				if hasDeliveryChannel(p.primary) {
+					deliveryFlag = " [undelivered]"
+				} else {
+					deliveryFlag = " [shadow]"
+				}
 			}
 			text := reportRepr(p.primary["text"])
 			id := str(p.stop["stop_id"])
@@ -380,8 +455,8 @@ func (a app) report(days float64, show int, all, grade bool) error {
 			if cached := judges[judgeID{id, pred}]; cached != "" {
 				judgeFlag = " judge=" + cached
 			}
-			fmt.Printf("  [%s %s %s%s] %s → %s\n", time.Unix(int64(number(p.stop["ts"], 0)), 0).Format("01-02 15:04"),
-				p.bucket(), flag, judgeFlag, text, pythonRepr(runePrefix(cleanPrompt(actual), 90)))
+			fmt.Printf("  [%s %s %s%s%s] %s → %s\n", time.Unix(int64(number(p.stop["ts"], 0)), 0).Format("01-02 15:04"),
+				p.bucket(), flag, deliveryFlag, judgeFlag, text, pythonRepr(runePrefix(cleanPrompt(actual), 90)))
 			for _, alt := range p.alternatives {
 				flag = ""
 				if reason := str(alt["filter"]); reason != "" {

@@ -166,7 +166,18 @@ func (a app) status() error {
 			if outcome == "" && truthy(e["stale"]) {
 				outcome = "stale"
 			}
-			filters[stringOr(outcome, "shown")]++
+			// Live report's shadow column equals status's shadow + undelivered.
+			if outcome == "" {
+				switch {
+				case predictionHanded(e):
+					outcome = "handed"
+				case hasDeliveryChannel(e):
+					outcome = "undelivered"
+				default:
+					outcome = "shadow"
+				}
+			}
+			filters[outcome]++
 			usage := object(e["usage"])
 			in += int(number(usage["input_tokens"], 0))
 			out += int(number(usage["output_tokens"], 0))

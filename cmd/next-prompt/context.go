@@ -176,8 +176,10 @@ func historyTurns(stop record, events []record) (turns []contextTurn, lastPrompt
 			lastPrompt = cleanPrompt(str(e["prompt"]))
 			turns = append(turns, contextTurn{prompt: lastPrompt})
 		case "stop":
-			if len(turns) > 0 && str(e["stop_id"]) != str(stop["stop_id"]) {
-				turns[len(turns)-1].assistant = str(e["assistant"])
+			if len(turns) > 0 && str(e["stop_id"]) != str(stop["stop_id"]) && !isEmptyShutdownStop(e) {
+				if assistant := str(e["assistant"]); trim(assistant) != "" {
+					turns[len(turns)-1].assistant = assistant
+				}
 			}
 		}
 	}
@@ -244,7 +246,8 @@ func styleSamples(events []record, seed []string) []string {
 	}
 	for i := len(events) - 1; i >= 0 && len(samples) < 25; i-- {
 		e := events[i]
-		if e["kind"] != "prompt" || ignored[str(e["sid"])] || object(object(e["host"])["env"])["CLAUDE_CODE_ENTRYPOINT"] == "sdk-cli" {
+		if e["kind"] != "prompt" || ignored[str(e["sid"])] || isOrchestrated(object(e["host"])) ||
+			object(object(e["host"])["env"])["CLAUDE_CODE_ENTRYPOINT"] == "sdk-cli" {
 			continue
 		}
 		raw := str(e["prompt"])
