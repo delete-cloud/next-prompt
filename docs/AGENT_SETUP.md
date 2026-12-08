@@ -22,7 +22,7 @@ Before changing anything, inspect the target machine (without printing any secre
    - **Paseo**: `$PASEO_HOME/config.json` (default `~/.paseo/config.json`) and installed Paseo version (must be **`>= 0.18.1`** for plugins).
    - **CLI hooks**: `~/.claude/settings.json`, `~/.codex/hooks.json`, `~/.config/devin/config.json`, `~/.gemini/config/hooks.json`.
 4. **Available model endpoints** (check existence/names only—never echo key values):
-   - Local **Magpie**: `GET http://127.0.0.1:3425/v1/models` (2 s timeout).
+   - **Magpie**: local `GET http://127.0.0.1:3425/v1/models` (2 s timeout), or env vars `MAGPIE_BASE_URL` / `MAGPIE_API_KEY` for a custom-port or remote Magpie gateway.
    - Local **Ollama**: `GET http://127.0.0.1:11434/api/tags` (2 s timeout).
    - Built-in provider env var names: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY` / `GOOGLE_API_KEY`, `MOONSHOT_API_KEY`, `ZAI_API_KEY` / `ZHIPU_API_KEY`.
 
@@ -93,24 +93,39 @@ next-prompt version
 
 `next-prompt` needs a **fast, low-latency** model (ideally 1–3 s per turn). Append `:nothink` to request disabled/reduced reasoning tokens where supported by the provider/model, and optionally configure a comma-separated fallback model (`primary,fallback`).
 
-### Case A: Local Magpie is reachable (`http://127.0.0.1:3425`)
+### Case A: Magpie (local `http://127.0.0.1:3425` or remote / custom-port gateway)
 1. List available models:
    ```sh
    next-prompt models --provider magpie --all
    ```
-2. Probe 2–3 fast candidates (pure in-memory, does not touch `events.jsonl`; `probe` expects qualified `<provider>:<model>` IDs):
+   *(For a remote or custom-port Magpie before initial `setup`, export `MAGPIE_BASE_URL` and `MAGPIE_API_KEY` in the shell—never pass raw keys inline on the command line—then run the same command. Once `providers.magpie` is saved in `config.json`, stored values take precedence over env vars until updated by `setup`.)*
+2. Probe 2–3 fast candidates (pure in-memory, does not touch `events.jsonl`; `probe` expects qualified `<provider>:<model>` IDs). Note that `magpie` translates `:nothink` to `reasoning_effort: "none"`—if a proxied upstream model rejects that parameter during `probe` or `setup`, retry without `:nothink`:
    ```sh
    next-prompt probe "magpie:<candidate-1>:nothink" "magpie:<candidate-2>:nothink"
    ```
 3. Pick the fastest reliable model (plus an optional fallback) and run non-interactive setup (`setup --provider magpie --model ...` auto-qualifies unqualified model IDs; redirect stdin so PTY shells do not prompt):
-   ```sh
-   # macOS / Linux
-   next-prompt setup --provider magpie --model "<primary>,<fallback>" </dev/null
-   ```
-   ```powershell
-   # Windows PowerShell (with next-prompt on current $env:PATH, or substitute the resolved executable path)
-   "" | next-prompt setup --provider magpie --model "<primary>,<fallback>"
-   ```
+   - **Local default Magpie (`http://127.0.0.1:3425`, default key)**:
+     ```sh
+     # macOS / Linux
+     next-prompt setup --provider magpie --model "<primary>,<fallback>" </dev/null
+     ```
+     ```powershell
+     # Windows PowerShell (with next-prompt on current $env:PATH, or substitute the resolved executable path)
+     "" | next-prompt setup --provider magpie --model "<primary>,<fallback>"
+     ```
+   - **Remote, custom-port, or authenticated Magpie**: `next-prompt` never auto-probes a foreign origin and refuses to silently forward ambient `MAGPIE_API_KEY` (or a previously saved key) across origins. Pass `--base-url` together with an explicit credential choice (`--api-key-env <VAR>`, `--api-key-stdin`, or `--clear-api-key` if keyless):
+     ```sh
+     # macOS / Linux
+     next-prompt setup --provider magpie \
+       --base-url https://magpie.example.com \
+       --api-key-env MAGPIE_API_KEY \
+       --model "<primary>,<fallback>" </dev/null
+     ```
+     ```powershell
+     # Windows PowerShell (single line; do not use `\` continuations in PowerShell)
+     "" | next-prompt setup --provider magpie --base-url https://magpie.example.com --api-key-env MAGPIE_API_KEY --model "<primary>,<fallback>"
+     ```
+   - *Auth header note*: Under `magpie` (`chat` protocol), `next-prompt` sends only a single `Authorization: Bearer <key>` header by default—it does **not** send dual `Authorization` + `x-api-key` headers (which some reverse proxies reject with HTTP `403`) unless `--dual-auth` is explicitly passed.
 
 ### Case B: Built-in direct provider (env var already set)
 Supported built-in providers: `openai`, `anthropic`, `deepseek`, `openrouter`, `google`, `moonshot`, `zai`, `ollama`.
