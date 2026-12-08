@@ -23,10 +23,14 @@ def np(*args, **kw):
 
 def events(**match):
     out = []
-    for line in open(os.path.join(DATA, "events.jsonl"), encoding="utf-8"):
-        e = json.loads(line)
-        if all(e.get(k) == v for k, v in match.items()):
-            out.append(e)
+    for name in ("events.jsonl", "eval.jsonl"):
+        path = os.path.join(DATA, name)
+        if not os.path.exists(path):
+            continue
+        for line in open(path, encoding="utf-8"):
+            e = json.loads(line)
+            if all(e.get(k) == v for k, v in match.items()):
+                out.append(e)
     return out
 
 

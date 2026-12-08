@@ -440,7 +440,7 @@ func TestReplayScopeShadowSinceAndUtilityMetrics(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	allEvents, err := a.events(0)
+	_, allEvents, err := a.eventsWithEval()
 	if err != nil {
 		t.Fatal(err)
 	}

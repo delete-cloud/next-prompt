@@ -74,27 +74,31 @@ func (a app) replay(options replayOptions) error {
 		}
 		defer lock.Close()
 	}
-	events, err := a.events(0)
+	events, merged, err := a.eventsWithEval()
+	if err != nil {
+		return err
+	}
+	ignored, err := a.readIgnoredReadOnly(events)
 	if err != nil {
 		return err
 	}
 	cfg := a.config()
-	pairs, _ := reportPairs(events, since)
+	pairs, _ := reportPairsWithIgnored(events, since, ignored)
 	run := options.run
 	var turns []replayTurn
 	if run != "" {
-		models, turns = storedReplay(events, pairs, run, scope)
+		models, turns = storedReplay(merged, pairs, run, scope)
 		if len(turns) == 0 {
 			return fmt.Errorf("no stored replay named %s matching scope %s", run, scope)
 		}
 	} else {
-		run = replayID(events, time.Now())
-		turns, err = a.runReplay(events, cfg, pairs, models, run, scope, options.limit)
+		run = replayID(merged, time.Now())
+		turns, err = a.runReplay(events, cfg, pairs, models, run, scope, options.limit, ignored)
 		if err != nil {
 			return err
 		}
 	}
-	judges := loadJudges(events, strings.Join(judgeChain(cfg), ","))
+	judges := loadJudges(merged, strings.Join(judgeChain(cfg), ","))
 	if options.judge {
 		var items []judgeItem
 		for _, turn := range turns {
@@ -268,7 +272,7 @@ func replayEligible(pair reportPair, scope string, accepted map[string]bool) boo
 	return !accepted[str(pair.stop["stop_id"])]
 }
 
-func (a app) runReplay(events []record, cfg configuration, pairs []reportPair, models []string, run, scope string, limit int) ([]replayTurn, error) {
+func (a app) runReplay(events []record, cfg configuration, pairs []reportPair, models []string, run, scope string, limit int, ignored map[string]bool) ([]replayTurn, error) {
 	accepted := acceptedStopIDs(events)
 	var eligible []reportPair
 	for _, pair := range pairs {
@@ -295,7 +299,7 @@ func (a app) runReplay(events []record, cfg configuration, pairs []reportPair, m
 		}
 		id, source, sid := str(stop["stop_id"]), str(stop["source"]), str(stop["sid"])
 		reader, messages := a.sessionHistory(ctx, cfg, source, sid, &when)
-		user := buildContext(stop, nil, history, messages, seed, "")
+		user := buildContextWithIgnored(stop, nil, history, messages, seed, "", ignored)
 		assistant := str(stop["assistant"])
 		preds := make([]record, len(models))
 		var workers sync.WaitGroup
@@ -315,7 +319,7 @@ func (a app) runReplay(events []record, cfg configuration, pairs []reportPair, m
 			pred["reader"], pred["ctx_chars"], pred["model_id"] = reader, utf8.RuneCountInString(user), model
 			turn.predictions[model] = pred
 		}
-		if err := a.append(preds...); err != nil {
+		if err := a.appendEval(preds...); err != nil {
 			return nil, err
 		}
 		turns = append(turns, turn)

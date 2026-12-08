@@ -54,7 +54,7 @@ func resolveVersionFrom(ldflagsVersion string, info *debug.BuildInfo) string {
 	return "dev"
 }
 
-const commands = "setup, hook, worker, turn-start, turn, accepted, last, paste, off, on, notify, history, model, models, probe, acp-shim, np-acp, claude-shim, install, uninstall, status, doctor, report, replay, judge, ignore, seed, version"
+const commands = "setup, hook, worker, turn-start, turn, accepted, last, paste, off, on, notify, history, model, models, probe, acp-shim, np-acp, claude-shim, install, uninstall, status, doctor, report, replay, judge, ignore, prune, seed, version"
 
 func main() {
 	name := filepath.Base(os.Args[0])
@@ -106,7 +106,7 @@ func run(args []string) int {
 	var reportDays float64
 	var show int
 	var maxAge float64
-	var asJSON, all, judge, doctorProbe bool
+	var asJSON, all, judge, doctorProbe, dryRun bool
 	var replay replayOptions
 	var setupOpts setupOptions
 	var reason string
@@ -148,6 +148,9 @@ func run(args []string) int {
 	case "ignore":
 		minimum, maximum = 1, len(args)
 		flags.StringVar(&reason, "reason", "test", "why to exclude the session")
+	case "prune":
+		flags.Float64Var(&reportDays, "days", 90, "drop events older than this many days (always keeps ignore records)")
+		flags.BoolVar(&dryRun, "dry-run", false, "preview how many events would be dropped without modifying files")
 	case "seed":
 		flags.Float64Var(&seedDays, "days", 30, "days of Claude Code transcripts to scan")
 	case "hook":
@@ -225,6 +228,8 @@ func run(args []string) int {
 		err = a.replay(replay)
 	case "ignore":
 		err = a.ignore(positional, reason)
+	case "prune":
+		err = a.prune(reportDays, dryRun)
 	case "seed":
 		err = a.seed(seedDays)
 	case "hook":

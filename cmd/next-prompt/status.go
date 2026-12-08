@@ -184,7 +184,7 @@ func (a app) status() error {
 		}
 	}
 
-	events, err := a.events(0)
+	_, events, err := a.eventsWithEval()
 	if err != nil {
 		return err
 	}

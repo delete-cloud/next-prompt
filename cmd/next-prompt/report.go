@@ -16,6 +16,10 @@ type reportPair struct {
 }
 
 func reportPairs(events []record, since float64) ([]reportPair, int) {
+	return reportPairsWithIgnored(events, since, ignoredSessions(events))
+}
+
+func reportPairsWithIgnored(events []record, since float64, ignored map[string]bool) ([]reportPair, int) {
 	preds, alts := make(map[string]record), make(map[string][]record)
 	for _, e := range events {
 		id := str(e["stop_id"])
@@ -26,7 +30,6 @@ func reportPairs(events []record, since float64) ([]reportPair, int) {
 			alts[id] = append(alts[id], e)
 		}
 	}
-	ignored := ignoredSessions(events)
 	open, answered := make(map[string]record), make(map[string]bool)
 	var pairs []reportPair
 	for _, e := range events {
@@ -307,13 +310,17 @@ func acceptedStopIDs(events []record) map[string]bool {
 }
 
 func (a app) report(days float64, show int, all, grade bool) error {
-	events, err := a.events(0)
+	events, merged, err := a.eventsWithEval()
 	if err != nil {
 		return err
 	}
-	pairs, dangling := reportPairs(events, timestamp(time.Now())-days*86400)
+	ignored, err := a.readIgnoredReadOnly(events)
+	if err != nil {
+		return err
+	}
+	pairs, dangling := reportPairsWithIgnored(events, timestamp(time.Now())-days*86400, ignored)
 	cfg := a.config()
-	judges := loadJudges(events, strings.Join(judgeChain(cfg), ","))
+	judges := loadJudges(merged, strings.Join(judgeChain(cfg), ","))
 	if grade {
 		var items []judgeItem
 		for _, pair := range pairs {

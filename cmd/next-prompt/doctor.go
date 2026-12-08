@@ -71,7 +71,10 @@ func (a app) doctor(days float64, runProbe bool) (int, error) {
 			stops[str(e["stop_id"])] = e
 		}
 	}
-	ignored := ignoredSessions(events)
+	ignored, err := a.readIgnoredReadOnly(events)
+	if err != nil {
+		return 1, err
+	}
 	byBucket := make(map[string]*doctorDelivery)
 	var bucketNames []string
 	var totalPreds, apiErrors, dailyCapHits int

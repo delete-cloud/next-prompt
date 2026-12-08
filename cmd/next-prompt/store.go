@@ -268,8 +268,8 @@ func readRecords(f *os.File, tail int64) ([]record, error) {
 	return events, nil
 }
 
-func (a app) openEvents(flags, lock int) (*os.File, error) {
-	f, err := os.OpenFile(a.path("events.jsonl"), eventOpenFlags(flags), 0600)
+func (a app) openLog(name string, flags, lock int) (*os.File, error) {
+	f, err := os.OpenFile(a.path(name), eventOpenFlags(flags), 0600)
 	if err != nil {
 		return nil, err
 	}
@@ -278,6 +278,10 @@ func (a app) openEvents(flags, lock int) (*os.File, error) {
 		return nil, err
 	}
 	return f, nil
+}
+
+func (a app) openEvents(flags, lock int) (*os.File, error) {
+	return a.openLog("events.jsonl", flags, lock)
 }
 
 func (a app) append(events ...record) error {
@@ -289,6 +293,16 @@ func (a app) append(events ...record) error {
 	return writeEvents(f, events...)
 }
 
+func (a app) appendEval(events ...record) error {
+	f, err := a.openLog("eval.jsonl", os.O_WRONLY|os.O_APPEND|os.O_CREATE, lockExclusive)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return writeEvents(f, events...)
+}
+
+// events reads strictly from events.jsonl so hot-path eventTail is never polluted by eval.jsonl.
 func (a app) events(tail int64) ([]record, error) {
 	f, err := a.openEvents(os.O_RDONLY, lockShared)
 	if errors.Is(err, os.ErrNotExist) {
@@ -299,6 +313,38 @@ func (a app) events(tail int64) ([]record, error) {
 	}
 	defer f.Close()
 	return readRecords(f, tail)
+}
+
+func (a app) evalEvents() ([]record, error) {
+	f, err := a.openLog("eval.jsonl", os.O_RDONLY, lockShared)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return readRecords(f, 0)
+}
+
+// eventsWithEval returns the raw events.jsonl records and an ordered union (events.jsonl first,
+// then eval.jsonl) so newer eval.jsonl judge verdicts overwrite legacy ones on duplicate judgeIDs.
+func (a app) eventsWithEval() (events, merged []record, err error) {
+	events, err = a.events(0)
+	if err != nil {
+		return nil, nil, err
+	}
+	eval, err := a.evalEvents()
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(eval) == 0 {
+		return events, events, nil
+	}
+	merged = make([]record, 0, len(events)+len(eval))
+	merged = append(merged, events...)
+	merged = append(merged, eval...)
+	return events, merged, nil
 }
 
 // eventsAfter returns the bounded tail when it contains a record matching anchor, and otherwise the

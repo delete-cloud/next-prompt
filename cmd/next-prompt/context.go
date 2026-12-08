@@ -236,8 +236,12 @@ func (a app) styleSeed() []string {
 }
 
 func styleSamples(events []record, seed []string) []string {
+	return styleSamplesWithIgnored(events, seed, ignoredSessions(events))
+}
+
+func styleSamplesWithIgnored(events []record, seed []string, ignored map[string]bool) []string {
 	var samples []string
-	seen, ignored := make(map[string]bool), ignoredSessions(events)
+	seen := make(map[string]bool)
 	add := func(prompt string) {
 		if len(samples) < 25 && !seen[prompt] && !isEmptyWait(prompt) {
 			seen[prompt] = true
@@ -262,6 +266,10 @@ func styleSamples(events []record, seed []string) []string {
 }
 
 func buildContext(stop record, transcript []string, events, messages []record, seed []string, git string) string {
+	return buildContextWithIgnored(stop, transcript, events, messages, seed, git, ignoredSessions(events))
+}
+
+func buildContextWithIgnored(stop record, transcript []string, events, messages []record, seed []string, git string, ignored map[string]bool) string {
 	turns, lastPrompt := historyTurns(stop, events)
 	prompts := promptsFromTurns(turns)
 	if len(prompts) < 2 && len(transcript) > 0 {
@@ -302,7 +310,7 @@ func buildContext(stop record, transcript []string, events, messages []record, s
 	if git != "" {
 		wrap("git_status", git)
 	}
-	if samples := styleSamples(events, seed); len(samples) > 0 {
+	if samples := styleSamplesWithIgnored(events, seed, ignored); len(samples) > 0 {
 		parts = append(parts, "<style_samples note=\"this user's own past short messages, unrelated sessions\">\n"+
 			strings.Join(samples, "\n")+"\n</style_samples>")
 	}

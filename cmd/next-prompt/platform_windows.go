@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -38,6 +39,33 @@ func eventOpenFlags(flags int) int {
 		return flags&^os.O_WRONLY | os.O_RDWR
 	}
 	return flags
+}
+
+// readFileShareDelete opens a file for reading with FILE_SHARE_DELETE so concurrent
+// atomicFile renames (MoveFileExW) do not fail with a sharing violation on Windows.
+func readFileShareDelete(path string) ([]byte, error) {
+	namePtr, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, err
+	}
+	h, err := windows.CreateFile(
+		namePtr,
+		windows.GENERIC_READ,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_ATTRIBUTE_NORMAL,
+		0,
+	)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+			return nil, os.ErrNotExist
+		}
+		return nil, err
+	}
+	f := os.NewFile(uintptr(h), path)
+	defer f.Close()
+	return io.ReadAll(f)
 }
 
 // createPrivateFileExclusive creates a new file with a protected owner-only DACL at creation time,

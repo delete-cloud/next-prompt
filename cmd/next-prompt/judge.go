@@ -132,7 +132,7 @@ func (a app) judgeNew(items []judgeItem, cfg configuration, judges map[judgeID]s
 		return 0, err
 	}
 	defer lock.Close()
-	latest, err := a.events(0)
+	_, latest, err := a.eventsWithEval()
 	if err != nil {
 		return 0, err
 	}
@@ -185,7 +185,7 @@ func (a app) judgeNew(items []judgeItem, cfg configuration, judges map[judgeID]s
 		event := record{"v": 1, "kind": "judge", "jv": judgeVersion, "stop_id": item.stop, "ts": timestamp(time.Now()),
 			"text": item.text, "verdict": result.verdict, "judge": key, "judge_model": result.model,
 			"ctx": contexts[item.stop].assistant != ""}
-		if err := a.append(event); err != nil {
+		if err := a.appendEval(event); err != nil {
 			return count, err
 		}
 		judges[item.judgeID] = result.verdict

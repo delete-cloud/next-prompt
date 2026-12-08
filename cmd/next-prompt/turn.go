@@ -252,6 +252,10 @@ func (a app) suggest(ctx context.Context, stop record, cfg configuration, transc
 	if err != nil {
 		return err
 	}
+	ignored, err := a.reconcileAndLoadIgnored()
+	if err != nil {
+		return err
+	}
 	allowed, err := a.reserveDailyCap(cap, events)
 	if err != nil {
 		return err
@@ -260,7 +264,7 @@ func (a app) suggest(ctx context.Context, stop record, cfg configuration, transc
 		return suppress("daily_cap")
 	}
 
-	user := buildContext(stop, transcript, events, messages, a.styleSeed(), gitState(ctx, str(stop["cwd"])))
+	user := buildContextWithIgnored(stop, transcript, events, messages, a.styleSeed(), gitState(ctx, str(stop["cwd"])), ignored)
 	rec := predict(ctx, user, assistant, models, cfg, 15*time.Second, 1)
 	text, filter := str(rec["text"]), str(rec["filter"])
 	if text != "" && filter == "" {
@@ -343,8 +347,11 @@ func (a app) latestSuggestion(maxAge float64, source string) (prediction, stop r
 	if err != nil {
 		return nil, nil, err
 	}
+	ignored, err := a.reconcileAndLoadIgnored()
+	if err != nil {
+		return nil, nil, err
+	}
 	stops, latest := make(map[string]record), make(map[string]float64)
-	ignored := ignoredSessions(events)
 	for _, e := range events {
 		kind := str(e["kind"])
 		sid := str(e["sid"])

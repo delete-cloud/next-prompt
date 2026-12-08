@@ -109,14 +109,19 @@ func TestJudgeConcurrentCacheAndLegacyKey(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	rows, err := a.events(0)
+	rawEvents, rows, err := a.eventsWithEval()
+	if err != nil {
+		t.Fatal(err)
+	}
+	evalRows, err := a.evalEvents()
 	if err != nil {
 		t.Fatal(err)
 	}
 	latest := rows[len(rows)-1]
-	if requests.Load() != 1 || len(rows) != len(events)+1 || latest["judge_model"] != "served" ||
-		latest["judge"] != "magpie:auto/gpt-6-luna" || latest["ctx"] != true {
-		t.Fatalf("requests = %d, records = %d, last = %+v", requests.Load(), len(rows), latest)
+	if requests.Load() != 1 || len(rawEvents) != len(events) || len(evalRows) != 1 || len(rows) != len(events)+1 ||
+		latest["judge_model"] != "served" || latest["judge"] != "magpie:auto/gpt-6-luna" || latest["ctx"] != true {
+		t.Fatalf("requests = %d, raw = %d, eval = %d, total = %d, last = %+v",
+			requests.Load(), len(rawEvents), len(evalRows), len(rows), latest)
 	}
 	if got := loadJudges(rows, "openai:auto/gpt-6-luna"); len(got) != 0 {
 		t.Fatalf("judge from another provider was reused: %v", got)
