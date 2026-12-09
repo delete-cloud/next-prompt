@@ -15,7 +15,7 @@ try {
     $paseoDir = Join-Path $root 'paseo'
     $lodyDir = Join-Path $root 'lody'
 
-    New-Item -ItemType Directory -Force -Path $spaceDir, (Join-Path $homeDir '.claude'), $paseoDir, $lodyDir | Out-Null
+    New-Item -ItemType Directory -Force -Path $spaceDir, (Join-Path $homeDir '.claude'), (Join-Path $homeDir '.codex'), $paseoDir, $lodyDir | Out-Null
 
     $npPlain = Join-Path $root 'next-prompt.exe'
     $npSpace = Join-Path $spaceDir 'next-prompt.exe'
@@ -23,6 +23,7 @@ try {
     Copy-Item $BinaryPath $npSpace
 
     Set-Content -Path (Join-Path $homeDir '.claude\settings.json') -Value '{}'
+    Set-Content -Path (Join-Path $homeDir '.codex\hooks.json') -Value '{}'
     Set-Content -Path (Join-Path $paseoDir 'config.json') -Value '{"pluginsEnabled":true,"plugins":{"other":{"enabled":true}}}'
 
     $env:USERPROFILE = $homeDir
@@ -33,23 +34,40 @@ try {
     Remove-Item Env:NEXT_PROMPT_BIN -ErrorAction SilentlyContinue
     Remove-Item Env:NEXT_PROMPT_REPO -ErrorAction SilentlyContinue
 
-    # 1. Install from a path containing spaces and execute the generated PowerShell hook command.
+    # 1. Default install from a path containing spaces skips fresh Claude hooks (native=respect)
+    #    and installs Codex hooks with PowerShell quoting; execute the generated hook command.
     & $npSpace install
     if ($LASTEXITCODE -ne 0) { throw "space install failed ($LASTEXITCODE)" }
-    $cfgSpace = Get-Content (Join-Path $homeDir '.claude\settings.json') -Raw | ConvertFrom-Json
+    $cfgClaudeDefault = Get-Content (Join-Path $homeDir '.claude\settings.json') -Raw | ConvertFrom-Json
+    if ($cfgClaudeDefault.PSObject.Properties['hooks']) {
+        throw "default install should leave fresh .claude\settings.json alone under native=respect"
+    }
+    $cfgSpace = Get-Content (Join-Path $homeDir '.codex\hooks.json') -Raw | ConvertFrom-Json
     $cmdSpace = $cfgSpace.hooks.UserPromptSubmit[0].hooks[0].command
     Write-Output ("HOOK_SPACE=" + $cmdSpace)
     '{"hook_event_name":"UserPromptSubmit","session_id":"win-ps-space","prompt":"hello"}' | powershell -NoProfile -Command $cmdSpace
     if ($LASTEXITCODE -ne 0) { throw "space hook execution failed ($LASTEXITCODE)" }
 
-    # 2. Install from a no-space path and execute the generated hook command.
-    & $npPlain install --only claude
-    if ($LASTEXITCODE -ne 0) { throw "plain install failed ($LASTEXITCODE)" }
-    $cfgPlain = Get-Content (Join-Path $homeDir '.claude\settings.json') -Raw | ConvertFrom-Json
+    # 2. Install from a no-space path and execute the generated Codex hook command; also verify
+    #    explicit --only claude opt-in installs Claude hooks while native=respect skips writes.
+    & $npPlain install --only codex
+    if ($LASTEXITCODE -ne 0) { throw "plain codex install failed ($LASTEXITCODE)" }
+    $cfgPlain = Get-Content (Join-Path $homeDir '.codex\hooks.json') -Raw | ConvertFrom-Json
     $cmdPlain = $cfgPlain.hooks.UserPromptSubmit[0].hooks[0].command
     Write-Output ("HOOK_PLAIN=" + $cmdPlain)
     '{"hook_event_name":"UserPromptSubmit","session_id":"win-ps-plain","prompt":"world"}' | powershell -NoProfile -Command $cmdPlain
     if ($LASTEXITCODE -ne 0) { throw "plain hook execution failed ($LASTEXITCODE)" }
+
+    & $npPlain install --only claude
+    if ($LASTEXITCODE -ne 0) { throw "plain claude install failed ($LASTEXITCODE)" }
+    $cfgClaude = Get-Content (Join-Path $homeDir '.claude\settings.json') -Raw | ConvertFrom-Json
+    $cmdClaude = $cfgClaude.hooks.UserPromptSubmit[0].hooks[0].command
+    if ([string]::IsNullOrWhiteSpace($cmdClaude) -or $cmdClaude -notmatch 'next-prompt-hook') {
+        throw "unexpected Claude hook command: $cmdClaude"
+    }
+    Write-Output ("HOOK_CLAUDE=" + $cmdClaude)
+    '{"hook_event_name":"UserPromptSubmit","session_id":"win-ps-claude-respect","prompt":"ignored"}' | powershell -NoProfile -Command $cmdClaude
+    if ($LASTEXITCODE -ne 0) { throw "claude respect hook execution failed ($LASTEXITCODE)" }
 
     # 3. Verify runtime assets, Paseo config, status, and recorded hook events.
     foreach ($rel in @(
@@ -83,6 +101,9 @@ try {
     if ($ev -notmatch 'win-ps-space' -or $ev -notmatch 'win-ps-plain') {
         throw "expected hook events not found in events.jsonl: $ev"
     }
+    if ($ev -match 'win-ps-claude-respect') {
+        throw "claude hook should not record events under native=respect: $ev"
+    }
 
     # 4. Uninstall removes managed runtime assets & registrations while preserving user data.
     & $npPlain uninstall
@@ -99,6 +120,12 @@ try {
     }
     if (-not $paseoAfter.plugins.other.enabled) {
         throw "other Paseo plugin was lost during uninstall"
+    }
+    foreach ($hookFile in @('.codex\hooks.json', '.claude\settings.json')) {
+        $rawHook = Get-Content (Join-Path $homeDir $hookFile) -Raw
+        if ($rawHook -match 'next-prompt') {
+            throw "owned hook was not removed from ${hookFile}: $rawHook"
+        }
     }
 
     Write-Output 'WINDOWS_E2E_PASSED'
