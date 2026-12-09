@@ -28,13 +28,6 @@ func (a app) ignore(sessions []string, reason string) error {
 	if err != nil {
 		return err
 	}
-	// Global lock order: events.jsonl (already held exclusively) -> .next-prompt-ignored.lock.
-	ignLock, err := a.openIgnoredLock()
-	if err != nil {
-		return err
-	}
-	defer ignLock.Close()
-
 	known := make(map[string]bool)
 	for _, e := range events {
 		sid := str(e["sid"])
@@ -43,87 +36,42 @@ func (a app) ignore(sessions []string, reason string) error {
 		}
 	}
 	inEvents := ignoredSessions(events)
-	saved, status, err := a.readIgnoredFileUnlocked()
-	if err != nil {
-		return err
-	}
-	if status == ignoredFileNewerVersion {
-		return fmt.Errorf("ignored.json version %d is newer than supported version %d", saved.Version, ignoredStoreVersion)
-	}
-	if status == ignoredFileCorrupt {
-		a.logError("ignored.corrupt", errors.New("rebuilding corrupt ignored.json from events.jsonl"))
-	}
-	inFile := make(map[string]bool)
-	if status == ignoredFileOK {
-		inFile = sidSet(saved.SIDs)
-	}
-	needFileSync := status != ignoredFileOK
-	for sid := range inEvents {
-		if !inFile[sid] {
-			needFileSync = true
-		}
-	}
-
-	writeMergedFile := func() error {
-		info, err := f.Stat()
-		if err != nil {
-			return err
-		}
-		merged := sidSet(nil)
-		for sid := range inEvents {
-			merged[sid] = true
-		}
-		for sid := range inFile {
-			merged[sid] = true
-		}
-		if err := a.writeIgnoredFile(merged, info.Size()); err != nil {
-			return err
-		}
-		inFile = merged
-		needFileSync = false
-		return nil
-	}
-
-	for _, want := range sessions {
-		id, hits := "", 0
-		if known[want] {
-			id, hits = want, 1
-		} else {
-			for sid := range known {
-				if strings.HasPrefix(sid, want) {
-					id, hits = sid, hits+1
+	return a.withIgnoredLocked(f, inEvents, func(ign *ignoredLocked) error {
+		for _, want := range sessions {
+			id, hits := "", 0
+			if known[want] {
+				id, hits = want, 1
+			} else {
+				for sid := range known {
+					if strings.HasPrefix(sid, want) {
+						id, hits = sid, hits+1
+					}
 				}
 			}
-		}
-		switch {
-		case hits == 0:
-			fmt.Printf("%s: no such session\n", want)
-		case hits > 1:
-			fmt.Printf("%s: matches %d sessions, give more of the id\n", want, hits)
-		case inEvents[id] && inFile[id]:
-			fmt.Printf("%s: already ignored\n", id)
-		default:
-			// Dual-write order: events.jsonl FIRST (so running legacy shims see it even on crash),
-			// then ignored.json atomically SECOND.
-			if !inEvents[id] {
-				if err := writeEvents(f, record{"v": 1, "kind": "ignore", "ts": timestamp(time.Now()), "sid": id, "reason": reason}); err != nil {
+			switch {
+			case hits == 0:
+				fmt.Printf("%s: no such session\n", want)
+			case hits > 1:
+				fmt.Printf("%s: matches %d sessions, give more of the id\n", want, hits)
+			case inEvents[id] && ign.hasInFile(id):
+				fmt.Printf("%s: already ignored\n", id)
+			default:
+				// Dual-write order: events.jsonl FIRST (so running legacy shims see it even on crash),
+				// then ignored.json atomically SECOND.
+				if !inEvents[id] {
+					if err := writeEvents(f, record{"v": 1, "kind": "ignore", "ts": timestamp(time.Now()), "sid": id, "reason": reason}); err != nil {
+						return err
+					}
+					inEvents[id] = true
+				}
+				if err := ign.markAndPersist(id); err != nil {
 					return err
 				}
-				inEvents[id] = true
+				fmt.Printf("%s: ignored\n", id)
 			}
-			inFile[id] = true
-			if err := writeMergedFile(); err != nil {
-				return err
-			}
-			fmt.Printf("%s: ignored\n", id)
 		}
-	}
-	if needFileSync {
-		if err := writeMergedFile(); err != nil {
-			return err
-		}
-	}
-	return nil
+		return nil
+	})
 }
 
 func (a app) seed(days float64) error {

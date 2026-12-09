@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 )
@@ -23,4 +24,11 @@ func checkRegularFile(path string) error {
 		return fmt.Errorf("%s must be an executable regular file", path)
 	}
 	return nil
+}
+
+func acpExecStatus(err error) int {
+	if errors.Is(err, os.ErrNotExist) {
+		return 127
+	}
+	return 126
 }

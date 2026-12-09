@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -378,11 +377,4 @@ func runACP(source string, argv, args []string, always bool) int {
 		return passthroughExec(argv)
 	}
 	return a.proxyACP(source, argv, host)
-}
-
-func acpExecStatus(err error) int {
-	if errors.Is(err, os.ErrNotExist) {
-		return 127
-	}
-	return 126
 }

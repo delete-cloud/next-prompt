@@ -1,0 +1,146 @@
+package main
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+var (
+	hostEnvValues = strings.Fields("LODY_SESSION_ID LODY_PARENT_SESSION_ID LODY_WORKSPACE_SESSION_ID PASEO_TERMINAL_ID CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_CHILD_SESSION CLAUDE_CODE_SESSION_ATTENDED GROK_SESSION_ID TERM_PROGRAM")
+	hostEnvNames  = strings.Fields("T3 CONFER DEVIN CODEX AGY ANTIGRAVITY PASEO LODY")
+	harnessBins   = strings.Fields("claude codex devin grok agy gemini")
+	hosts         = [][2]string{
+		{"confer", "confer"},
+		{"t3code", "t3 code"}, {"lody", "lody"}, {"paseo", "paseo"},
+		{"vscode", "code helper"}, {"vscode", "visual studio code"}, {"antigravity", "antigravity.app"},
+		{"ghostty", "ghostty"}, {"warp", "warp"}, {"tmux", "tmux"}, {"terminal", "terminal.app"}, {"iterm", "iterm"},
+	}
+	processAncestry = ancestry
+)
+
+func ancestry() []string {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	output, err := exec.CommandContext(ctx, "/bin/ps", "-axo", "pid=,ppid=,comm=").Output()
+	if err != nil {
+		return nil
+	}
+	type process struct {
+		parent int
+		name   string
+	}
+	procs := make(map[int]process)
+	for _, raw := range strings.Split(string(output), "\n") {
+		fields := strings.Fields(raw)
+		if len(fields) < 3 {
+			continue
+		}
+		pid, pidErr := strconv.Atoi(fields[0])
+		ppid, ppidErr := strconv.Atoi(fields[1])
+		if pidErr != nil || ppidErr != nil {
+			continue
+		}
+		name := trim(strings.TrimPrefix(trim(strings.TrimPrefix(trim(raw), fields[0])), fields[1]))
+		procs[pid] = process{ppid, name}
+	}
+	chain := []string{}
+	for pid := os.Getppid(); pid > 1 && len(chain) < 12; {
+		proc, ok := procs[pid]
+		if !ok {
+			break
+		}
+		chain = append(chain, proc.name)
+		pid = proc.parent
+	}
+	return chain
+}
+
+func hostFromChain(chain []string) string {
+	for _, entry := range hosts {
+		for _, path := range chain {
+			if strings.Contains(strings.ToLower(path), entry[1]) {
+				return entry[0]
+			}
+		}
+	}
+	return ""
+}
+
+// isOrchestrated reports whether host belongs to a non-interactive peer orchestrator (Confer).
+// Live hostInfo scans up to 12 ancestry levels on Unix via /bin/ps before truncating stored
+// chain to 8 entries / 40-char basenames; on Windows ancestry() is unavailable and orchestrated
+// runs use NEXT_PROMPT_DISABLE=1.
+func isOrchestrated(host record) bool {
+	if host == nil {
+		return false
+	}
+	if strings.EqualFold(str(host["host"]), "confer") {
+		return true
+	}
+	switch chain := host["chain"].(type) {
+	case []string:
+		for _, entry := range chain {
+			if strings.Contains(strings.ToLower(entry), "confer") {
+				return true
+			}
+		}
+	case []any:
+		for _, entry := range chain {
+			if strings.Contains(strings.ToLower(str(entry)), "confer") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hostInfo(source string) (string, record) {
+	chain := processAncestry()
+	host := hostFromChain(chain)
+	var harness string
+	for _, path := range chain {
+		path = strings.ToLower(path)
+		base := filepath.Base(path)
+		for _, name := range harnessBins {
+			if base == name || strings.HasPrefix(base, name+"-") ||
+				strings.Contains(path, "/"+name+"/") || strings.Contains(path, "/"+name+"-code/") {
+				harness = name
+				break
+			}
+		}
+		if harness != "" {
+			break
+		}
+	}
+	values := make(map[string]string)
+	for _, name := range hostEnvValues {
+		if value := os.Getenv(name); value != "" {
+			values[name] = value
+		}
+	}
+	names := []string{}
+	for _, item := range os.Environ() {
+		name, _, _ := strings.Cut(item, "=")
+		if values[name] == "" && hasPrefix(name, hostEnvNames...) {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	chain = chain[:min(8, len(chain))]
+	for i, path := range chain {
+		chain[i] = runePrefix(filepath.Base(path), 40)
+	}
+	if os.Getenv("GROK_SESSION_ID") != "" || os.Getenv("GROK_HOOK_EVENT") != "" {
+		source = "grok"
+	} else if source == "claude" && includes([]string{"devin", "grok", "codex"}, harness) {
+		source = harness
+	}
+	return source, record{"host": optional(host), "harness_bin": optional(harness), "chain": chain,
+		"env": values, "env_names": names[:min(40, len(names))]}
+}

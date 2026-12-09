@@ -237,34 +237,6 @@ func encodeHookConfig(config record, before []byte) ([]byte, error) {
 	return raw, nil
 }
 
-func stagedFile(path string, data []byte, mode os.FileMode) (string, error) {
-	f, err := os.CreateTemp(filepath.Dir(path), ".next-prompt.tmp-*")
-	if err != nil {
-		return "", err
-	}
-	_, err = f.Write(data)
-	if err == nil {
-		err = f.Chmod(mode)
-	}
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		_ = os.Remove(f.Name())
-		return "", err
-	}
-	return f.Name(), nil
-}
-
-func atomicFile(path string, data []byte, mode os.FileMode) error {
-	staged, err := stagedFile(path, data, mode)
-	if err != nil {
-		return err
-	}
-	defer os.Remove(staged)
-	return replaceFile(staged, path)
-}
-
 func writeExactBackup(path string, data []byte) error {
 	f, err := createPrivateFileExclusive(path)
 	if err != nil {

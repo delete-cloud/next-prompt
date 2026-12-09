@@ -171,6 +171,89 @@ func (a app) readIgnoredReadOnly(fullEvents []record) (map[string]bool, error) {
 	return ignored, nil
 }
 
+// ignoredLocked provides exclusive, schema-checked access to ignored.json while the caller already
+// holds events.jsonl's exclusive lock (global lock order: events.jsonl -> .next-prompt-ignored.lock).
+type ignoredLocked struct {
+	app          app
+	eventsFile   *os.File
+	inEvents     map[string]bool
+	inFile       map[string]bool
+	needFileSync bool
+}
+
+func (s *ignoredLocked) hasInFile(sid string) bool { return s.inFile[sid] }
+
+func (s *ignoredLocked) markAndPersist(sid string) error {
+	s.inFile[sid] = true
+	return s.persist()
+}
+
+func (s *ignoredLocked) persist() error {
+	info, err := s.eventsFile.Stat()
+	if err != nil {
+		return err
+	}
+	merged := sidSet(nil)
+	for sid := range s.inEvents {
+		merged[sid] = true
+	}
+	for sid := range s.inFile {
+		merged[sid] = true
+	}
+	if err := s.app.writeIgnoredFile(merged, info.Size()); err != nil {
+		return err
+	}
+	s.inFile = merged
+	s.needFileSync = false
+	return nil
+}
+
+// withIgnoredLocked acquires .next-prompt-ignored.lock exclusively under an already-held
+// events.jsonl exclusive lock, validates ignored.json schema compatibility, invokes fn,
+// and persists any pending file sync before releasing the lock.
+func (a app) withIgnoredLocked(eventsFile *os.File, inEvents map[string]bool, fn func(*ignoredLocked) error) error {
+	lock, err := a.openIgnoredLock()
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+
+	saved, status, err := a.readIgnoredFileUnlocked()
+	if err != nil {
+		return err
+	}
+	if status == ignoredFileNewerVersion {
+		return fmt.Errorf("ignored.json version %d is newer than supported version %d", saved.Version, ignoredStoreVersion)
+	}
+	if status == ignoredFileCorrupt {
+		a.logError("ignored.corrupt", errors.New("rebuilding corrupt ignored.json from events.jsonl"))
+	}
+	inFile := make(map[string]bool)
+	if status == ignoredFileOK {
+		inFile = sidSet(saved.SIDs)
+	}
+	needSync := status != ignoredFileOK
+	for sid := range inEvents {
+		if !inFile[sid] {
+			needSync = true
+		}
+	}
+	state := &ignoredLocked{
+		app:          a,
+		eventsFile:   eventsFile,
+		inEvents:     inEvents,
+		inFile:       inFile,
+		needFileSync: needSync,
+	}
+	if err := fn(state); err != nil {
+		return err
+	}
+	if state.needFileSync {
+		return state.persist()
+	}
+	return nil
+}
+
 // checkIgnoredWritableLocked verifies ignored.json is not a newer schema version before a mutating
 // Path B command modifies events.jsonl. Caller must already hold events.jsonl's exclusive lock.
 func (a app) checkIgnoredWritableLocked() error {
