@@ -99,7 +99,7 @@ check("already wrapped" in out and is_launcher(p1), "installing again changes no
 
 # Lody installs a new version: the next hook run wraps it
 p2 = fake_runtime("2.0")
-np(SRC, "hook", "--source", "claude", stdin="{}")
+np(SRC, "hook", "--source", "codex", stdin="{}")
 check(is_launcher(p2), "a version installed later is wrapped by the next hook run")
 
 # Pause a hook after it reads the unwrapped entry. An install from another data directory shares the runtime.
@@ -112,7 +112,7 @@ if GO_BINARY:
     lock = open(os.path.join(WORK, ".next-prompt-lody-sync.lock"), "a")
     with lock, ThreadPoolExecutor(max_workers=2) as pool:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        first = pool.submit(np, SRC, "hook", "--source", "claude", stdin="{}")
+        first = pool.submit(np, SRC, "hook", "--source", "codex", stdin="{}")
         second = pool.submit(np, SRC, "install", "--only", "lody",
                              run_env=dict(env, NEXT_PROMPT_HOME=os.path.join(WORK, "other-data")))
         try:
@@ -185,7 +185,7 @@ else:
 # Lody repairs 1.0 by extracting a fresh copy over the launcher
 os.unlink(p1)
 open(p1, "w").write("#!/bin/sh\necho repaired-$1\n"); os.chmod(p1, 0o755)
-np(SRC, "hook", "--source", "claude", stdin="{}")
+np(SRC, "hook", "--source", "codex", stdin="{}")
 check(is_launcher(p1) and run(p1, "--version") == (0, "repaired---version"), "a repaired copy is wrapped again, the stale original replaced")
 
 code, out = np(SRC, "status")
@@ -400,7 +400,7 @@ check(open(p2).read() == "#!/bin/sh\necho real-devin-$1\n", "the restored file i
 check(os.stat(concurrent_path).st_ino == concurrent_inode and open(concurrent_path).read() == concurrent_contents
       and not os.path.exists(concurrent_orig), "uninstall restores the original after concurrent syncs")
 check(not [f for f in os.listdir(os.path.dirname(p1)) if "next-prompt" in f], "nothing of ours is left in Lody's directory")
-np(SRC, "hook", "--source", "claude", stdin="{}")
+np(SRC, "hook", "--source", "codex", stdin="{}")
 check(not is_launcher(p1), "after uninstall a hook run does not wrap again")
 
 # ---------------------------------------------------------------- acp-bin: the explicit command table, with decoys

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -111,13 +112,22 @@ func messageRecords(values []any, host bool) []record {
 	return messages
 }
 
-func (a app) sessionHistory(ctx context.Context, cfg configuration, source, sid string, before *float64) (string, []record) {
+// recallHistoryFn is a test seam over app.recallHistory.
+var recallHistoryFn = app.recallHistory
+
+// sessionHistory reads the session's messages from the configured providers. A provider error is
+// logged unless shouldAbort reports a policy change or ctx was cancelled, in which case the lookup
+// stops without writing anything.
+func (a app) sessionHistory(ctx context.Context, cfg configuration, source, sid string, before *float64, shouldAbort func() bool) (string, []record) {
 	if sid == "" || sid == "unknown" {
 		return "hook", nil
 	}
 	for _, provider := range historyOrder(cfg) {
-		msgs, err := a.recallHistory(ctx, source, sid, before)
+		msgs, err := recallHistoryFn(a, ctx, source, sid, before)
 		if err != nil {
+			if shouldAbort != nil && shouldAbort() || ctx.Err() != nil || errors.Is(err, context.Canceled) {
+				return "hook", nil
+			}
 			a.logError("history."+provider, err)
 		}
 		if len(msgs) > 0 {

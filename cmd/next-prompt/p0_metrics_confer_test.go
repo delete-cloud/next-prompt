@@ -188,7 +188,7 @@ func TestNotificationRecordsNotifiedOnHookPath(t *testing.T) {
 			if err := a.append(stop); err != nil {
 				t.Fatal(err)
 			}
-			if err := a.suggest(context.Background(), stop, a.config(), nil, nil, nil); err != nil {
+			if err := a.suggest(context.Background(), stop, a.config(), nil, nil, deliveryHook, nil, nil); err != nil {
 				t.Fatal(err)
 			}
 			events, err := a.events(0)

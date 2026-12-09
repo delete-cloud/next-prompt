@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"crypto/rand"
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -29,11 +28,15 @@ type claudeShim struct {
 	pending             []*claudeTurn
 	latest, nativeTurn  *claudeTurn
 	nativeStop          record
-	showNative          bool
 	inject, boundary    bool
 	ctx                 context.Context
 	cancel              context.CancelFunc
 	workers             sync.WaitGroup
+
+	// policy and predictors own their mutexes and never take state or outMu, so they are safe to
+	// use with or without those locks held.
+	policy     policyCache
+	predictors predictorSet
 }
 
 func newClaudeShim(a app, sid string, out io.Writer, host record) *claudeShim {
@@ -45,13 +48,16 @@ func newClaudeShim(a app, sid string, out io.Writer, host record) *claudeShim {
 	}
 	host["shim"] = true
 	cwd, _ := os.Getwd()
-	return &claudeShim{app: a, output: out, sid: sid, cwd: cwd, host: host, showNative: a.claudeNative(),
+	return &claudeShim{app: a, output: out, sid: sid, cwd: cwd, host: host,
 		inject: true, boundary: true, ctx: ctx, cancel: cancel}
 }
 
-func (a app) claudeNative() bool {
-	var mode string
-	return json.Unmarshal(a.config()["claude_suggestion"], &mode) == nil && mode == "native"
+// currentPolicy is the claude-np policy, re-read only when config.json changes. A switch to respect
+// cancels in-flight predictions and a switch to shadow cancels override ones.
+func (s *claudeShim) currentPolicy() nativePolicy {
+	policy, _ := resolveNativePolicy(s.policy.config(s.app), entryClaudeShim, "claude", nil)
+	s.predictors.settle(policy)
+	return policy
 }
 
 func claudeText(frame record) string {
@@ -84,13 +90,17 @@ func (s *claudeShim) readInput(line []byte) {
 	msg := decodeACP(line)
 	switch msg["type"] {
 	case "user":
+		policy := s.currentPolicy()
 		s.state.Lock()
 		defer s.state.Unlock()
+		// Turns are tracked in memory under every policy so staleness stays exact across a switch.
 		turn := &claudeTurn{prompt: claudeText(msg), sid: str(msg["session_id"]),
 			uuid: str(msg["uuid"]), started: timestamp(time.Now())}
 		s.pending = append(s.pending, turn)
 		s.latest = turn
-		s.start(turn, stringOr(s.sid, turn.sid))
+		if policy != nativeRespect {
+			s.start(turn, stringOr(s.sid, turn.sid))
+		}
 	case "control_request":
 		if object(msg["request"])["subtype"] != "interrupt" {
 			return
@@ -106,9 +116,9 @@ func (s *claudeShim) readInput(line []byte) {
 	}
 }
 
-func (s *claudeShim) finishTurn(msg record) (*claudeTurn, record) {
+// Called with state held. Under respect the turn is only retired in memory.
+func (s *claudeShim) finishTurn(msg record, policy nativePolicy) (*claudeTurn, record) {
 	s.nativeStop, s.nativeTurn = nil, nil
-	s.showNative = s.app.claudeNative()
 	assistant := s.assistant
 	s.assistant = ""
 	if len(s.pending) == 0 {
@@ -137,6 +147,9 @@ func (s *claudeShim) finishTurn(msg record) (*claudeTurn, record) {
 	}
 
 	s.sid = sid
+	if policy == nativeRespect {
+		return nil, nil
+	}
 	s.start(turn, sid)
 	subtype := str(msg["subtype"])
 	cancelled := []string{"interrupt", "interrupted", "cancelled", "canceled"}
@@ -152,7 +165,13 @@ func (s *claudeShim) finishTurn(msg record) (*claudeTurn, record) {
 	return turn, end
 }
 
-func (s *claudeShim) recordNative(msg record) bool {
+// Called with state held. It reports whether Claude's own suggestion is forwarded: always under
+// respect (unlogged), for the current turn under shadow, and never under override.
+func (s *claudeShim) recordNative(msg record, policy nativePolicy) bool {
+	if policy == nativeRespect {
+		s.nativeStop, s.nativeTurn = nil, nil
+		return true
+	}
 	stop, turn := s.nativeStop, s.nativeTurn
 	text, ok := msg["suggestion"].(string)
 	if stop == nil || !ok || msg["session_id"] != stop["sid"] {
@@ -163,11 +182,16 @@ func (s *claudeShim) recordNative(msg record) bool {
 		"stop_id": stop["stop_id"], "ts": timestamp(time.Now()), "model_id": nativeClaudeModel,
 		"text": text, "filter": optional(filterReason(text, str(stop["assistant"])))})
 	s.app.logError("claude_shim.native", err)
-	return s.showNative && s.latest == turn && !turn.cancelled
+	return policy == nativeShadow && s.latest == turn && !turn.cancelled
 }
 
 func (s *claudeShim) writeOutput(line []byte) error {
 	msg := decodeACP(line)
+	var policy nativePolicy
+	switch msg["type"] {
+	case "system", "result", "prompt_suggestion":
+		policy = s.currentPolicy()
+	}
 	s.outMu.Lock()
 	defer s.outMu.Unlock()
 	s.state.Lock()
@@ -178,8 +202,10 @@ func (s *claudeShim) writeOutput(line []byte) error {
 	case "system":
 		if msg["subtype"] == "init" {
 			s.sid, s.cwd = stringOr(msg["session_id"], s.sid), stringOr(msg["cwd"], s.cwd)
-			for _, pending := range s.pending {
-				s.start(pending, stringOr(s.sid, pending.sid))
+			if policy != nativeRespect {
+				for _, pending := range s.pending {
+					s.start(pending, stringOr(s.sid, pending.sid))
+				}
 			}
 		}
 	case "assistant":
@@ -187,9 +213,9 @@ func (s *claudeShim) writeOutput(line []byte) error {
 			s.assistant = claudeText(msg)
 		}
 	case "result":
-		turn, ended = s.finishTurn(msg)
+		turn, ended = s.finishTurn(msg, policy)
 	case "prompt_suggestion":
-		drop = !s.recordNative(msg)
+		drop = !s.recordNative(msg, policy)
 	}
 	s.state.Unlock()
 	if drop {
@@ -211,8 +237,9 @@ func (s *claudeShim) writeOutput(line []byte) error {
 	s.nativeStop, s.nativeTurn = stop, turn
 	s.state.Unlock()
 	if stop["skip"] == nil {
+		ctx, done := s.predictors.add(s.ctx, policy)
 		s.workers.Add(1)
-		go s.predict(turn, stop, cfg, s.showNative)
+		go s.predict(ctx, done, turn, stop, cfg, policy)
 	}
 	return nil
 }
@@ -223,10 +250,16 @@ func (s *claudeShim) write(line []byte) error {
 	return err
 }
 
-func (s *claudeShim) predict(turn *claudeTurn, stop record, cfg configuration, native bool) {
+// predict runs one prediction admitted under policy (override or shadow).
+func (s *claudeShim) predict(parent context.Context, done func(), turn *claudeTurn, stop record, cfg configuration, policy nativePolicy) {
 	defer s.workers.Done()
-	ctx, cancel := context.WithTimeout(s.ctx, acpPredictionLimit)
+	defer done()
+	ctx, cancel := context.WithTimeout(parent, acpPredictionLimit)
 	defer cancel()
+	aborted := predictionAbort(policy, s.currentPolicy)
+	if aborted() {
+		return
+	}
 	sid := str(stop["sid"])
 	var prompts []string
 	if filepath.Base(sid) == sid && sid != "." && sid != ".." {
@@ -235,18 +268,26 @@ func (s *claudeShim) predict(turn *claudeTurn, stop record, cfg configuration, n
 			if isRegularACP(candidate, false) {
 				var err error
 				prompts, _, err = transcriptHistory(candidate, "claude")
-				s.app.logError("claude_shim.transcript", err)
+				if err != nil && !aborted() {
+					s.app.logError("claude_shim.transcript", err)
+				}
 				break
 			}
 		}
 	}
-	err := s.app.suggest(ctx, stop, cfg, prompts[max(0, len(prompts)-4):], nil, func(message record) (bool, error) {
-		if native || message["type"] != "suggestion" {
+	mode := deliveryUI
+	if policy == nativeShadow {
+		mode = deliveryShadow
+	}
+	err := s.app.suggest(ctx, stop, cfg, prompts[max(0, len(prompts)-4):], nil, mode, func(message record) (bool, error) {
+		if message["type"] != "suggestion" {
 			return false, nil
 		}
 		return s.deliver(turn, sid, str(message["text"]))
-	})
-	s.app.logError("claude_shim.predict", err)
+	}, aborted)
+	if !quietPredictionError(err, aborted) {
+		s.app.logError("claude_shim.predict", err)
+	}
 }
 
 func (s *claudeShim) deliver(turn *claudeTurn, sid, text string) (bool, error) {
@@ -264,6 +305,11 @@ func (s *claudeShim) deliver(turn *claudeTurn, sid, text string) (bool, error) {
 	defer s.outMu.Unlock()
 	s.state.Lock()
 	defer s.state.Unlock()
+	// Re-checked under the output lock so a switch away from override never lets an in-flight
+	// prediction overwrite Claude's resumed native suggestion.
+	if s.currentPolicy() != nativeOverride {
+		return false, errPolicySuppressed
+	}
 	if !s.inject || !s.boundary {
 		return false, nil
 	}

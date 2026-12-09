@@ -282,6 +282,10 @@ func TestDoctorClaudeLodySDKShadowFalsePositiveCarveOuts(t *testing.T) {
 			if err := a.updateConfig("model", []string{"magpie:stub"}); err != nil {
 				t.Fatal(err)
 			}
+			// The claude-np advice only applies when Claude suggestions are overridden.
+			if err := a.updateConfig("native_suggestions", map[string]string{"claude": "override"}); err != nil {
+				t.Fatal(err)
+			}
 			tc.setup(t, a)
 			out, err := captureStdout(t, func() error {
 				code, err := a.doctor(7, false)

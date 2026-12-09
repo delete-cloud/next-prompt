@@ -125,15 +125,15 @@ for await (const line of createInterface({ input: process.stdin })) {
         lookup_env = dict(env, PATH=path)
         assert_suggestion(["np-acp", bare.name], sandbox, lookup_env, "bare")
 
-    with checks.case(WIRE, "5. native capability and notification pass through unchanged"):
+    with checks.case(WIRE, "5. native capability and notification pass through unchanged, respected without writes"):
         sid = "native"
         with acp([wrapper, provider, "--native"], sandbox, env) as client:
             reply = start_turn(client, sid)
             assert reply["agentCapabilities"] == NATIVE_CAPS, reply
             client.response(2)
-            sandbox.wait_for_event(kind="adapter", pid=client.process.pid, state="agent_has_its_own")
-            assert sandbox.wait_for_event(kind="prediction", sid=sid)["delivered"] is False
             client.finish()
+            # The agent's own suggestions are a native signal: by default nothing is logged or predicted.
+            assert not sandbox.events(pid=client.process.pid) and not sandbox.events(sid=sid), sandbox.events(sid=sid)
             assert client.suggestions() == [
                 {"sessionId": sid, "suggestionId": "native-id",
                  "result": {"type": "completed", "text": "原生建议"}}

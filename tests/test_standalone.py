@@ -43,9 +43,11 @@ np.symlink_to(Path("..") / ".." / "cellar" / "0.1.0" / "bin" / "next-prompt")
 check(np.resolve() == cellar.resolve(), "the stable symlink points into the versioned Cellar path")
 
 home, data, paseo, lody = (WORK / name for name in ("home", "data", "paseo", "lody"))
-for directory in (home / ".claude", paseo, lody):
+for directory in (home / ".claude", home / ".codex", paseo, lody):
     directory.mkdir(parents=True)
 (home / ".claude" / "settings.json").write_text("{}\n")
+# install edits only host files that already exist (except agy's).
+(home / ".codex" / "hooks.json").write_text("{}\n")
 (paseo / "config.json").write_text(json.dumps({"pluginsEnabled": True, "plugins": {"other": {"enabled": True}}}, indent=2) + "\n")
 
 env = {k: v for k, v in os.environ.items()
@@ -78,10 +80,40 @@ def commands(value):
 # --- install ------------------------------------------------------------------------------------------------
 r = run([np, "install"])
 check(r.returncode == 0, "install exits 0", f"{r.returncode}\n{r.stdout}{r.stderr}")
+check("claude  skipped (native=respect;" in r.stdout and not list(commands(json.loads((home / ".claude" / "settings.json").read_text()))),
+      "default install leaves a fresh ~/.claude/settings.json alone (native=respect)", r.stdout)
+check(r.stdout.index("codex ") < r.stdout.index("claude "), "install handles Codex before Claude", r.stdout)
 
-hooks = list(commands(json.loads((home / ".claude" / "settings.json").read_text())))
-check(hooks and all(str(np) in c for c in hooks), "Claude Code hooks run the stable Homebrew symlink", hooks)
+hooks = list(commands(json.loads((home / ".codex" / "hooks.json").read_text())))
+check(hooks and all(str(np) in c for c in hooks), "Codex hooks run the stable Homebrew symlink", hooks)
 check(not any("cellar" in c or "0.1.0" in c for c in hooks), "no hook points at the versioned Cellar path", hooks)
+
+r = run([np, "install", "--only", "claude"])
+hooks = list(commands(json.loads((home / ".claude" / "settings.json").read_text())))
+check(r.returncode == 0 and hooks and all(str(np) in c for c in hooks) and "note: native policy for claude is 'respect'" in r.stdout,
+      "install --only claude installs Claude Code hooks on the stable symlink with a respect note", r.stdout + r.stderr)
+r = run([np, "install"])
+check(r.returncode == 0 and "claude  refreshed existing hook (native=respect" in r.stdout
+      and list(commands(json.loads((home / ".claude" / "settings.json").read_text()))) == hooks,
+      "a later default install refreshes the existing Claude hook", r.stdout + r.stderr)
+
+# Grok reads Claude's hook file: with no ~/.codex/hooks.json, a fresh default install keeps that path working.
+for name, claude_file in (("grok-compat", True), ("grok-none", False)):
+    other = WORK / name
+    (other / "home" / ".grok").mkdir(parents=True)
+    if claude_file:
+        (other / "home" / ".claude").mkdir()
+        (other / "home" / ".claude" / "settings.json").write_text("{}\n")
+    r = run([np, "install"],
+            {"HOME": str(other / "home"), "NEXT_PROMPT_HOME": str(other / "data"), "PASEO_HOME": str(other / "paseo"),
+             "LODY_DATA_DIR": str(other / "lody")})
+    if claude_file:
+        installed = list(commands(json.loads((other / "home" / ".claude" / "settings.json").read_text())))
+        check(r.returncode == 0 and "claude  installed for Grok compat" in r.stdout and installed,
+              "default install adds the Claude hook for Grok when ~/.codex/hooks.json is absent", r.stdout + r.stderr)
+    else:
+        check(r.returncode == 0 and "grok    note: neither ~/.codex/hooks.json nor ~/.claude/settings.json exists" in r.stdout,
+              "default install explains how to enable Grok when neither hook file exists", r.stdout + r.stderr)
 
 runtime = data / "runtime"
 LAUNCHERS = ("agy", "devin", "claude-np", "np-acp", "t3-devin", "t3/agy")

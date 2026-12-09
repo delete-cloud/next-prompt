@@ -107,13 +107,12 @@ func (a app) status() error {
 		state = "DISABLED"
 	}
 	fmt.Printf("data dir: %s   %s\n", a.data, state)
+	cfg := a.config()
 	for _, target := range a.hostHooks() {
-		label := "MISSING"
-		if data, err := os.ReadFile(target.path); err == nil && ownedHook(string(data)) {
-			label = "installed"
-		}
-		fmt.Printf("  hook %-7s %s  (%s)\n", target.source, label, target.path)
+		policy, _ := resolveNativePolicy(cfg, entryInspect, target.source, nil)
+		fmt.Printf("  hook %-7s %s  (%s)\n", target.source, hookStatusLabel(hasOwnedHook(target.path), target.source, policy), target.path)
 	}
+	fmt.Println(nativePolicySummary(cfg))
 	if state := t3PatchState(a); state != "" {
 		fmt.Printf("  T3 Code patch  %s\n", state)
 	}
@@ -147,7 +146,6 @@ func (a app) status() error {
 	if paseo.present {
 		fmt.Printf("  paseo plugin   %s  (%s)\n", paseo.label, paseo.display)
 	}
-	cfg := a.config()
 	if lodyEnabled(cfg) {
 		rt, reg := a.lodyRoots()
 		for _, entry := range lodyEntries(rt, reg) {
@@ -246,4 +244,34 @@ func (a app) status() error {
 		fmt.Println("recent errors:\n  " + strings.Join(lines[max(0, len(lines)-5):], "\n  "))
 	}
 	return nil
+}
+
+func hookStatusLabel(owned bool, source string, policy nativePolicy) string {
+	switch {
+	case owned && policy == nativeRespect:
+		return "installed (native=respect; idle for " + source + ")"
+	case owned && policy == nativeShadow:
+		return "installed (native=shadow)"
+	case owned:
+		return "installed"
+	case policy == nativeRespect:
+		return "native (respect)"
+	default:
+		return "MISSING"
+	}
+}
+
+// nativePolicySummary is status's one-line view of the native suggestion policy per source.
+func nativePolicySummary(cfg configuration) string {
+	var parts []string
+	for _, source := range nativePolicySources(cfg) {
+		policy, origin := resolveNativePolicy(cfg, entryInspect, source, nil)
+		parts = append(parts, fmt.Sprintf("%s=%s (%s)", source, policy, origin))
+		if source == "claude" {
+			policy, origin = resolveNativePolicy(cfg, entryClaudeShim, source, nil)
+			parts = append(parts, fmt.Sprintf("claude-np=%s (%s)", policy, origin))
+		}
+	}
+	return "native policy: " + strings.Join(parts, ", ") +
+		"; adapters/ACP: override unless configured or the host/agent signals native suggestions"
 }

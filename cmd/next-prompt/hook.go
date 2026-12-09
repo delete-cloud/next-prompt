@@ -367,6 +367,14 @@ func (a app) handleHook(source, requestedEvent string, input *os.File) error {
 	if isOrchestrated(host) {
 		return nil
 	}
+	// hostInfo has already rewritten claude to grok/devin/codex for compat harnesses, so their own
+	// policy applies. Respect makes no writes; draining stdin keeps large payloads from hitting EPIPE.
+	cfg, _ := a.loadConfigSilent()
+	policy, _ := resolveNativePolicy(cfg, entryHook, source, host)
+	if policy == nativeRespect {
+		_, _ = io.Copy(io.Discard, input)
+		return nil
+	}
 	if err := a.ensureDirs(); err != nil {
 		return err
 	}
@@ -448,36 +456,54 @@ func (a app) handleHook(source, requestedEvent string, input *os.File) error {
 	if err != nil || truthy(stop["skip"]) {
 		return err
 	}
-	return a.startWorker(stop, prompts)
+	return a.startWorker(job{Stop: stop, Transcript: prompts, Shadow: policy == nativeShadow})
 }
 
+// job is a detached worker's input. Shadow is frozen when the job is enqueued.
 type job struct {
 	Stop       record   `json:"stop"`
-	Transcript []string `json:"transcript_prompts"`
+	Transcript []string `json:"transcript_prompts,omitempty"`
+	History    []record `json:"history,omitempty"`
+	Shadow     bool     `json:"shadow,omitempty"`
 }
 
-func (a app) startWorker(stop record, prompts []string) error {
-	prompts = prompts[max(0, len(prompts)-4):]
-	for i := range prompts {
-		prompts[i] = clip(prompts[i], 500, 300)
+func (a app) startWorker(j job) error {
+	prompts := j.Transcript[max(0, len(j.Transcript)-4):]
+	j.Transcript = make([]string, len(prompts))
+	for i, prompt := range prompts {
+		j.Transcript[i] = clip(prompt, 500, 300)
 	}
-	path := a.path(filepath.Join("jobs", str(stop["stop_id"])+".json"))
+	if len(j.History) > 0 {
+		history := j.History[max(0, len(j.History)-8):]
+		j.History = make([]record, len(history))
+		for i, message := range history {
+			message = copyRecord(message)
+			if content, ok := message["content"].(string); ok {
+				message["content"] = clip(content, 400, 2200)
+			}
+			j.History[i] = message
+		}
+	}
+	path := a.path(filepath.Join("jobs", str(j.Stop["stop_id"])+".json"))
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
-	err = writeJSON(f, job{stop, prompts})
+	err = writeJSON(f, j)
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
 	}
 	if err == nil {
-		err = a.spawnWorker(path)
+		err = spawnWorkerFn(a, path)
 	}
 	if err != nil {
 		_ = os.Remove(path)
 	}
 	return err
 }
+
+// spawnWorkerFn is a test seam over app.spawnWorker (a test binary must not spawn itself).
+var spawnWorkerFn = app.spawnWorker
 
 func (a app) spawnWorker(path string) error {
 	self, err := os.Executable()
@@ -541,5 +567,9 @@ func (a app) runJob(path string) error {
 	if str(j.Stop["stop_id"]) == "" || str(j.Stop["sid"]) == "" {
 		return errors.New("invalid worker stop")
 	}
-	return a.suggest(context.Background(), j.Stop, a.config(), j.Transcript, nil, nil)
+	mode := deliveryHook
+	if j.Shadow {
+		mode = deliveryShadow
+	}
+	return a.suggest(context.Background(), j.Stop, a.config(), j.Transcript, j.History, mode, nil, nil)
 }

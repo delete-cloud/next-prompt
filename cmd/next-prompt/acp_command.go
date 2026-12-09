@@ -371,7 +371,10 @@ func runACP(source string, argv, args []string, always bool) int {
 	if isOrchestrated(host) {
 		return passthroughExec(argv)
 	}
-	if a.ensureDirs() != nil {
+	// Only an explicit respect skips the proxy: an agent's own suggestions are negotiated per
+	// connection in initialize. The data directory is created on the proxy's first write.
+	cfg, _ := a.loadConfigSilent()
+	if policy, origin := resolveNativePolicy(cfg, entryACP, source, host); origin == "config" && policy == nativeRespect {
 		return passthroughExec(argv)
 	}
 	return a.proxyACP(source, argv, host)

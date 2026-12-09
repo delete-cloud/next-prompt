@@ -36,7 +36,7 @@ func FuzzACPInjectionKeepsAgentStreamIntact(f *testing.F) {
 		// State after a host that supports suggestions finished initialize (see connectACP),
 		// set directly so no adapter event is written to disk per input.
 		s.mu.Lock()
-		s.clientOK, s.active = true, true
+		s.clientOK, s.claimedNative = true, true
 		s.mu.Unlock()
 		fx := struct{ wire *bytes.Buffer }{&out}
 

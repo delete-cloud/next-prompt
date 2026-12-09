@@ -89,43 +89,61 @@ func clear(sid any, reason string) record {
 	return message
 }
 
-// A nil delivery is the hook worker path, which exposes its result through the event log.
 type deliverMessage func(record) (bool, error)
 
-func (a app) handOver(deliver deliverMessage, message record) (bool, bool) {
-	if deliver == nil {
-		return false, false
+// deliveryMode states how suggest() surfaces its result.
+type deliveryMode int
+
+const (
+	// deliveryUI hands the result to deliver (adapter, ACP, and claude-shim override) and records
+	// delivered: bool. It never notifies.
+	deliveryUI deliveryMode = iota
+	// deliveryHook is the CLI hook worker: it ignores deliver, may notify, and records notified: true.
+	deliveryHook
+	// deliveryShadow is an intentional shadow prediction: it ignores deliver, never notifies, omits
+	// delivered and notified, and records shadow: true.
+	deliveryShadow
+)
+
+// handOver passes message to deliver under deliveryUI. suppressed reports that the delivery was
+// refused because the native policy changed, which is a clean abort rather than an error.
+func (a app) handOver(mode deliveryMode, deliver deliverMessage, message record) (shown, stale, suppressed bool) {
+	if mode != deliveryUI || deliver == nil {
+		return false, false, false
 	}
 	shown, err := deliver(message)
-	if errors.Is(err, errStaleDelivery) {
-		return false, true
-	}
-	if err != nil {
+	switch {
+	case errors.Is(err, errStaleDelivery):
+		return false, true, false
+	case errors.Is(err, errPolicySuppressed):
+		return false, false, true
+	case err != nil:
 		a.logError("deliver", err)
 	}
-	return shown && err == nil, false
+	return shown && err == nil, false, false
 }
 
 func isNonModelFilter(reason string) bool {
-	return reason == "daily_cap" || reason == "no_model" || reason == "no_assistant"
+	return reason == "daily_cap" || reason == "shadow_cap" || reason == "no_model" || reason == "no_assistant"
 }
 
 // recent is a bounded tail of the event log. The counter file is authoritative within a day; without
-// one, the day's predictions are counted from the full log.
-func (a app) reserveDailyCap(cap int, recent []record) (bool, error) {
+// one, the day's predictions are counted from the full log. Shadow predictions may only use the
+// first half of the cap, so they never starve live sources; their refusal reason is "shadow_cap".
+func (a app) reserveDailyCap(cap int, recent []record, shadow bool) (bool, string, error) {
 	if cap <= 0 {
-		return false, nil
+		return false, "daily_cap", nil
 	}
 	if err := a.ensureDirs(); err != nil {
-		return false, err
+		return false, "", err
 	}
 	lock, err := os.OpenFile(a.path(".next-prompt-daily-cap.lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 	defer lock.Close()
 	if err := flock(lock, lockExclusive); err != nil {
-		return false, err
+		return false, "", err
 	}
 	today := time.Now().Format("2006-01-02")
 	type capState struct {
@@ -140,7 +158,7 @@ func (a app) reserveDailyCap(cap int, recent []record) (bool, error) {
 			state, counted = saved, true
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return false, err
+		return false, "", err
 	}
 	if !counted {
 		// No counter for today yet (new day, first use, or lost): count the whole day from the full log.
@@ -148,7 +166,7 @@ func (a app) reserveDailyCap(cap int, recent []record) (bool, error) {
 		// is written below on refusal too, so this happens about once a day.
 		all, err := a.events(0)
 		if err != nil {
-			return false, err
+			return false, "", err
 		}
 		recent = all
 	}
@@ -159,9 +177,16 @@ func (a app) reserveDailyCap(cap int, recent []record) (bool, error) {
 		}
 	}
 	used := max(state.Count, logged)
-	allowed := used < cap
+	reason := ""
+	switch {
+	case used >= cap:
+		reason = "daily_cap"
+	case shadow && used >= cap/2:
+		reason = "shadow_cap"
+	}
+	allowed := reason == ""
 	if !allowed && counted {
-		return false, nil
+		return false, reason, nil
 	}
 	if allowed {
 		used++
@@ -169,12 +194,12 @@ func (a app) reserveDailyCap(cap int, recent []record) (bool, error) {
 	// A refusal without a counter records the day's count too, so the next turn need not recount.
 	payload, err := json.Marshal(capState{Day: today, Count: used})
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 	if err := atomicFile(a.path("daily_cap.json"), append(payload, '\n'), 0600); err != nil {
-		return false, err
+		return false, "", err
 	}
-	return allowed, nil
+	return allowed, reason, nil
 }
 
 // isEmptyShutdownStop reports trailing shutdown Stop hooks with no assistant reply
@@ -203,15 +228,34 @@ func movedOn(events []record, stop record) bool {
 	return false
 }
 
-func (a app) suggest(ctx context.Context, stop record, cfg configuration, transcript []string, messages []record, deliver deliverMessage) error {
+// suggest predicts the next prompt for stop and surfaces it according to mode. shouldAbort, when set,
+// is checked before every side effect (event writes, cap reservation, model call, delivery, and
+// error logging in helpers); once it reports true, suggest returns errPolicySuppressed without
+// writing anything further.
+func (a app) suggest(ctx context.Context, stop record, cfg configuration, transcript []string, messages []record,
+	mode deliveryMode, deliver deliverMessage, shouldAbort func() bool) error {
+	aborted := func() bool { return shouldAbort != nil && shouldAbort() }
+	if aborted() {
+		return errPolicySuppressed
+	}
 	sid, source := str(stop["sid"]), str(stop["source"])
 	if skip := str(stop["skip"]); skip != "" {
-		a.handOver(deliver, clear(sid, skip))
+		if _, _, suppressed := a.handOver(mode, deliver, clear(sid, skip)); suppressed {
+			return errPolicySuppressed
+		}
 		return nil
 	}
 	base := record{"v": 1, "kind": "prediction", "stop_id": stop["stop_id"], "source": source, "sid": sid}
+	if mode == deliveryShadow {
+		base["shadow"] = true
+	}
 	suppress := func(reason string) error {
-		a.handOver(deliver, clear(sid, reason))
+		if aborted() {
+			return errPolicySuppressed
+		}
+		if _, _, suppressed := a.handOver(mode, deliver, clear(sid, reason)); suppressed {
+			return errPolicySuppressed
+		}
 		base["text"], base["filter"], base["ts"] = nil, reason, timestamp(time.Now())
 		return a.append(base)
 	}
@@ -230,7 +274,10 @@ func (a app) suggest(ctx context.Context, stop record, cfg configuration, transc
 
 	reader := "host"
 	if len(messages) == 0 {
-		reader, messages = a.sessionHistory(ctx, cfg, source, sid, nil)
+		reader, messages = a.sessionHistory(ctx, cfg, source, sid, nil, shouldAbort)
+	}
+	if aborted() {
+		return errPolicySuppressed
 	}
 	assistant := str(stop["assistant"])
 	if trim(assistant) == "" {
@@ -252,20 +299,32 @@ func (a app) suggest(ctx context.Context, stop record, cfg configuration, transc
 	if err != nil {
 		return err
 	}
+	if aborted() {
+		return errPolicySuppressed
+	}
 	ignored, err := a.reconcileAndLoadIgnored()
 	if err != nil {
 		return err
 	}
-	allowed, err := a.reserveDailyCap(cap, events)
+	if aborted() {
+		return errPolicySuppressed
+	}
+	allowed, refusal, err := a.reserveDailyCap(cap, events, mode == deliveryShadow)
 	if err != nil {
 		return err
 	}
 	if !allowed {
-		return suppress("daily_cap")
+		return suppress(refusal)
+	}
+	if aborted() {
+		return errPolicySuppressed
 	}
 
 	user := buildContextWithIgnored(stop, transcript, events, messages, a.styleSeed(), gitState(ctx, str(stop["cwd"])), ignored)
 	rec := predict(ctx, user, assistant, models, cfg, 15*time.Second, 1)
+	if aborted() {
+		return errPolicySuppressed
+	}
 	text, filter := str(rec["text"]), str(rec["filter"])
 	if text != "" && filter == "" {
 		// Anything that supersedes this stop was appended after the stop record itself.
@@ -287,21 +346,27 @@ func (a app) suggest(ctx context.Context, stop record, cfg configuration, transc
 	if text != "" && filter == "" {
 		msg := record{"type": "suggestion", "session": sid, "text": text, "id": stop["stop_id"],
 			"ms": rec["ms"], "model_id": rec["model_id"]}
-		var stale bool
-		shown, stale = a.handOver(deliver, msg)
-		if stale {
+		var stale, suppressed bool
+		shown, stale, suppressed = a.handOver(mode, deliver, msg)
+		switch {
+		case suppressed:
+			return errPolicySuppressed
+		case stale:
 			rec["stale"] = true
 			rec["filter"] = "stale"
-		} else if deliver == nil {
+		case mode == deliveryHook:
 			notified = a.notification(text, source)
 		}
-	} else {
-		a.handOver(deliver, clear(sid, filter))
+	} else if _, _, suppressed := a.handOver(mode, deliver, clear(sid, filter)); suppressed {
+		return errPolicySuppressed
 	}
-	if deliver != nil {
+	switch mode {
+	case deliveryUI:
 		rec["delivered"] = shown
-	} else if notified {
-		rec["notified"] = true
+	case deliveryHook:
+		if notified {
+			rec["notified"] = true
+		}
 	}
 	base["ts"], base["reader"], base["ctx_chars"] = timestamp(time.Now()), reader, utf8.RuneCountInString(user)
 	for key, value := range rec {
@@ -365,7 +430,8 @@ func (a app) latestSuggestion(maxAge float64, source string) (prediction, stop r
 	now := timestamp(time.Now())
 	for i := len(events) - 1; i >= 0; i-- {
 		e := events[i]
-		if e["kind"] != "prediction" || truthy(e["filter"]) || !truthy(e["text"]) || truthy(e["stale"]) ||
+		// Intentional shadow predictions stay out of last/paste so they are never surfaced or accepted.
+		if e["kind"] != "prediction" || truthy(e["filter"]) || !truthy(e["text"]) || truthy(e["stale"]) || truthy(e["shadow"]) ||
 			(source != "" && e["source"] != source) || now-number(e["ts"], 0) > maxAge {
 			continue
 		}

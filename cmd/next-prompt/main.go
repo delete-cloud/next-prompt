@@ -54,7 +54,7 @@ func resolveVersionFrom(ldflagsVersion string, info *debug.BuildInfo) string {
 	return "dev"
 }
 
-const commands = "setup, hook, worker, turn-start, turn, accepted, last, paste, off, on, notify, history, model, models, probe, acp-shim, np-acp, claude-shim, install, uninstall, status, doctor, report, replay, judge, ignore, prune, seed, version"
+const commands = "setup, hook, worker, turn-start, turn, accepted, last, paste, off, on, notify, history, model, models, probe, acp-shim, np-acp, claude-shim, install, uninstall, status, doctor, native, report, replay, judge, ignore, prune, seed, version"
 
 func main() {
 	name := filepath.Base(os.Args[0])
@@ -171,6 +171,8 @@ func run(args []string) int {
 		}
 	case "history", "model", "judge":
 		maximum = 1
+	case "native":
+		maximum = len(args)
 	case "models":
 		maximum = 1
 		flags.StringVar(&provider, "provider", "", "list models from a specific provider (e.g. magpie, custom, openai)")
@@ -194,6 +196,8 @@ func run(args []string) int {
 			err = fmt.Errorf("the following arguments are required: --source")
 		case cmd == "notify" && !includes([]string{"on", "off"}, positional[0]):
 			err = fmt.Errorf("notify state must be on or off")
+		case cmd == "native":
+			err = validNativeCommand(positional)
 		}
 	}
 	if err != nil {
@@ -221,6 +225,8 @@ func run(args []string) int {
 		err = a.status()
 	case "doctor":
 		status, err = a.doctor(reportDays, doctorProbe)
+	case "native":
+		err = a.native(positional)
 	case "report":
 		err = a.report(reportDays, show, all, judge)
 	case "replay":
@@ -346,8 +352,15 @@ func (a app) handleAdapterStart(input io.Reader, output io.Writer) error {
 	if err != nil {
 		return err
 	}
+	sid := stringOr(turn["sid"], "unknown")
 	if isOrchestratedAdapter(turn) {
-		return writeJSON(output, clear(stringOr(turn["sid"], "unknown"), "orchestrated"))
+		return writeJSON(output, clear(sid, "orchestrated"))
+	}
+	cfg, _ := a.loadConfigSilent()
+	if policy, _ := resolveNativePolicy(cfg, entryAdapter, str(turn["source"]), object(turn["host"])); policy == nativeRespect {
+		// Zero writes: even a failed reply is not logged.
+		_ = writeJSON(output, clear(sid, "native_respected"))
+		return nil
 	}
 	if err := a.ensureDirs(); err != nil {
 		return err
@@ -391,6 +404,13 @@ func (a app) handleAdapterEnd(input io.Reader, sid *any, deliver deliverMessage)
 		_, err := deliver(clear(*sid, "orchestrated"))
 		return err
 	}
+	silent, _ := a.loadConfigSilent()
+	policy, _ := resolveNativePolicy(silent, entryAdapter, str(turn["source"]), object(turn["host"]))
+	if policy == nativeRespect {
+		// Zero writes and no model call: even a failed reply is not logged.
+		_, _ = deliver(clear(*sid, "native_respected"))
+		return nil
+	}
 	if err := a.ensureDirs(); err != nil {
 		return err
 	}
@@ -405,9 +425,18 @@ func (a app) handleAdapterEnd(input io.Reader, sid *any, deliver deliverMessage)
 			transcript = append(transcript, text)
 		}
 	}
+	history := messageRecords(list(turn["history"]), true)
+	if policy == nativeShadow {
+		// The host keeps its own UI: reply at once and predict in a detached worker.
+		if !truthy(stop["skip"]) {
+			a.logError("turn.shadow_worker", a.startWorker(job{Stop: stop, Transcript: transcript, History: history, Shadow: true}))
+		}
+		_, err := deliver(clear(*sid, "native_shadow"))
+		return err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), adapterPredictionLimit)
 	defer cancel()
-	return a.suggest(ctx, stop, cfg, transcript, messageRecords(list(turn["history"]), true), deliver)
+	return a.suggest(ctx, stop, cfg, transcript, history, deliveryUI, deliver, nil)
 }
 
 func (a app) history(order []string) error {

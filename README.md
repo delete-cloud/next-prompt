@@ -14,10 +14,10 @@ Runs on **macOS**, **Linux**, and **Windows** as a single static Go binary (all 
 | :--- | :--- | :--- | :--- |
 | **Lody** (Devin / Antigravity / Kimi Code / Pi / 12 binary-only ACP Registry agents) | macOS / Linux / Windows | Ghost text in composer (Tab to accept) | `next-prompt install` wraps managed binaries automatically (POSIX shell/JS launcher on Unix; native `.exe` + sidecar wrapper on Windows) |
 | **Lody** (`npx` / `uvx` / `local` Registry agents & any custom ACP agent) | macOS / Linux / Windows | Ghost text in composer (Tab to accept) | Add a Custom ACP agent pointing to `runtime/launchers/np-acp` (`np-acp.cmd` on Windows) or `next-prompt np-acp` |
-| **Lody (Claude Code)** | macOS / Linux / Windows | Replaces or compares against native ghost text | Set Claude Code executable override in Lody to `runtime/launchers/claude-np` (`claude-np.cmd` on Windows) or `next-prompt claude-shim` |
+| **Lody (Claude Code)** | macOS / Linux / Windows | Replaces (`override`, default for this opt-in) or shadows Claude's native ghost text | Set Claude Code executable override in Lody to `runtime/launchers/claude-np` (`claude-np.cmd` on Windows) or `next-prompt claude-shim` |
 | **Paseo** (`>= 0.18.1`, any provider) | macOS / Linux / Windows | Suggestion button above composer | `next-prompt install` materializes the embedded [`paseo-plugin/`](paseo-plugin/OVERVIEW.md) to `$NEXT_PROMPT_HOME/runtime/paseo-plugin` and registers it in `~/.paseo/config.json` (requires `pluginsEnabled: true` and a Paseo restart) |
 | **T3 Code** (Devin / Antigravity) | **macOS (Experimental)** | Ghost text in composer (Tab to accept) | Runs a separate load-time-patched service on port `3783` via `$NEXT_PROMPT_HOME/runtime/bin/t3-np` |
-| **CLI Hooks** (Claude Code / Codex / Devin CLI / AGY; Grok reuses the first two) | macOS / Linux / Windows | Headless background logging & prediction (use `next-prompt paste` or desktop notifications) | `next-prompt install` writes hook entries for each CLI |
+| **CLI Hooks** (Claude Code / Codex / Devin CLI / AGY; Grok reuses the first two) | macOS / Linux / Windows | Headless background logging & prediction (use `next-prompt paste` or desktop notifications) | `next-prompt install` writes hook entries for each CLI (Claude Code's own native suggestions are respected by default; see [Native Suggestion Policy](#native-suggestion-policy)) |
 
 ---
 
@@ -153,6 +153,33 @@ T3 Code integration is currently **macOS-only (experimental)**. `next-prompt ins
   - Windows: Copies via UTF-8 Base64 piped to PowerShell `Set-Clipboard`.
 - **Desktop notifications (`next-prompt notify on`)**: Sends notifications for headless hook predictions via `terminal-notifier` (macOS) or `notify-send` (Linux). UI hosts do not double-notify.
 
+### Native Suggestion Policy
+
+Some agents and hosts already suggest the next prompt themselves (Claude Code's built-in `prompt_suggestion`, ACP agents advertising `_meta.lody.promptSuggestions`). `next-prompt` decides per source whether to:
+
+- `respect` — defer to the native suggestions: no UI change, no model calls, and no writes at all for that turn.
+- `shadow` — leave the native UI untouched and predict silently in the background (logged with `shadow: true`, never notified or offered to `last`/`paste`; capped at half of `NEXT_PROMPT_DAILY_CAP` so live sources are never starved). Useful with `next-prompt replay --scope shadow`.
+- `override` — deliver `next-prompt` suggestions (inject them into shims/adapters/ACP hosts, notify/`last`/`paste` for hooks).
+
+Defaults, from highest to lowest precedence:
+
+1. Your setting in `config.json` → `native_suggestions` (e.g. `{"native_suggestions": {"claude": "respect"}}`), applied everywhere.
+2. The legacy `claude_suggestion: "native"` setting, which only makes the `claude-np` shim `shadow`.
+3. The `claude-np` shim is an explicit opt-in: `override`.
+4. Host adapters (Paseo `turn`/`turn-start`) and ACP shims honor a strict boolean capability signal: `host.native_suggestions: true` (or an ACP agent advertising its own suggestions) → `respect`; `false` → `override`.
+5. Otherwise: CLI hooks and `install` use `respect` for `claude` and `override` for everything else; host adapters and ACP shims use `override` (so the Paseo plugin keeps working for Claude, which Paseo does not render natively).
+
+```sh
+next-prompt native                    # show the effective policy for claude, codex, and configured sources
+next-prompt native claude shadow      # respect | shadow | override | default (removes the setting)
+```
+
+Consequences of the default `claude=respect`:
+
+- `next-prompt install` no longer adds a fresh hook to `~/.claude/settings.json`. It refreshes a hook that is already there, and still installs one when Grok is detected (`~/.grok` or `grok` on `PATH`) and `~/.codex/hooks.json` is absent, because Grok runs Claude's hook file (Grok turns are recorded as `grok` and use Grok's own policy). `next-prompt install --only claude` always installs it. `uninstall` always removes it.
+- `status` shows `native (respect)` for a Claude hook that is intentionally not installed, and `installed (native=respect; idle for claude)` when it is; `doctor` reports malformed `native_suggestions` as an error and suggests uninstalling an idle Claude hook only when no Grok/Devin/Codex compat use is detected.
+- An installed Claude hook no longer re-syncs Lody launchers on Claude turns (other hooks and `install --only lody` still do).
+
 ---
 
 ## Command Reference
@@ -163,6 +190,7 @@ T3 Code integration is currently **macOS-only (experimental)**. `next-prompt ins
 | `next-prompt install [--only ...]` | Materialize `runtime/` assets and install CLI hooks, Lody launchers, and Paseo plugin |
 | `next-prompt uninstall [--only ...]` | Remove managed assets, unregister hooks/Paseo, and restore wrapped Lody binaries |
 | `next-prompt status` | Show host integration status, redacted provider/model chain, event stats, and recent errors |
+| `next-prompt native [<source> <respect\|shadow\|override\|default>]` | Show or set how `next-prompt` coexists with native suggestions ([details](#native-suggestion-policy)) |
 | `next-prompt models [--provider <name>] [--all] [filter]` | List available models from the active endpoint or a specified provider |
 | `next-prompt model [id1,id2]` / `judge [id]` | Show or update primary/fallback models and the semantic judge model |
 | `next-prompt probe [id ...]` | Send a test prediction to target model(s) and report latency and output tokens |
@@ -176,7 +204,8 @@ T3 Code integration is currently **macOS-only (experimental)**. `next-prompt ins
 
 ### Troubleshooting
 
-- **Suggestions stop mid-day**: Check whether the daily prediction cap `NEXT_PROMPT_DAILY_CAP` (default `400`) was reached; excess turns log `filter: "daily_cap"` and clear stale suggestions.
+- **Suggestions stop mid-day**: Check whether the daily prediction cap `NEXT_PROMPT_DAILY_CAP` (default `400`) was reached; excess turns log `filter: "daily_cap"` and clear stale suggestions. Shadow predictions stop at half the cap (`filter: "shadow_cap"`).
+- **No suggestions for Claude Code CLI**: Claude's own suggestions are respected by default. Run `next-prompt native claude override` (or `shadow`) and `next-prompt install --only claude`.
 - **No ghost text in Lody**: Run `next-prompt status` to confirm entries show `launcher` and that no custom runtime path override is set in Lody Agent Config. For Custom ACP, check `events.jsonl` for `kind="adapter", state="active"` under the expected `source`.
 - **Windows PowerShell hook issues**: `next-prompt` strips leading UTF-8 BOMs from PowerShell pipes and quotes spaced paths with `& '...'`. Check `$NEXT_PROMPT_HOME/errors.log` for details.
 

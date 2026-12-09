@@ -123,9 +123,9 @@ func TestStalePredictionRecordedAndExcludedFromShownAndFiltered(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Simulate delivery-boundary staleness (generation moved on right before wire write).
-	if err := a.suggest(context.Background(), stop, cfg, nil, nil, func(msg record) (bool, error) {
+	if err := a.suggest(context.Background(), stop, cfg, nil, nil, deliveryUI, func(msg record) (bool, error) {
 		return false, errStaleDelivery
-	}); err != nil {
+	}, nil); err != nil {
 		t.Fatal(err)
 	}
 	events, err := a.events(0)
@@ -220,7 +220,7 @@ func TestDailyCapAtomicReservationAndNonModelExclusion(t *testing.T) {
 		wg.Add(1)
 		go func(st record) {
 			defer wg.Done()
-			errs <- a.suggest(context.Background(), st, cfg, nil, nil, nil)
+			errs <- a.suggest(context.Background(), st, cfg, nil, nil, deliveryHook, nil, nil)
 		}(stop)
 	}
 	wg.Wait()
@@ -488,7 +488,7 @@ func TestStaleCheckSeesPromptBeyondBoundedTail(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.Close()
-	if err := a.suggest(context.Background(), stop, cfg, nil, nil, nil); err != nil {
+	if err := a.suggest(context.Background(), stop, cfg, nil, nil, deliveryHook, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	events, err := a.events(0)
@@ -531,7 +531,7 @@ func TestDailyCapCountsWholeDayWithoutCounter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := a.suggest(context.Background(), stop, cfg, nil, nil, nil); err != nil {
+	if err := a.suggest(context.Background(), stop, cfg, nil, nil, deliveryHook, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := requests.Load(); got != 0 {

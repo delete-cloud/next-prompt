@@ -119,7 +119,8 @@ func connectACP(t *testing.T, s *acpProxy, supports, native bool) []byte {
 		}}}}
 	}
 	s.fromHost(testACPLine(t, record{"id": 1, "method": "initialize", "params": record{"clientCapabilities": caps}}))
-	return s.fromAgent(testACPLine(t, record{"id": 1, "result": result}))
+	out, _ := s.fromAgent(testACPLine(t, record{"id": 1, "result": result}))
+	return out
 }
 
 func sendACPPrompt(t *testing.T, s *acpProxy, id int, sid, prompt string) {
@@ -142,7 +143,7 @@ func responseACP(t *testing.T, s *acpProxy, id int, reason string) {
 	if reason != "" {
 		msg = record{"id": id, "result": record{"stopReason": reason}}
 	}
-	if s.fromAgent(testACPLine(t, msg)) != nil {
+	if out, drop := s.fromAgent(testACPLine(t, msg)); out != nil || drop {
 		t.Fatal("ordinary ACP response was modified")
 	}
 }
@@ -234,30 +235,38 @@ func TestACPOldResponseDoesNotCloseNewTurn(t *testing.T) {
 }
 
 func TestACPNoCapabilityAndNativeCapability(t *testing.T) {
-	for _, tc := range []struct {
-		state            string
-		supports, native bool
-	}{
-		{"host_does_not_support_suggestions", false, false},
-		{"agent_has_its_own", true, true},
-	} {
-		t.Run(tc.state, func(t *testing.T) {
-			f := newACPWireFixture(t, "提交吧")
-			s := f.proxy
-			if connectACP(t, s, tc.supports, tc.native) != nil {
-				t.Fatal("initialize result must pass through byte for byte")
-			}
-			sendACPPrompt(t, s, 2, "quiet", "跑下测试")
-			updateACP(t, s, "quiet", "agent_message_chunk", "测试过了。", nil)
-			responseACP(t, s, 2, "end_turn")
-			awaitACP(t, "undelivered prediction", func() bool { return len(recordsOfKind(f.events(t), "prediction")) == 1 })
-			events := f.events(t)
-			if len(f.text(t)) != 0 || events[0]["state"] != tc.state || events[3]["delivered"] != false ||
-				events[3]["text"] != "提交吧" {
-				t.Fatalf("unexpected quiet connection events: %v", events)
-			}
-		})
-	}
+	// A host without suggestion support still logs an undelivered prediction for last/paste.
+	t.Run("host_does_not_support_suggestions", func(t *testing.T) {
+		f := newACPWireFixture(t, "提交吧")
+		s := f.proxy
+		if connectACP(t, s, false, false) != nil {
+			t.Fatal("initialize result must pass through byte for byte")
+		}
+		sendACPPrompt(t, s, 2, "quiet", "跑下测试")
+		updateACP(t, s, "quiet", "agent_message_chunk", "测试过了。", nil)
+		responseACP(t, s, 2, "end_turn")
+		awaitACP(t, "undelivered prediction", func() bool { return len(recordsOfKind(f.events(t), "prediction")) == 1 })
+		events := f.events(t)
+		if len(f.text(t)) != 0 || events[0]["state"] != "host_does_not_support_suggestions" || events[3]["delivered"] != false ||
+			events[3]["text"] != "提交吧" || events[3]["shadow"] != nil {
+			t.Fatalf("unexpected quiet connection events: %v", events)
+		}
+	})
+	// An agent with its own suggestions is a native signal: by default the proxy respects it.
+	t.Run("agent_has_its_own", func(t *testing.T) {
+		f := newACPWireFixture(t, "提交吧")
+		s := f.proxy
+		if connectACP(t, s, true, true) != nil {
+			t.Fatal("initialize result must pass through byte for byte")
+		}
+		sendACPPrompt(t, s, 2, "quiet", "跑下测试")
+		updateACP(t, s, "quiet", "agent_message_chunk", "测试过了。", nil)
+		responseACP(t, s, 2, "end_turn")
+		s.drain()
+		if events := f.events(t); len(events) != 0 || len(f.text(t)) != 0 || len(f.model) != 0 {
+			t.Fatalf("respected native agent produced events %v", events)
+		}
+	})
 }
 
 func TestACPLinePumpPreservesOversizedAndPartialLines(t *testing.T) {

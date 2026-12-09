@@ -108,7 +108,7 @@ func FuzzDailyCapReservationsMatchModel(f *testing.F) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				ok, err := a.reserveDailyCap(capacity, recent)
+				ok, _, err := a.reserveDailyCap(capacity, recent, false)
 				if err != nil {
 					errs <- err
 				}

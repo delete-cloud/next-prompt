@@ -298,7 +298,7 @@ func (a app) runReplay(events []record, cfg configuration, pairs []reportPair, m
 			}
 		}
 		id, source, sid := str(stop["stop_id"]), str(stop["source"]), str(stop["sid"])
-		reader, messages := a.sessionHistory(ctx, cfg, source, sid, &when)
+		reader, messages := a.sessionHistory(ctx, cfg, source, sid, &when, nil)
 		user := buildContextWithIgnored(stop, nil, history, messages, seed, "", ignored)
 		assistant := str(stop["assistant"])
 		preds := make([]record, len(models))

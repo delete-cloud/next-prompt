@@ -771,6 +771,10 @@ func startJSONLineReader(r io.Reader) (<-chan record, <-chan error) {
 
 func TestBlackBoxE2EHookWorkerAndTurn(t *testing.T) {
 	s := newE2ESandbox(t, "一起改掉")
+	// Claude hooks respect Claude's native suggestions by default; this flow covers the override path.
+	if err := os.WriteFile(filepath.Join(s.data, "config.json"), []byte(`{"native_suggestions":{"claude":"override"}}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 
 	// 1. UserPromptSubmit with leading UTF-8 BOM (real Windows PowerShell 5.1 stdin behavior).
 	promptPayload := "\xef\xbb\xbf" + mustMarshalJSON(t, map[string]any{

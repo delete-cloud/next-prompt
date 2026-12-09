@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -34,6 +35,10 @@ func (a app) doctor(days float64, runProbe bool) (int, error) {
 	if cfgErr == nil && len(models) == 0 {
 		hardErrors = append(hardErrors, "no model configured (run 'next-prompt setup')")
 	}
+	if err := validateNativeSuggestions(cfg); err != nil {
+		hardErrors = append(hardErrors, err.Error())
+	}
+	claudePolicy, _ := resolveNativePolicy(cfg, entryInspect, "claude", nil)
 
 	paseo, paseoErr := a.paseoPluginState()
 	if paseoErr != nil {
@@ -81,10 +86,17 @@ func (a app) doctor(days float64, runProbe bool) (int, error) {
 	// claudeNotified and claudeAccepted intentionally span all Claude hosts (conservative: avoids
 	// false-positive missing-shim warnings for deliberate hook-only notify/paste users).
 	var claudeLodySDKShadow, claudeNotified, claudeAccepted int
+	// Hook events from harnesses that may reach next-prompt through ~/.claude/settings.json.
+	compatSeen := make(map[string]bool)
 
 	for _, e := range events {
 		if number(e["ts"], 0) < since {
 			continue
+		}
+		if src := str(e["source"]); includes([]string{"grok", "devin", "codex"}, src) {
+			if host := object(e["host"]); !truthy(host["shim"]) && !truthy(host["adapter"]) {
+				compatSeen[src] = true
+			}
 		}
 		switch e["kind"] {
 		case "accepted":
@@ -133,7 +145,7 @@ func (a app) doctor(days float64, runProbe bool) (int, error) {
 				case "undelivered":
 					row.undelivered++
 				}
-				if outcome == "shadow" && src == "claude" && st != nil &&
+				if outcome == "shadow" && src == "claude" && st != nil && !truthy(host["shim"]) &&
 					str(host["host"]) == "lody" &&
 					object(host["env"])["CLAUDE_CODE_ENTRYPOINT"] == "sdk-ts" {
 					claudeLodySDKShadow++
@@ -142,8 +154,11 @@ func (a app) doctor(days float64, runProbe bool) (int, error) {
 		}
 	}
 
-	if claudeLodySDKShadow >= 3 && claudeNotified == 0 && !exists(a.path("notify")) && claudeAccepted == 0 {
+	if claudePolicy == nativeOverride && claudeLodySDKShadow >= 3 && claudeNotified == 0 && !exists(a.path("notify")) && claudeAccepted == 0 {
 		warnings = append(warnings, fmt.Sprintf("claude@lody had %d shadow predictions via sdk-ts without claude-np shim (configure Lody Claude Code override to claude-np)", claudeLodySDKShadow))
+	}
+	if claudePolicy == nativeRespect && hasOwnedHook(filepath.Join(a.home, ".claude", "settings.json")) && !a.claudeHookCompat(compatSeen) {
+		warnings = append(warnings, "claude hook is installed in ~/.claude/settings.json while native policy is 'respect' (adds a no-op spawn per Claude turn; if you do not use Grok/Devin/Codex compat via this file, run 'next-prompt uninstall --only claude')")
 	}
 	if apiErrors > 0 && (apiErrors >= 3 || apiErrors*10 >= totalPreds) {
 		warnings = append(warnings, fmt.Sprintf("api_error: %d/%d predictions failed in last %.6g day(s)", apiErrors, totalPreds, days))
@@ -200,4 +215,19 @@ func (a app) doctor(days float64, runProbe bool) (int, error) {
 		fmt.Println("\nstatus: OK")
 		return 0, nil
 	}
+}
+
+// claudeHookCompat reports signs that harnesses other than Claude rely on ~/.claude/settings.json:
+// a local Grok, recent Grok events, or recent Devin/Codex hook events while their own hook files
+// lack next-prompt.
+func (a app) claudeHookCompat(seen map[string]bool) bool {
+	if seen["grok"] || grokDetected(a.home) {
+		return true
+	}
+	for _, target := range a.hostHooks() {
+		if (target.source == "devin" || target.source == "codex") && seen[target.source] && !hasOwnedHook(target.path) {
+			return true
+		}
+	}
+	return false
 }

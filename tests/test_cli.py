@@ -62,7 +62,14 @@ def check(name, cond, detail=""):
 
 check.failed = 0
 
+def write_config(config):
+    with open(os.path.join(DATA, "config.json"), "w", encoding="utf-8") as f:
+        json.dump(config, f)
+
+
 # ------------------------------------------------------------------ CLI hook: prompt and stop
+# Claude hooks respect Claude Code's own suggestions by default; these fixtures exercise the override path.
+write_config({"native_suggestions": {"claude": "override"}})
 reply("一起改掉")
 np("hook", "--source", "claude", stdin={"hook_event_name": "UserPromptSubmit", "session_id": "H1", "prompt": "把安装步骤改成 pnpm", "cwd": DATA})
 np("hook", "--source", "claude", stdin={"hook_event_name": "Stop", "session_id": "H1", "cwd": DATA,
@@ -251,6 +258,63 @@ if stored:
           code == 0 and "judged 0 new predictions" in out and events(kind="judge") == judged
           and len(request_paths()) == before, err or out)
     reply("可以，一起改掉吧")
+
+# ------------------------------------------------------------------ native suggestion policy
+for name in ("GROK_SESSION_ID", "GROK_HOOK_EVENT"):
+    env.pop(name, None)
+reply("继续")
+respect_home = os.path.join(os.path.dirname(DATA), os.path.basename(DATA) + "-respect")
+big = json.dumps({"hook_event_name": "Stop", "session_id": "R1", "last_assistant_message": "长" * 100_000}).encode()
+proc = subprocess.Popen(NP + ["hook", "--source", "claude"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL, env=dict(env, NEXT_PROMPT_HOME=respect_home), cwd=DATA)
+try:
+    proc.stdin.write(big)
+    proc.stdin.close()
+    piped = True
+except BrokenPipeError:
+    piped = False
+check("native respect: claude hook drains a >64 KB payload and writes nothing",
+      proc.wait() == 0 and piped and len(big) > 65536 and not os.path.exists(respect_home))
+n = len(events())
+np("hook", "--source", "claude", stdin={"hook_event_name": "UserPromptSubmit", "session_id": "R2", "prompt": "hi", "cwd": DATA})
+check("native respect: default claude hook logs nothing", len(events()) == n)
+
+code, out, _ = np("turn", stdin={"source": "claude", "sid": "C1", "host": {"host": "paseo"}, "assistant": "做完了，下一步？"})
+check("native policy: claude turn defaults to override for host adapters (Paseo)", code == 0 and json.loads(out)["type"] == "suggestion", out)
+before = len(request_paths())
+code, out, _ = np("turn-start", stdin={"source": "claude", "sid": "C2", "host": {"native_suggestions": True}, "prompt": "hi"})
+code2, out2, _ = np("turn", stdin={"source": "claude", "sid": "C2", "host": {"native_suggestions": True}, "assistant": "做完了，下一步？"})
+check("native policy: host native_suggestions=true is respected without writes or model calls",
+      json.loads(out) == {"type": "clear", "session": "C2", "reason": "native_respected"}
+      and json.loads(out2) == {"type": "clear", "session": "C2", "reason": "native_respected"}
+      and not events(sid="C2") and len(request_paths()) == before, (out, out2))
+
+write_config({"native_suggestions": {"claude": "shadow"}})
+reply("继续", delay=1.5)
+started = time.time()
+code, out, _ = np("turn", stdin={"source": "claude", "sid": "C3", "host": {"host": "paseo"}, "assistant": "做完了，下一步？",
+                                 "history": [{"role": "user", "content": "跑测试"}, {"role": "assistant", "content": "做完了，下一步？"}]})
+check("native shadow: turn answers clear at once", json.loads(out) == {"type": "clear", "session": "C3", "reason": "native_shadow"}
+      and time.time() - started < 1.4, (out, time.time() - started))
+p = wait_for(lambda: events(kind="prediction", sid="C3"), "the shadow worker's prediction")
+check("native shadow: detached worker predicts with host history, marked shadow",
+      p[0]["text"] == "继续" and p[0].get("shadow") is True and "delivered" not in p[0] and "notified" not in p[0]
+      and p[0]["reader"] == "host" and (last("--source", "claude") or {}).get("sid") != "C3", p)
+reply("继续")
+np("hook", "--source", "claude", stdin={"hook_event_name": "Stop", "session_id": "C4", "cwd": DATA, "last_assistant_message": "测试都过了。"})
+p = wait_for(lambda: events(kind="prediction", sid="C4"), "the shadow hook prediction")
+check("native shadow: claude hook predicts silently", p[0].get("shadow") is True and "notified" not in p[0] and "delivered" not in p[0], p)
+os.remove(os.path.join(DATA, "config.json"))
+
+code, out, err = np("native")
+check("native: inspect shows the Claude default", code == 0 and out.startswith("claude  respect (default hooks/install;"), err or out)
+code, out, err = np("native", "claude")
+check("native: one argument is a usage error", code == 2, (code, err))
+code, out, err = np("native", "claude", "override")
+check("native: set prints the effective policy", code == 0 and out == "claude  override  (configured)", err or out)
+code, out, err = np("native", "claude", "default")
+check("native: default restores the built-in policy", code == 0 and out.startswith("claude  respect (default"), err or out)
+os.remove(os.path.join(DATA, "config.json"))
 
 errlog = os.path.join(DATA, "errors.log")
 errs = open(errlog).read().strip().splitlines() if os.path.exists(errlog) else []

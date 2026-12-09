@@ -6,6 +6,8 @@ Suggests the next message you are likely to send to an agent. When a turn ends, 
 
 When a turn completes, the daemon side reads that turn and the three before it from the agent's timeline and hands them to the next-prompt predictor on the same machine, which asks a small, fast model for one short line in your own style. The suggestion stays until the next turn starts, so you can put it back after deleting it. Canceled and failed turns, and background agents, get no suggestion.
 
+Paseo does not show Claude Code's own suggestions, so the plugin suggests for every provider, Claude included. next-prompt's native policy can change that per provider: `next-prompt native claude respect` makes the plugin show nothing for Claude turns (and write nothing), `shadow` predicts silently for evaluation only, and `override` (the default for host integrations) shows next-prompt's suggestion. A host that reports `native_suggestions: true` for a turn is respected unless the user configured otherwise.
+
 ## Setup
 
 Requires the next-prompt CLI, found in this order: `NEXT_PROMPT_BIN` if set; `next-prompt` in a directory on the daemon's `PATH`; then the standard install locations for the daemon's platform:

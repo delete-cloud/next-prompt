@@ -189,11 +189,83 @@ class ClaudeShimTests(unittest.TestCase):
         self.wait_for(lambda: self.events("prediction"))
         primary, = self.events("prediction")
         native, = self.events("prediction_alt")
-        self.assertFalse(primary["delivered"])
+        # Legacy native mode is a shadow prediction: never offered to a channel.
+        self.assertTrue("delivered" not in primary and primary.get("shadow") is True, primary)
         self.assertEqual(primary["text"], "接着跑测试")
         self.assertEqual((native["stop_id"], native["text"], native["filter"]),
                          (primary["stop_id"], "要继续吗？", "question"))
         self.assertEqual(self.finish(proc, lines), [])
+
+    def write_config(self, config):
+        self.data.mkdir(exist_ok=True)
+        (self.data / "config.json").write_text(json.dumps(config))
+
+    def assert_no_writes(self):
+        written = sorted(p.name for p in self.data.iterdir() if p.name != "config.json")
+        self.assertEqual(written, [])
+
+    def test_respect_policy_execs_claude_untouched(self):
+        self.write_config({"native_suggestions": {"claude": "respect"}})
+        proc, lines = self.spawn()
+        probe = self.receive(lines, "probe")
+        self.assertEqual((probe["pid"], probe["shim"]), (proc.pid, None))
+        self.send_user(proc)
+        self.receive(lines, "system")
+        self.receive(lines, "assistant")
+        self.receive(lines, "result")
+        self.assertEqual(self.receive(lines, "prompt_suggestion")["suggestion"], "Claude 原生建议")
+        self.receive(lines, "probe")
+        self.assertEqual(self.finish(proc, lines), [])
+        self.assert_no_writes()
+
+    def test_shadow_policy_forwards_native_and_predicts_silently(self):
+        self.write_config({"native_suggestions": {"claude": "shadow"}})
+        proc, lines = self.spawn()
+        self.assertEqual(self.receive(lines, "probe")["shim"], "1")
+        self.send_user(proc)
+        self.receive(lines, "system")
+        self.receive(lines, "assistant")
+        self.receive(lines, "result")
+        self.assertEqual(self.receive(lines, "prompt_suggestion")["uuid"], "native-id")
+        self.receive(lines, "probe")
+        self.wait_for(lambda: self.events("prediction"))
+        primary, = self.events("prediction")
+        native, = self.events("prediction_alt")
+        self.assertTrue("delivered" not in primary and primary.get("shadow") is True, primary)
+        self.assertEqual((primary["text"], native["stop_id"]), ("接着跑测试", primary["stop_id"]))
+        self.assertEqual(self.finish(proc, lines), [])
+        # Shadow predictions are never surfaced by last/paste.
+        last = subprocess.run([GO_BINARY, "last", "--json"], env=self.env, cwd=self.work, capture_output=True, timeout=TIMEOUT)
+        self.assertEqual((last.returncode, last.stdout), (1, b""))
+
+    def test_mid_session_switch_to_respect_stops_writes_and_injection(self):
+        (MODEL / "delay.txt").write_text("1.5")
+        proc, lines = self.spawn()
+        self.receive(lines, "probe")
+        self.send_user(proc, "late-native", self.sid)
+        self.receive(lines, "system")
+        self.receive(lines, "assistant")
+        self.receive(lines, "result")
+        self.receive(lines, "probe")
+        # The override prediction is in flight when the policy changes.
+        self.wait_for(lambda: self.events("stop"))
+        self.write_config({"native_suggestions": {"claude": "respect"}})
+        self.send(proc, {"type": "control_request", "request_id": "release-native",
+                         "request": {"subtype": "release_fixture_native"}})
+        self.receive(lines, "control_response")
+        self.assertEqual(self.receive(lines, "prompt_suggestion")["uuid"], "native-id")
+        # A later turn is neither logged nor predicted; Claude's own suggestion passes through.
+        self.send_user(proc, None, self.sid, "再来一次")
+        self.receive(lines, "system")
+        self.receive(lines, "assistant")
+        self.receive(lines, "result")
+        self.assertEqual(self.receive(lines, "prompt_suggestion")["uuid"], "native-id")
+        self.receive(lines, "probe")
+        time.sleep(2)
+        self.assertEqual(self.finish(proc, lines), [])
+        self.assertEqual((len(self.events("prompt")), len(self.events("stop"))), (1, 1))
+        self.assertEqual((self.events("prediction"), self.events("prediction_alt")), ([], []))
+        self.assertFalse((self.data / "errors.log").exists())
 
     def test_late_native_compares_with_followup_in_report(self):
         proc, lines = self.spawn()
@@ -451,7 +523,8 @@ json.NewEncoder(os.Stdout).Encode(map[string]any{
     def test_legacy_launcher_is_restored_by_sync_and_uninstall(self):
         original = self.real.with_name("claude.next-prompt-orig")
         inode = self.real.stat().st_ino
-        for args in (("hook", "--source", "claude"), ("uninstall", "--only", "lody")):
+        # Any hook run syncs Lody's launchers; Claude's own hook is idle under the default respect policy.
+        for args in (("hook", "--source", "codex"), ("uninstall", "--only", "lody")):
             with self.subTest(args=args):
                 self.np("install", "--only", "lody")
                 config = self.data / "config.json"

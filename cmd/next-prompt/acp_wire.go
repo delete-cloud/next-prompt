@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"regexp"
@@ -54,14 +55,22 @@ type acpProxy struct {
 	mu       sync.Mutex
 	initID   string
 	clientOK bool
-	active   bool
-	pending  map[string]acpPending
-	sessions map[string]*acpSession
-	queue    []acpWork
-	wake     chan struct{}
-	closed   bool
-	done     chan struct{}
-	cancel   context.CancelFunc
+	// agentHasNative: the agent advertised _meta.lody.promptSuggestions in its initialize result.
+	// claimedNative: the proxy advertised it on the agent's behalf.
+	agentHasNative bool
+	claimedNative  bool
+	pending        map[string]acpPending
+	sessions       map[string]*acpSession
+	queue          []acpWork
+	wake           chan struct{}
+	closed         bool
+	done           chan struct{}
+	cancel         context.CancelFunc
+
+	// policy and predictors own their mutexes and never take mu or outMu.
+	policy     policyCache
+	predictors predictorSet
+	dirsReady  bool // touched only by persist
 }
 
 func newACPProxy(a app, source string, output io.Writer) *acpProxy {
@@ -115,6 +124,40 @@ func (s *acpProxy) drain() {
 	}
 }
 
+// canInject reports whether the host accepts injected suggestions on this connection. Called with mu held.
+func (s *acpProxy) canInject() bool {
+	return s.clientOK && (s.claimedNative || s.agentHasNative)
+}
+
+// currentPolicy is the ACP policy, re-read only when config.json changes. An agent with its own
+// suggestions counts as a host signal for native suggestions. A switch to respect cancels in-flight
+// predictions and a switch to shadow cancels override ones. Safe with or without mu held.
+func (s *acpProxy) currentPolicy(agentHasNative bool) nativePolicy {
+	var host record
+	if agentHasNative {
+		host = record{"native_suggestions": true}
+	}
+	policy, _ := resolveNativePolicy(s.policy.config(s.app), entryACP, s.source, host)
+	s.predictors.settle(policy)
+	return policy
+}
+
+func (s *acpProxy) nativeState() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.agentHasNative
+}
+
+// ensureDirs creates the data directory on the first write, so a respected session writes nothing.
+func (s *acpProxy) ensureDirs() error {
+	if s.dirsReady {
+		return nil
+	}
+	err := s.app.ensureDirs()
+	s.dirsReady = err == nil
+	return err
+}
+
 func (s *acpProxy) persist(ctx context.Context) {
 	defer close(s.done)
 	var predictors sync.WaitGroup
@@ -134,15 +177,28 @@ func (s *acpProxy) persist(ctx context.Context) {
 				return
 			}
 			if item.kind == "adapter" {
+				if err := s.ensureDirs(); err != nil {
+					continue
+				}
 				s.app.logError("shim.handshake", s.app.append(item.turn))
+				continue
+			}
+			policy := s.currentPolicy(s.nativeState())
+			if policy == nativeRespect {
+				continue
+			}
+			if err := s.ensureDirs(); err != nil {
 				continue
 			}
 			item.turn["host"] = host
 			if item.kind == "prompt" {
 				message, err := s.app.turnStarted(item.turn)
-				if err == nil {
+				if err == nil && policy == nativeOverride {
 					// Start clears follow the input queue, including rapid consecutive prompts.
 					_, err = s.deliver(item.sid, 0, message)
+					if errors.Is(err, errPolicySuppressed) {
+						err = nil
+					}
 				}
 				s.app.logError("shim.turn_started", err)
 				continue
@@ -153,15 +209,24 @@ func (s *acpProxy) persist(ctx context.Context) {
 				s.app.logError("shim.turn_ended", err)
 				continue
 			}
+			predictionCtx, done := s.predictors.add(ctx, policy)
 			predictors.Add(1)
 			go func(item acpWork) {
 				defer predictors.Done()
-				predictionCtx, cancel := context.WithTimeout(ctx, acpPredictionLimit)
+				defer done()
+				predictionCtx, cancel := context.WithTimeout(predictionCtx, acpPredictionLimit)
 				defer cancel()
-				err := s.app.suggest(predictionCtx, stop, cfg, nil, nil, func(message record) (bool, error) {
+				aborted := predictionAbort(policy, func() nativePolicy { return s.currentPolicy(s.nativeState()) })
+				mode, deliver := deliveryUI, deliverMessage(func(message record) (bool, error) {
 					return s.deliver(item.sid, item.generation, message)
 				})
-				s.app.logError("shim.turn_ended", err)
+				if policy == nativeShadow {
+					mode, deliver = deliveryShadow, nil
+				}
+				err := s.app.suggest(predictionCtx, stop, cfg, nil, nil, mode, deliver, aborted)
+				if !quietPredictionError(err, aborted) {
+					s.app.logError("shim.turn_ended", err)
+				}
 			}(item)
 		}
 		if closed {
@@ -217,7 +282,7 @@ func (s *acpProxy) fromHost(line []byte) {
 		s.mu.Lock()
 		s.initID, s.clientOK = key, value == 1
 		// A repeated initialize is a new negotiation on the same transport.
-		s.active = false
+		s.agentHasNative, s.claimedNative = false, false
 		s.mu.Unlock()
 	case "session/new", "session/load":
 		s.mu.Lock()
@@ -281,19 +346,27 @@ func (s *acpProxy) update(params record) {
 	}
 }
 
-func (s *acpProxy) fromAgent(line []byte) []byte {
+// fromAgent inspects one agent line. rewritten replaces the line when non-nil; drop withholds it.
+func (s *acpProxy) fromAgent(line []byte) (rewritten []byte, drop bool) {
 	message := decodeACP(line)
 	if message == nil {
-		return nil
+		return nil, false
 	}
+	_, hasID := message["id"]
 	if method, request := message["method"]; request {
-		if method == "session/update" {
+		switch method {
+		case "session/update":
 			s.update(object(message["params"]))
+		case acpSuggestionMethod:
+			// Under override the proxy's suggestion replaces the agent's own; requests still pass.
+			if native := s.nativeState(); !hasID && native && s.currentPolicy(native) == nativeOverride {
+				return nil, true
+			}
 		}
-		return nil
+		return nil, false
 	}
-	if _, hasID := message["id"]; !hasID {
-		return nil
+	if !hasID {
+		return nil, false
 	}
 	key := acpID(message)
 	result := object(message["result"])
@@ -304,20 +377,20 @@ func (s *acpProxy) fromAgent(line []byte) []byte {
 	delete(s.pending, key)
 	if key == s.initID {
 		s.initID = ""
-		return s.initialize(message, result, now)
+		return s.initialize(message, result, now), false
 	}
 	if !known {
-		return nil
+		return nil, false
 	}
 	if pending.method == "new" {
 		if sid, ok := result["sessionId"].(string); ok {
 			s.session(sid).cwd = pending.cwd
 		}
-		return nil
+		return nil, false
 	}
 	session := s.session(pending.sid)
 	if session.generation != pending.generation {
-		return nil
+		return nil, false
 	}
 	final := trim(session.text.String())
 	if final == "" {
@@ -339,7 +412,7 @@ func (s *acpProxy) fromAgent(line []byte) []byte {
 	s.enqueue(acpWork{kind: "stop", sid: pending.sid, generation: pending.generation,
 		turn: record{"source": s.source, "sid": pending.sid, "ts": now, "cwd": session.cwd,
 			"reason": reason, "outcome": outcome, "assistant": final}})
-	return nil
+	return nil, false
 }
 
 func ensureACPObject(parent record, key string) record {
@@ -352,10 +425,14 @@ func ensureACPObject(parent record, key string) record {
 	return object(v)
 }
 
-// Called with mu held. A nil replacement means send the original bytes.
+// Called with mu held. A nil replacement means send the original bytes. Under respect nothing is
+// claimed or logged; under shadow nothing is claimed; under override the proxy claims suggestions
+// unless the agent has its own, whose frames it then replaces.
 func (s *acpProxy) initialize(message, result record, now float64) []byte {
+	s.agentHasNative, s.claimedNative = false, false
 	state := "host_does_not_support_suggestions"
 	var replacement []byte
+	var lody record
 	if s.clientOK {
 		state = "no_initialize_result"
 		if result != nil {
@@ -367,15 +444,27 @@ func (s *acpProxy) initialize(message, result record, now float64) []byte {
 			if meta == nil {
 				return nil
 			}
-			lody := ensureACPObject(meta, "lody")
+			lody = ensureACPObject(meta, "lody")
 			state = "agent_has_its_own"
-			if lody != nil && !truthy(lody["promptSuggestions"]) {
-				lody["promptSuggestions"] = record{"version": 1}
-				replacement, _ = encodeACP(message)
-				if replacement != nil {
-					s.active, state = true, "active"
-				}
-			}
+			s.agentHasNative = lody != nil && truthy(lody["promptSuggestions"])
+		}
+	}
+	policy := s.currentPolicy(s.agentHasNative)
+	switch {
+	case policy == nativeRespect:
+		return nil
+	case state != "agent_has_its_own":
+	case policy == nativeShadow:
+		if !s.agentHasNative {
+			state = "shadow"
+		}
+	case s.agentHasNative:
+		state = "active_override"
+	case lody != nil:
+		lody["promptSuggestions"] = record{"version": 1}
+		replacement, _ = encodeACP(message)
+		if replacement != nil {
+			s.claimedNative, state = true, "active"
 		}
 	}
 	s.enqueue(acpWork{kind: "adapter", turn: record{"v": 1, "kind": "adapter", "source": s.source,
@@ -400,7 +489,11 @@ func (s *acpProxy) forwardAgent(line []byte) error {
 		return s.outputErr
 	}
 	// A clear or suggestion generated for this response must follow it on the wire.
-	if rewritten := s.fromAgent(line); rewritten != nil {
+	rewritten, drop := s.fromAgent(line)
+	if drop {
+		return nil
+	}
+	if rewritten != nil {
 		line = rewritten
 	}
 	_, err := s.output.Write(line)
@@ -423,8 +516,13 @@ func (s *acpProxy) deliver(sid string, generation uint64, message record) (bool,
 	// either lands before this check (stale) or waits until the suggestion is on the wire.
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Re-checked under both locks so a switch away from override never lets an in-flight prediction
+	// write over the agent's resumed native frames.
+	if s.currentPolicy(s.agentHasNative) != nativeOverride {
+		return false, errPolicySuppressed
+	}
 	sess := s.session(sid)
-	if !s.active {
+	if !s.canInject() {
 		return false, nil
 	}
 	if generation != 0 && sess.generation != generation {

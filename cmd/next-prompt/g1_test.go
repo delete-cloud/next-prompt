@@ -129,10 +129,10 @@ func TestNoModelClearsAndRecords(t *testing.T) {
 		t.Fatal(err)
 	}
 	var delivered record
-	if err := a.suggest(context.Background(), stop, cfg, nil, nil, func(message record) (bool, error) {
+	if err := a.suggest(context.Background(), stop, cfg, nil, nil, deliveryUI, func(message record) (bool, error) {
 		delivered = message
 		return false, nil
-	}); err != nil {
+	}, nil); err != nil {
 		t.Fatal(err)
 	}
 	events, err := a.events(0)

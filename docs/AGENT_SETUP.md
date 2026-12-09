@@ -193,7 +193,7 @@ Available `--only` targets: `runtime`, `lody`, `paseo`, `claude`, `codex`, `devi
    ```
    - Automatically wraps managed `devin`, `antigravity`, `kimi-code`, `pi`, and 12 binary-only `acp-bin` agents.
    - Remind the user: custom runtime paths manually set in Lody Agent Config bypass managed launchers.
-2. **Claude Code in Lody**: Tell the user to set the Claude Code executable override in Lody to `$NEXT_PROMPT_HOME/runtime/launchers/claude-np` (`claude-np.cmd` on Windows).
+2. **Claude Code in Lody**: Lody already shows Claude Code's native suggestions. Only if the user wants `next-prompt` to replace (or shadow) them, tell the user to set the Claude Code executable override in Lody to `$NEXT_PROMPT_HOME/runtime/launchers/claude-np` (`claude-np.cmd` on Windows); `claude-np` overrides by default, `next-prompt native claude shadow` keeps Claude's own suggestion visible, and `next-prompt native claude respect` makes it a pure pass-through.
 3. **Custom / `npx` / `uvx` ACP agents in Lody**: Point the Custom ACP command at `$NEXT_PROMPT_HOME/runtime/launchers/np-acp` (`np-acp.cmd` on Windows) with `--source <name> -- <agent-cmd> <args...>`.
 
 ### CLI Hooks (macOS / Linux / Windows)
@@ -202,6 +202,8 @@ Install only the CLIs the user actually uses, e.g.:
 next-prompt install --only runtime,claude,codex
 ```
 *(Grok reuses Claude Code / Codex hooks automatically. Note: `install` skips `claude`, `codex`, and `devin` if their hook/config JSON file—`~/.claude/settings.json`, `~/.codex/hooks.json`, `~/.config/devin/config.json`—does not exist yet; initialize `{}` with user consent if setting up a brand-new CLI hook file, using UTF-8 without BOM on Windows.)*
+
+**Claude Code native suggestions**: Claude Code shows its own next-prompt suggestions, so the native policy for `claude` defaults to `respect` for hooks and `install`. A default `next-prompt install` therefore does not add a fresh hook to `~/.claude/settings.json` (it refreshes an existing one, and installs it for Grok compat when Grok is detected and `~/.codex/hooks.json` is absent); prefer `~/.codex/hooks.json` for Grok. Only if the user wants `next-prompt` suggestions for Claude Code CLI turns, run `next-prompt native claude override` (or `shadow` for silent evaluation) and `next-prompt install --only claude`. `next-prompt native` prints the effective policy per source; host adapters such as the Paseo plugin default to `override` unless the host reports `native_suggestions: true`.
 
 ### T3 Code (macOS Experimental only)
 Do **not** install or configure T3 Code on Linux or Windows. On macOS:
@@ -223,7 +225,7 @@ Confirm all of the following before reporting done:
 2. Target host state matches what was installed:
    - Auto-wrapped Lody agents show `Lody <agent> ... (launcher)` (manual Lody Custom ACP and Claude Code overrides do not print a `Lody ... (launcher)` row—verify those by running a fresh turn).
    - Paseo shows `paseo plugin configured` (note: `status` checks disk config only; confirm runtime loading via `$PASEO_HOME/daemon.log` and a fresh turn).
-   - CLI hooks show `installed` (not `MISSING` or `BROKEN`).
+   - CLI hooks show `installed` (not `MISSING` or `BROKEN`). For Claude Code under the default policy, `native (respect)` (no hook) or `installed (native=respect; idle for claude)` (kept for Grok compat) is expected; the `native policy:` line shows each source's effective policy.
 3. `provider:` shows the expected provider/base URL with key redacted (`key=default`, `key=config`, `key=env:...`, or `key=none` for keyless local endpoints such as Ollama), and `model:` shows the configured chain.
 4. On Windows, optionally confirm `icacls "<resolved-data-dir>\config.json"` (default `%USERPROFILE%\.local\share\next-prompt\config.json`) lists only the current user account.
 5. Check `$NEXT_PROMPT_HOME/errors.log` (should be absent or contain no new errors).

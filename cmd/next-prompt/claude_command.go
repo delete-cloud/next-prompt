@@ -208,6 +208,11 @@ func runClaude(args []string) int {
 		os.Getenv("LODY_TITLE_AGENT") != "" || a.paused() {
 		return passthroughExec(argv)
 	}
+	// An explicitly respected Claude runs untouched: no proxy, no writes, no model calls.
+	cfg, _ := a.loadConfigSilent()
+	if policy, _ := resolveNativePolicy(cfg, entryClaudeShim, "claude", nil); policy == nativeRespect {
+		return passthroughExec(argv)
+	}
 	_, host := hostInfo("claude")
 	if isOrchestrated(host) {
 		return passthroughExec(argv)

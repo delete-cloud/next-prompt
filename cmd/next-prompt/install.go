@@ -460,15 +460,8 @@ func (a app) install(only string, remove bool) error {
 		}
 		fmt.Printf("%-7s materialized in: %s\n", "runtime", a.path("runtime"))
 	}
-	for _, target := range a.hostHooks() {
-		if len(wanted) != 0 && !includes(wanted, target.source) {
-			continue
-		}
-		message, err := a.editHostHook(target, exe, backup, remove)
-		if err != nil {
-			return fmt.Errorf("%s (backups: %s): %w", target.source, backup, err)
-		}
-		fmt.Printf("%-7s %s\n", target.source, message)
+	if err := a.installHostHooks(wanted, exe, backup, remove); err != nil {
+		return err
 	}
 	if len(wanted) == 0 || includes(wanted, "lody") {
 		cfgPath := a.path("config.json")
@@ -523,4 +516,95 @@ func (a app) install(only string, remove bool) error {
 	fmt.Println("backups: " + backup)
 	fmt.Println("grok    reads the Claude and Codex hook files itself (compat.claude.hooks / compat.codex.hooks), nothing to install")
 	return nil
+}
+
+// hasOwnedHook reports whether a host settings file contains a next-prompt hook.
+func hasOwnedHook(path string) bool {
+	data, err := os.ReadFile(path)
+	return err == nil && ownedHook(string(data))
+}
+
+// installHostHooks edits the CLI hook files. Claude goes last so the Grok compat decision knows
+// whether ~/.codex/hooks.json was installed. A default install leaves a respected source's file
+// alone unless it already has our hook (refreshed) or, for Claude, Grok needs it; uninstall always
+// removes owned hooks.
+func (a app) installHostHooks(wanted []string, exe, backup string, remove bool) error {
+	cfg, _ := a.loadConfigSilent()
+	var targets, claude []hostHook
+	for _, target := range a.hostHooks() {
+		if len(wanted) != 0 && !includes(wanted, target.source) {
+			continue
+		}
+		if target.source == "claude" {
+			claude = append(claude, target)
+		} else {
+			targets = append(targets, target)
+		}
+	}
+	installed := make(map[string]bool)
+	edit := func(target hostHook) (string, error) {
+		message, err := a.editHostHook(target, exe, backup, remove)
+		if err != nil {
+			return "", fmt.Errorf("%s (backups: %s): %w", target.source, backup, err)
+		}
+		installed[target.source] = strings.HasPrefix(message, "installed in:")
+		return message, nil
+	}
+	for _, target := range append(targets, claude...) {
+		policy, _ := resolveNativePolicy(cfg, entryInstall, target.source, nil)
+		// A missing file is reported by editHostHook as skipped (agy, whose file install may create,
+		// is handled below like any other respected source).
+		if remove || policy != nativeRespect || !exists(target.path) && target.source != "agy" {
+			message, err := edit(target)
+			if err != nil {
+				return err
+			}
+			fmt.Printf("%-7s %s\n", target.source, message)
+			continue
+		}
+		switch {
+		case len(wanted) != 0:
+			message, err := edit(target)
+			if err != nil {
+				return err
+			}
+			fmt.Printf("%-7s %s\n", target.source, message)
+			if installed[target.source] {
+				fmt.Printf("note: native policy for %[1]s is 'respect' (%[2]s turns are skipped; Grok compat still runs). Run 'next-prompt native %[1]s shadow' or 'override' to enable %[2]s hooks.\n",
+					target.source, hookDisplayName(target.source))
+			}
+		case hasOwnedHook(target.path):
+			if _, err := edit(target); err != nil {
+				return err
+			}
+			fmt.Printf("%-7s refreshed existing hook (native=respect: skipped for %s turns; still active for Grok/compat harnesses)\n",
+				target.source, hookDisplayName(target.source))
+		case target.source == "claude" && !installed["codex"] && grokDetected(a.home):
+			if _, err := edit(target); err != nil {
+				return err
+			}
+			fmt.Printf("%-7s installed for Grok compat (~/.codex/hooks.json absent; idle for Claude under native=respect)\n", target.source)
+		default:
+			fmt.Printf("%-7s skipped (native=respect; pass '--only %s' to opt in for %s shadow/override%s)\n",
+				target.source, target.source, hookDisplayName(target.source), map[bool]string{true: " or Grok compat"}[target.source == "claude"])
+		}
+	}
+	if !remove && len(wanted) == 0 && !installed["codex"] && !installed["claude"] && grokDetected(a.home) {
+		fmt.Println("grok    note: neither ~/.codex/hooks.json nor ~/.claude/settings.json exists; create ~/.codex/hooks.json (recommended) or ~/.claude/settings.json and rerun install for Grok compat")
+	}
+	return nil
+}
+
+func hookDisplayName(source string) string {
+	switch source {
+	case "claude":
+		return "Claude"
+	case "codex":
+		return "Codex"
+	case "devin":
+		return "Devin"
+	case "agy":
+		return "Antigravity"
+	}
+	return source
 }
