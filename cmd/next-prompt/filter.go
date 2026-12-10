@@ -98,6 +98,9 @@ var (
 	word          = regexp.MustCompile(`[A-Za-z0-9_][A-Za-z0-9_./'\-]*`)
 	label         = regexp.MustCompile(`^(suggestion|prediction|next|user|next message)` + pythonSpace + `*[:：]`)
 	asks          = regexp.MustCompile(`(?i)[?？]|还是|要不要|是否|需不需要|要我|\bor\b|\bshould i\b|\bshall i\b|\bdo you want\b`)
+	zhQuestion    = regexp.MustCompile(`(?:[吗呢么]|不|没|(?:对|是)吧)[?？]+$|怎么|如何|为什么|为啥|咋|什么|啥|哪(?:里|儿|个|些|边|种|版|层|步|台|套|条|块|项|处|家)?|到哪|在哪|哪[一二三四五六七八九十两几]|多少|多久|多长|谁|百分之几|第几|几(?:个|倍|次|轮|步|项|天|秒|分|层|台)[?？]|还是|要不要|是否|要我|需要我|帮您|还有(?:别的|其他|其它)|还要|还需|是不是|有没有|能不能|会不会|行不行|对不对|好不好|可不可以|需不需要|应不应该|包不包含|算不算|够不够|成不成|^(?:要|需要)(?:继续|提交|推送|合并|开始|重跑|现在|顺便)|(?:(?:改|写|修|做|跑|更|装|配|测|编)(?:好|完)了|可以(?:提交|推送|合并|发布|发版|开始|继续)了)[^?？]*[?？]+$`)
+	enQuestion    = regexp.MustCompile(`(?i)^(?:what|why|how|where|when|which|who|whom|whose|is|are|was|were|do|does|did|can|could|will|would|should|shall|may|might|have|has|had|want\s+me|need\s+me)\b|\b(?:or\s+not|right|correct|should\s+i|shall\s+i|do\s+you\s+want|would\s+you\s+like|want\s+me\s+to)\b[?？]*$`)
+	enTentative   = regexp.MustCompile(`(?i)^(?:(?:i\s+guess|my\s+guess(?:\s+is)?|maybe|perhaps|probably|around|about)\b|~?\d|[①-⑩]|[1-9][.)])`)
 	// The user announcing their own next step; see is_self_action in the Python core.
 	selfAction = regexp.MustCompile(`(?i)^(?:(?:好的?|行|嗯|ok(?:ay)?|可以|那(?:就|我)?)[，,、 ]*)*[^，,。；;!?！？了过]{0,12}?我(?:自己|先|再|这就|马上)?(?:去|来)?[^，,。；;!?！？了过你]{0,14}?(?:试|看|测|查|弄|跑|点|按|确认|断电|重启|停)[^，,。；;!?！？了过你]{0,16}[。.!！~]*$|^(?:ok,? )?i'?ll (?:go |just )?(?:try|test|check|look)[^,;.!?]*[.!]?$`)
 	selfKeep   = regexp.MustCompile(`帮我|给我|发我|提醒我|告诉我|叫我|请|你|[吗呢的][。.!！~]*$`)
@@ -113,6 +116,20 @@ func agentAsks(assistant string) bool {
 func isSelfAction(t string) bool {
 	t = trim(t)
 	return t != "" && selfAction.MatchString(t) && !selfKeep.MatchString(t)
+}
+
+// isFilteredQuestion distinguishes open/role-flipped questions back to the agent or user
+// ("要继续吗？", "CI 过了吗？", "Should I commit?") from tentative user answers, numeric guesses,
+// and softened directives that carry a trailing question mark ("①我猜3倍，②能到70%？", "要不直接提 PR？").
+func isFilteredQuestion(t string, cjkCount int) bool {
+	s := trim(t)
+	if !strings.HasSuffix(s, "?") && !strings.HasSuffix(s, "？") {
+		return false
+	}
+	if cjkCount == 0 {
+		return !enTentative.MatchString(s) || enQuestion.MatchString(s)
+	}
+	return zhQuestion.MatchString(s) || enQuestion.MatchString(s)
 }
 
 func hasMultipleSentences(s string) bool {
@@ -177,7 +194,7 @@ func filterReason(t, assistant string) string {
 		return "too_few_words"
 	case hasMultipleSentences(t):
 		return "multi_sentence"
-	case strings.HasSuffix(trim(t), "?"), strings.HasSuffix(trim(t), "？"):
+	case isFilteredQuestion(t, cjkCount):
 		return "question"
 	case evaluative.MatchString(t):
 		return "evaluative"

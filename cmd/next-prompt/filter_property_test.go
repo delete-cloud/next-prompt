@@ -131,3 +131,62 @@ func TestIntentFiltersNeverDropTypedMessages(t *testing.T) {
 		t.Errorf("empty_wait dropped %d of %d typed messages, over the 2%% budget", waits, checked)
 	}
 }
+
+func TestQuestionFilterAllowsTentativeGuessesAndSoftDirectives(t *testing.T) {
+	allow := []string{
+		"①我猜3倍，②能到70%？",
+		"① 3倍，② 应该不会超过 70%？",
+		"①我猜3倍，②能到70%吧？",
+		"我猜是显存带宽，还有调度开销？",
+		"应该不是带宽卡住了？",
+		"选 1，先开 nix-ld？",
+		"要不直接提 PR？",
+		"顺手做了，然后走 confer 四席会审校验一下？",
+		"跑一次 e2e 流程确认一下？",
+		"记住尽量减少侵入，开做？",
+		"I guess ~3x faster and around 60%?",
+		"Maybe option 1?",
+		"1) ~3x, 2) ~70%?",
+		"~3x and ~70%?",
+	}
+	for _, s := range allow {
+		if got := filterReason(s, ""); got != "" {
+			t.Errorf("filterReason(%q) = %q, want allowed (\"\")", s, got)
+		}
+	}
+
+	block := []string{
+		"要继续吗？",
+		"要继续？",
+		"需要现在提交？",
+		"README 已经改好了，要我顺便提交吗？",
+		"README 已经改好了，现在提交？",
+		"文档更新完了，可以提交了？",
+		"还有别的？",
+		"还要改别的？",
+		"测试跑完了吗？",
+		"测试跑完了没？",
+		"这样改可以不？",
+		"那咋办？",
+		"好的，下一步干啥？",
+		"融合版比朴素版快几倍？",
+		"能用到显卡峰值带宽的百分之几？",
+		"是先按顺序改这三项，还是先截图？",
+		"那到底包不包含图像和视频生成？",
+		"是这样对吧？",
+		"Should I commit this?",
+		"Want me to run the tests?",
+		"Ready to merge?",
+		"Continue now?",
+		"What about Windows?",
+		"I guess so, right?",
+	}
+	for _, s := range block {
+		if got := filterReason(s, ""); got != "question" {
+			t.Errorf("filterReason(%q) = %q, want \"question\"", s, got)
+		}
+	}
+	if !isFilteredQuestion("Continue?", 0) {
+		t.Errorf("isFilteredQuestion(\"Continue?\", 0) = false, want true")
+	}
+}
