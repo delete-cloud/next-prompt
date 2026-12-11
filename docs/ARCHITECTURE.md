@@ -56,12 +56,14 @@
 
 ### 4.1 上下文段落（`context.go`）
 
-按顺序拼装（均做头尾截断）：
-- `<earlier_turns>`：最多前 3 轮的 `USER` 与 `AGENT (end of reply)`（来自历史提供者或 `events.jsonl`，不足时回退到 harness transcript）。
-- `<user_message_that_started_this_turn>`：经 `cleanPrompt` 剥离宿主包装标签后的本轮用户输入。
-- `<agent_final_reply>`：agent 本轮最终回复。
-- `<git_status>`：回合 `cwd` 下的 `git status --short --branch`（最多 25 行，3 秒超时）。
-- `<style_samples>`：最多 25 条去重近期短消息（不足时由 `style_seed.json` 补齐）。
+按前缀稳定度从静到动分两段拼装，以最大化 LLM KV Cache 命中率：
+- **稳定前缀（`CacheBlocks` / `CachePrefix`；Anthropic `messages` 协议下按块独立发送并在末块附加 `cache_control: {"type": "ephemeral"}`，利用 20-block lookback 实现增量命中）**：
+  - `<style_samples>`：最多 25 条去重短消息（不足时由 `style_seed.json` 补齐）；在存在至少 5 条当日零点前的样本时按本地自然日冻结，使同一天内跨会话共享全局前缀；处于热锚点跑道内的活跃会话通过 `prefix_style_day` 跨午夜延续同一份快照，避免深夜打穿 KV 缓存。
+  - `<turn>`：统一格式的会话轮次列表（**含本轮刚结束的对话**；`USER` 经 `cleanPrompt` 剥离宿主标签后头尾截断 300/200，`AGENT` 头尾截断 200/1000），使第 `t` 轮落缓存后在第 `t+1` 轮直接 100% 命中。每次有效预测把首块 `<turn>` 的内容哈希记入 `events.jsonl` 的 `prefix_anchor`，后续轮次钉住同一首块单调追加至最多 16 轮（免疫 4 MB `eventTail` 头部截断）；冷启动、超出 16 轮或同会话空闲超过 45 分钟（上游 KV 已冷）时重置为最近 4 轮，开启新一轮长跑道。
+- **动态尾段（`Dynamic`）**：
+  - `<git_status>`：回合 `cwd` 下的 `git status --short --branch`（最多 25 行，3 秒超时）。
+  - 末尾单行输出约束 `Reply with <next>…</next> only.`。
+- OpenAI / Magpie 的 `chat` 与 `responses` 请求附带按会话 ID 生成的 `prompt_cache_key` 以提升集群路由粘性。
 
 ### 4.2 输出清洗与过滤（`filter.go` + `wait.go`）
 

@@ -15,8 +15,20 @@ import (
 )
 
 type Request struct {
-	System    string
-	User      string
+	System string
+	// CachePrefix is an optional stable user-turn prefix placed before User.
+	// When CacheBlocks is set, it takes precedence over CachePrefix.
+	CachePrefix string
+	// CacheBlocks is an optional ordered list of immutable cacheable user-turn blocks
+	// (e.g. frozen style_samples followed by append-only <turn> blocks). On Anthropic
+	// Messages each non-empty block is emitted as its own content block with an ephemeral
+	// cache_control breakpoint on the last block (within Anthropic's 20-block lookback);
+	// on all other protocols blocks are joined with "\n\n" before User.
+	CacheBlocks []string
+	User        string
+	// CacheKey optionally identifies a session/prefix for sticky prompt-cache routing
+	// on providers that support prompt_cache_key (OpenAI, Magpie).
+	CacheKey  string
 	MaxTokens int
 }
 

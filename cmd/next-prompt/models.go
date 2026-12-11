@@ -11,8 +11,8 @@ import (
 	"github.com/delete-cloud/next-prompt/internal/llm"
 )
 
-const probePrompt = "<user_message_that_started_this_turn>\n帮我把 README 里的安装步骤改成 pnpm\n</user_message_that_started_this_turn>\n\n" +
-	"<agent_final_reply>\n已把 README 的安装步骤从 npm 改成 pnpm（3 处）。CI 里还在用 `npm ci`，要不要我顺便也改成 pnpm？\n</agent_final_reply>\n\n" +
+const probePrompt = "<turn>\nUSER: 帮我把 README 里的安装步骤改成 pnpm\n" +
+	"AGENT: 已把 README 的安装步骤从 npm 改成 pnpm（3 处）。CI 里还在用 `npm ci`，要不要我顺便也改成 pnpm？\n</turn>\n\n" +
 	"Reply with <next>…</next> only."
 
 func modelEndpoint(id string, cfg configuration) (llm.Target, string, error) {

@@ -288,6 +288,7 @@ func (a app) runReplay(events []record, cfg configuration, pairs []reportPair, m
 	var turns []replayTurn
 	ctx := context.Background()
 	seed := a.styleSeed()
+	pins := make(map[string]prefixPin)
 	for _, pair := range todo {
 		stop := pair.stop
 		when := number(stop["ts"], 0)
@@ -299,7 +300,10 @@ func (a app) runReplay(events []record, cfg configuration, pairs []reportPair, m
 		}
 		id, source, sid := str(stop["stop_id"]), str(stop["source"]), str(stop["sid"])
 		reader, messages := a.sessionHistory(ctx, cfg, source, sid, &when, nil)
-		user := buildContextWithIgnored(stop, nil, history, messages, seed, "", ignored)
+		pin := pins[sid]
+		ctxParts := buildContextPartsWithPin(stop, nil, history, messages, seed, "", ignored, &pin)
+		ctxChars := utf8.RuneCountInString(ctxParts.Combined())
+		cacheKey := sessionCacheKey(sid)
 		assistant := str(stop["assistant"])
 		preds := make([]record, len(models))
 		var workers sync.WaitGroup
@@ -307,16 +311,30 @@ func (a app) runReplay(events []record, cfg configuration, pairs []reportPair, m
 			workers.Add(1)
 			go func(i int, model string) {
 				defer workers.Done()
-				preds[i] = predict(ctx, user, assistant, []string{model}, cfg, evaluationTimeout, evaluationAttempts)
+				preds[i] = predictWithCache(ctx, ctxParts, cacheKey, assistant, []string{model}, cfg, evaluationTimeout, evaluationAttempts)
 			}(i, model)
 		}
 		workers.Wait()
+		if ctxParts.PrefixAnchor != "" {
+			for _, pred := range preds {
+				if f := str(pred["filter"]); f != "api_error" && !isNonModelFilter(f) {
+					pins[sid] = prefixPin{Anchor: ctxParts.PrefixAnchor, TS: when, StyleDay: ctxParts.StyleDay}
+					break
+				}
+			}
+		}
 		turn := replayTurn{id, source, str(pair.prompt["prompt"]), make(map[string]record)}
 		for i, pred := range preds {
 			model := models[i]
 			pred["v"], pred["kind"], pred["run"], pred["stop_id"] = 1, "replay", run, id
 			pred["source"], pred["sid"], pred["ts"] = source, sid, timestamp(time.Now())
-			pred["reader"], pred["ctx_chars"], pred["model_id"] = reader, utf8.RuneCountInString(user), model
+			pred["reader"], pred["ctx_chars"], pred["model_id"] = reader, ctxChars, model
+			if ctxParts.PrefixAnchor != "" && str(pred["filter"]) != "api_error" && !isNonModelFilter(str(pred["filter"])) {
+				pred["prefix_anchor"] = ctxParts.PrefixAnchor
+				if ctxParts.StyleDay > 0 {
+					pred["prefix_style_day"] = ctxParts.StyleDay
+				}
+			}
 			turn.predictions[model] = pred
 		}
 		if err := a.appendEval(preds...); err != nil {

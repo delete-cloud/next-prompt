@@ -5,14 +5,62 @@ import (
 	"strings"
 )
 
+func combineUserContent(prefix, dynamic string) string {
+	switch {
+	case prefix == "":
+		return dynamic
+	case dynamic == "":
+		return prefix
+	default:
+		return prefix + "\n\n" + dynamic
+	}
+}
+
+func requestCacheBlocks(req Request) []string {
+	if len(req.CacheBlocks) > 0 {
+		blocks := make([]string, 0, len(req.CacheBlocks))
+		for _, b := range req.CacheBlocks {
+			if b != "" {
+				blocks = append(blocks, b)
+			}
+		}
+		return blocks
+	}
+	if req.CachePrefix != "" {
+		return []string{req.CachePrefix}
+	}
+	return nil
+}
+
+func supportsPromptCacheKey(provider string) bool {
+	return provider == "openai" || provider == "magpie"
+}
+
 func generationRequest(target Target, req Request, noThink bool) (string, map[string]any) {
 	body := map[string]any{"model": target.Model, "stream": false}
-	user := map[string]string{"role": "user", "content": req.User}
+	cacheBlocks := requestCacheBlocks(req)
+	fullUser := combineUserContent(strings.Join(cacheBlocks, "\n\n"), req.User)
+	user := map[string]string{"role": "user", "content": fullUser}
 	disabled := map[string]string{"type": "disabled"}
 	switch target.Protocol {
 	case Messages:
 		body["system"] = req.System
-		body["messages"] = []map[string]string{user}
+		if len(cacheBlocks) > 0 && target.Provider == "anthropic" {
+			blocks := make([]map[string]any, 0, len(cacheBlocks)+1)
+			for i, text := range cacheBlocks {
+				blk := map[string]any{"type": "text", "text": text}
+				if i == len(cacheBlocks)-1 {
+					blk["cache_control"] = map[string]string{"type": "ephemeral"}
+				}
+				blocks = append(blocks, blk)
+			}
+			if req.User != "" {
+				blocks = append(blocks, map[string]any{"type": "text", "text": req.User})
+			}
+			body["messages"] = []map[string]any{{"role": "user", "content": blocks}}
+		} else {
+			body["messages"] = []map[string]string{user}
+		}
 		body["max_tokens"] = req.MaxTokens
 		if noThink {
 			body["thinking"] = disabled
@@ -20,8 +68,11 @@ func generationRequest(target Target, req Request, noThink bool) (string, map[st
 		return "messages", body
 	case Responses:
 		body["instructions"] = req.System
-		body["input"] = req.User
+		body["input"] = fullUser
 		body["max_output_tokens"] = req.MaxTokens
+		if req.CacheKey != "" && supportsPromptCacheKey(target.Provider) {
+			body["prompt_cache_key"] = req.CacheKey
+		}
 		if noThink {
 			effort := "none"
 			if target.Provider == "openai" {
@@ -43,7 +94,7 @@ func generationRequest(target Target, req Request, noThink bool) (string, map[st
 		return "models/" + url.PathEscape(model) + ":generateContent", map[string]any{
 			"systemInstruction": map[string]any{"parts": []map[string]string{{"text": req.System}}},
 			"contents": []map[string]any{
-				{"role": "user", "parts": []map[string]string{{"text": req.User}}},
+				{"role": "user", "parts": []map[string]string{{"text": fullUser}}},
 			},
 			"generationConfig": config,
 		}
@@ -54,6 +105,9 @@ func generationRequest(target Target, req Request, noThink bool) (string, map[st
 			limit = "max_completion_tokens"
 		}
 		body[limit] = req.MaxTokens
+		if req.CacheKey != "" && supportsPromptCacheKey(target.Provider) {
+			body["prompt_cache_key"] = req.CacheKey
+		}
 		if noThink {
 			switch target.Provider {
 			case "openai":

@@ -131,7 +131,7 @@ func (a app) sessionHistory(ctx context.Context, cfg configuration, source, sid 
 			a.logError("history."+provider, err)
 		}
 		if len(msgs) > 0 {
-			return provider, msgs[max(0, len(msgs)-12):]
+			return provider, msgs[max(0, len(msgs)-maxRecallMessages):]
 		}
 	}
 	return "hook", nil
@@ -186,7 +186,8 @@ func historyTurns(stop record, events []record) (turns []contextTurn, lastPrompt
 			lastPrompt = cleanPrompt(str(e["prompt"]))
 			turns = append(turns, contextTurn{prompt: lastPrompt})
 		case "stop":
-			if len(turns) > 0 && str(e["stop_id"]) != str(stop["stop_id"]) && !isEmptyShutdownStop(e) {
+			skip := str(e["skip"])
+			if len(turns) > 0 && str(e["stop_id"]) != str(stop["stop_id"]) && !isEmptyShutdownStop(e) && (skip == "" || skip == "continuation") {
 				if assistant := str(e["assistant"]); trim(assistant) != "" {
 					turns[len(turns)-1].assistant = assistant
 				}
@@ -205,10 +206,10 @@ func providerTurns(messages []record, lastPrompt string) []contextTurn {
 		}
 		switch m["role"] {
 		case "user":
-			turns = append(turns, contextTurn{prompt: cleanPrompt(text)})
+			turns = append(turns, contextTurn{prompt: cleanPrompt(clip(text, 3000, 1000))})
 		case "assistant":
 			if len(turns) > 0 {
-				turns[len(turns)-1].assistant = text
+				turns[len(turns)-1].assistant = clip(text, 400, 2200)
 			}
 		}
 	}
@@ -245,11 +246,24 @@ func (a app) styleSeed() []string {
 	return seed
 }
 
+const (
+	// Turn history in CacheBlocks grows append-only from a pinned start turn up to
+	// contextMaxTurns, then rebases to the last contextMinTurns turns to start a fresh
+	// multi-turn KV-cache runway. Rebase also triggers after contextColdResetTTL of
+	// same-session inactivity, when the upstream KV cache is cold anyway.
+	contextMaxTurns     = 16
+	contextMinTurns     = 4
+	contextColdResetTTL = 45 * time.Minute
+	// maxRecallMessages caps memory/CPU for very long recall sessions while staying far above
+	// contextMaxTurns so head-drop immunity preserves prefix stability.
+	maxRecallMessages = 64
+)
+
 func styleSamples(events []record, seed []string) []string {
 	return styleSamplesWithIgnored(events, seed, ignoredSessions(events))
 }
 
-func styleSamplesWithIgnored(events []record, seed []string, ignored map[string]bool) []string {
+func collectStyleSamples(events []record, seed []string, ignored map[string]bool, beforeTs float64) []string {
 	var samples []string
 	seen := make(map[string]bool)
 	add := func(prompt string) {
@@ -260,6 +274,9 @@ func styleSamplesWithIgnored(events []record, seed []string, ignored map[string]
 	}
 	for i := len(events) - 1; i >= 0 && len(samples) < 25; i-- {
 		e := events[i]
+		if beforeTs > 0 && number(e["ts"], 0) >= beforeTs {
+			continue
+		}
 		if e["kind"] != "prompt" || ignored[str(e["sid"])] || isOrchestrated(object(e["host"])) ||
 			object(object(e["host"])["env"])["CLAUDE_CODE_ENTRYPOINT"] == "sdk-cli" {
 			continue
@@ -275,54 +292,218 @@ func styleSamplesWithIgnored(events []record, seed []string, ignored map[string]
 	return samples
 }
 
+func styleSamplesWithIgnored(events []record, seed []string, ignored map[string]bool) []string {
+	return collectStyleSamples(events, seed, ignored, 0)
+}
+
+func localDayStart(ts float64) float64 {
+	t := time.Unix(int64(ts), 0).In(time.Local)
+	start := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.Local)
+	return float64(start.Unix())
+}
+
+// stableStyleSamples freezes style_samples at the current local day's midnight whenever at least
+// 5 pre-day samples exist across the loaded events tail and style_seed.json; on brand-new installs
+// (or if the 4 MB tail contains fewer than 5 pre-day samples and no seed) it falls back to live
+// samples so style guidance is still available.
+func stableStyleSamples(events []record, seed []string, ignored map[string]bool, anchorTs float64) []string {
+	if anchorTs > 0 {
+		dayStart := localDayStart(anchorTs)
+		if dayStart > 0 {
+			if frozen := collectStyleSamples(events, seed, ignored, dayStart); len(frozen) >= 5 {
+				return frozen
+			}
+		}
+	}
+	return styleSamplesWithIgnored(events, seed, ignored)
+}
+
+type prefixPin struct {
+	Anchor   string
+	TS       float64
+	StyleDay float64
+}
+
+func formatTurnBlock(t contextTurn) string {
+	var lines []string
+	if t.prompt != "" {
+		lines = append(lines, "USER: "+clip(t.prompt, 300, 200))
+	}
+	if trim(t.assistant) != "" {
+		lines = append(lines, "AGENT: "+clip(t.assistant, 200, 1000))
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	return "<turn>\n" + strings.Join(lines, "\n") + "\n</turn>"
+}
+
+func turnBlockAnchor(block string) string {
+	return sha1Hex(block)[:16]
+}
+
+func latestPrefixPin(stop record, events []record) prefixPin {
+	sid := str(stop["sid"])
+	if sid == "" || sid == "unknown" {
+		return prefixPin{}
+	}
+	stopID := str(stop["stop_id"])
+	stopTS := number(stop["ts"], 0)
+	for i := len(events) - 1; i >= 0; i-- {
+		e := events[i]
+		if e["kind"] != "prediction" || str(e["sid"]) != sid {
+			continue
+		}
+		if stopID != "" && str(e["stop_id"]) == stopID {
+			continue
+		}
+		ts := number(e["ts"], 0)
+		if stopTS > 0 && ts > stopTS {
+			continue
+		}
+		anchor := str(e["prefix_anchor"])
+		if anchor == "" {
+			continue
+		}
+		filter := str(e["filter"])
+		if isNonModelFilter(filter) || filter == "api_error" {
+			continue
+		}
+		return prefixPin{Anchor: anchor, TS: ts, StyleDay: number(e["prefix_style_day"], 0)}
+	}
+	return prefixPin{}
+}
+
+// selectTurnWindow returns a bounded slice of rendered <turn> blocks, the anchor hash of its
+// first block, and whether an existing warm pin was preserved. When a warm prior prediction
+// pinned an anchor still within the last contextMaxTurns blocks, the window stays rooted at that
+// exact block — giving append-only growth for up to contextMaxTurns turns with zero rebases and
+// full immunity to 4 MB eventTail head drops. On cold start (no pin), idle reset past
+// contextColdResetTTL, or once the pinned block ages past contextMaxTurns, the window starts at
+// the last contextMinTurns blocks to minimize cold prefill and open a fresh multi-turn runway.
+func selectTurnWindow(blocks []string, pin prefixPin, nowTS float64) ([]string, string, bool) {
+	n := len(blocks)
+	if n == 0 {
+		return nil, "", false
+	}
+	if pin.Anchor != "" {
+		cold := nowTS > 0 && pin.TS > 0 && nowTS-pin.TS > contextColdResetTTL.Seconds()
+		if !cold {
+			lo := max(0, n-contextMaxTurns)
+			for i := lo; i < n; i++ {
+				if turnBlockAnchor(blocks[i]) == pin.Anchor {
+					return blocks[i:], pin.Anchor, true
+				}
+			}
+		}
+	}
+	start := max(0, n-contextMinTurns)
+	return blocks[start:], turnBlockAnchor(blocks[start]), false
+}
+
+// contextParts splits the user message into cache-stable blocks (frozen style_samples +
+// append-only unified <turn> blocks including the current turn) and a dynamic suffix
+// (git_status + reply cue). PrefixAnchor and StyleDay record the pinned start turn and frozen
+// style-sample day so consecutive warm turns keep the entire prefix byte-identical (including
+// across local midnight).
+type contextParts struct {
+	CacheBlocks  []string
+	CachePrefix  string
+	Dynamic      string
+	PrefixAnchor string
+	StyleDay     float64
+}
+
+func (c contextParts) Combined() string {
+	switch {
+	case c.CachePrefix == "":
+		return c.Dynamic
+	case c.Dynamic == "":
+		return c.CachePrefix
+	default:
+		return c.CachePrefix + "\n\n" + c.Dynamic
+	}
+}
+
 func buildContext(stop record, transcript []string, events, messages []record, seed []string, git string) string {
 	return buildContextWithIgnored(stop, transcript, events, messages, seed, git, ignoredSessions(events))
 }
 
 func buildContextWithIgnored(stop record, transcript []string, events, messages []record, seed []string, git string, ignored map[string]bool) string {
+	return buildContextPartsWithIgnored(stop, transcript, events, messages, seed, git, ignored).Combined()
+}
+
+func buildContextPartsWithIgnored(stop record, transcript []string, events, messages []record, seed []string, git string, ignored map[string]bool) contextParts {
+	return buildContextPartsWithPin(stop, transcript, events, messages, seed, git, ignored, nil)
+}
+
+func buildContextPartsWithPin(stop record, transcript []string, events, messages []record, seed []string, git string, ignored map[string]bool, pinOverride *prefixPin) contextParts {
 	turns, lastPrompt := historyTurns(stop, events)
 	prompts := promptsFromTurns(turns)
 	if len(prompts) < 2 && len(transcript) > 0 {
-		turns, prompts = nil, nil
+		turns = nil
 		for _, raw := range transcript {
-			if p := cleanPrompt(raw); p != "" {
-				prompts = append(prompts, p)
+			if p := cleanPrompt(clip(raw, 3000, 1000)); p != "" {
+				turns = append(turns, contextTurn{prompt: p})
 			}
 		}
 	}
 	if len(messages) > 0 {
-		if recent := providerTurns(messages, lastPrompt); len(recent) >= len(turns) {
-			turns, prompts = recent, promptsFromTurns(recent)
+		if recent := providerTurns(messages, lastPrompt); len(recent) > len(turns) {
+			turns = recent
 		}
 	}
-	var parts []string
-	wrap := func(tag, text string) {
-		parts = append(parts, "<"+tag+">\n"+text+"\n</"+tag+">")
+
+	var allTurns []contextTurn
+	if len(turns) > 0 {
+		allTurns = append([]contextTurn(nil), turns...)
+		allTurns[len(allTurns)-1].assistant = str(stop["assistant"])
+	} else if assistant := str(stop["assistant"]); trim(assistant) != "" {
+		allTurns = []contextTurn{{assistant: assistant}}
 	}
-	if n := len(turns); n >= 2 {
-		var history []string
-		for _, t := range turns[max(0, n-4) : n-1] {
-			history = append(history, "USER: "+clip(t.prompt, 400, 200))
-			if t.assistant != "" {
-				history = append(history, "AGENT (end of reply): "+clip(t.assistant, 0, 400))
-			}
+
+	var rendered []string
+	for _, t := range allTurns {
+		if b := formatTurnBlock(t); b != "" {
+			rendered = append(rendered, b)
 		}
-		wrap("earlier_turns", strings.Join(history, "\n"))
-		wrap("user_message_that_started_this_turn", clip(turns[n-1].prompt, 800, 400))
-	} else if n := len(prompts); n > 0 {
-		var recent []string
-		for _, prompt := range prompts[max(0, n-4):] {
-			recent = append(recent, clip(prompt, 500, 300))
-		}
-		wrap("recent_user_messages", strings.Join(recent, "\n---\n"))
 	}
-	wrap("agent_final_reply", clip(str(stop["assistant"]), 300, 2000))
-	if git != "" {
-		wrap("git_status", git)
+
+	stopTS := number(stop["ts"], 0)
+	var pin prefixPin
+	if pinOverride != nil {
+		pin = *pinOverride
+	} else {
+		pin = latestPrefixPin(stop, events)
 	}
-	if samples := styleSamplesWithIgnored(events, seed, ignored); len(samples) > 0 {
-		parts = append(parts, "<style_samples note=\"this user's own past short messages, unrelated sessions\">\n"+
+	selectedTurns, anchor, keptPin := selectTurnWindow(rendered, pin, stopTS)
+
+	styleDay := float64(0)
+	if stopTS > 0 {
+		styleDay = localDayStart(stopTS)
+	}
+	if keptPin && pin.StyleDay > 0 {
+		styleDay = pin.StyleDay
+	}
+
+	var cacheBlocks []string
+	if samples := stableStyleSamples(events, seed, ignored, styleDay); len(samples) > 0 {
+		cacheBlocks = append(cacheBlocks, "<style_samples note=\"this user's own past short messages, unrelated sessions\">\n"+
 			strings.Join(samples, "\n")+"\n</style_samples>")
 	}
-	return strings.Join(append(parts, "Reply with <next>…</next> only."), "\n\n")
+	cacheBlocks = append(cacheBlocks, selectedTurns...)
+
+	var dynamicParts []string
+	if git != "" {
+		dynamicParts = append(dynamicParts, "<git_status>\n"+git+"\n</git_status>")
+	}
+	dynamicParts = append(dynamicParts, "Reply with <next>…</next> only.")
+
+	return contextParts{
+		CacheBlocks:  cacheBlocks,
+		CachePrefix:  strings.Join(cacheBlocks, "\n\n"),
+		Dynamic:      strings.Join(dynamicParts, "\n\n"),
+		PrefixAnchor: anchor,
+		StyleDay:     styleDay,
+	}
 }

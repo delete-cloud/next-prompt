@@ -320,8 +320,8 @@ func (a app) suggest(ctx context.Context, stop record, cfg configuration, transc
 		return errPolicySuppressed
 	}
 
-	user := buildContextWithIgnored(stop, transcript, events, messages, a.styleSeed(), gitState(ctx, str(stop["cwd"])), ignored)
-	rec := predict(ctx, user, assistant, models, cfg, 15*time.Second, 1)
+	ctxParts := buildContextPartsWithIgnored(stop, transcript, events, messages, a.styleSeed(), gitState(ctx, str(stop["cwd"])), ignored)
+	rec := predictWithCache(ctx, ctxParts, sessionCacheKey(sid), assistant, models, cfg, 15*time.Second, 1)
 	if aborted() {
 		return errPolicySuppressed
 	}
@@ -368,9 +368,15 @@ func (a app) suggest(ctx context.Context, stop record, cfg configuration, transc
 			rec["notified"] = true
 		}
 	}
-	base["ts"], base["reader"], base["ctx_chars"] = timestamp(time.Now()), reader, utf8.RuneCountInString(user)
+	base["ts"], base["reader"], base["ctx_chars"] = timestamp(time.Now()), reader, utf8.RuneCountInString(ctxParts.Combined())
 	for key, value := range rec {
 		base[key] = value
+	}
+	if ctxParts.PrefixAnchor != "" && str(rec["filter"]) != "api_error" && !isNonModelFilter(str(rec["filter"])) {
+		base["prefix_anchor"] = ctxParts.PrefixAnchor
+		if ctxParts.StyleDay > 0 {
+			base["prefix_style_day"] = ctxParts.StyleDay
+		}
 	}
 	return a.append(base)
 }

@@ -361,3 +361,92 @@ func TestInvalidTargets(t *testing.T) {
 		})
 	}
 }
+
+func TestPromptCachingWireFormats(t *testing.T) {
+	cases := []struct {
+		name        string
+		target      Target
+		req         Request
+		requestJSON string
+		replyJSON   string
+	}{
+		{
+			name:   "messages_ephemeral_cache_prefix",
+			target: Target{Provider: "anthropic", Model: "claude-haiku", Protocol: Messages},
+			req:    Request{System: "sys", CachePrefix: "stable", User: "tail", CacheKey: "sid-1", MaxTokens: 64},
+			requestJSON: `{"model":"claude-haiku","stream":false,"system":"sys",
+				"messages":[{"role":"user","content":[{"type":"text","text":"stable","cache_control":{"type":"ephemeral"}},{"type":"text","text":"tail"}]}],
+				"max_tokens":64}`,
+			replyJSON: `{"model":"claude-haiku","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}]}`,
+		},
+		{
+			name:   "messages_multi_block_cache_control_on_last_block",
+			target: Target{Provider: "anthropic", Model: "claude-haiku", Protocol: Messages},
+			req: Request{
+				System:      "sys",
+				CacheBlocks: []string{"<style>", "<turn 1>", "<turn 2>"},
+				User:        "tail",
+				CacheKey:    "sid-1",
+				MaxTokens:   64,
+			},
+			requestJSON: `{"model":"claude-haiku","stream":false,"system":"sys",
+				"messages":[{"role":"user","content":[
+					{"type":"text","text":"<style>"},
+					{"type":"text","text":"<turn 1>"},
+					{"type":"text","text":"<turn 2>","cache_control":{"type":"ephemeral"}},
+					{"type":"text","text":"tail"}
+				]}],
+				"max_tokens":64}`,
+			replyJSON: `{"model":"claude-haiku","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}]}`,
+		},
+		{
+			name:   "custom_messages_omits_cache_control_array",
+			target: Target{Provider: "custom", Model: "claude-proxy", Protocol: Messages},
+			req:    Request{System: "sys", CacheBlocks: []string{"<style>", "<turn 1>"}, User: "tail", CacheKey: "sid-1", MaxTokens: 64},
+			requestJSON: `{"model":"claude-proxy","stream":false,"system":"sys",
+				"messages":[{"role":"user","content":"<style>\n\n<turn 1>\n\ntail"}],
+				"max_tokens":64}`,
+			replyJSON: `{"model":"claude-proxy","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}]}`,
+		},
+		{
+			name:   "magpie_chat_cache_key_and_combined_user",
+			target: Target{Provider: "magpie", Model: "deepseek/deepseek-flash", Protocol: Chat},
+			req:    Request{System: "sys", CacheBlocks: []string{"<style>", "<turn 1>"}, User: "tail", CacheKey: "next-prompt:s1", MaxTokens: 64},
+			requestJSON: `{"model":"deepseek/deepseek-flash","stream":false,"max_tokens":64,
+				"prompt_cache_key":"next-prompt:s1",
+				"messages":[{"role":"system","content":"sys"},{"role":"user","content":"<style>\n\n<turn 1>\n\ntail"}]}`,
+			replyJSON: `{"model":"deepseek","choices":[{"finish_reason":"stop","message":{"content":"ok"}}]}`,
+		},
+		{
+			name:   "openai_responses_cache_key",
+			target: Target{Provider: "openai", Model: "gpt-5.1", Protocol: Responses},
+			req:    Request{System: "sys", CachePrefix: "stable", User: "tail", CacheKey: "next-prompt:s2", MaxTokens: 64},
+			requestJSON: `{"model":"gpt-5.1","stream":false,"instructions":"sys","input":"stable\n\ntail",
+				"max_output_tokens":64,"prompt_cache_key":"next-prompt:s2"}`,
+			replyJSON: `{"model":"gpt-5.1","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}`,
+		},
+		{
+			name:   "deepseek_direct_omits_prompt_cache_key",
+			target: Target{Provider: "deepseek", Model: "deepseek-chat", Protocol: Chat},
+			req:    Request{System: "sys", CachePrefix: "stable", User: "tail", CacheKey: "next-prompt:s3", MaxTokens: 64},
+			requestJSON: `{"model":"deepseek-chat","stream":false,"max_tokens":64,
+				"messages":[{"role":"system","content":"sys"},{"role":"user","content":"stable\n\ntail"}]}`,
+			replyJSON: `{"model":"deepseek-chat","choices":[{"finish_reason":"stop","message":{"content":"ok"}}]}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assertJSON(t, r, tc.requestJSON)
+				_, _ = fmt.Fprint(w, tc.replyJSON)
+			}))
+			defer server.Close()
+			target := tc.target
+			target.BaseURL = server.URL
+			target.APIKey = "test-key"
+			if _, err := Call(context.Background(), target, tc.req); err != nil {
+				t.Fatalf("Call() error = %v", err)
+			}
+		})
+	}
+}

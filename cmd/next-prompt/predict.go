@@ -212,7 +212,19 @@ func askModel(parent context.Context, model string, cfg configuration, request l
 	return result, err
 }
 
+func sessionCacheKey(sid string) string {
+	sid = trim(sid)
+	if sid == "" || sid == "unknown" {
+		return "next-prompt:global"
+	}
+	return "next-prompt:" + sid
+}
+
 func predict(parent context.Context, user, assistant string, models []string, cfg configuration, timeout time.Duration, attempts int) record {
+	return predictWithCache(parent, contextParts{Dynamic: user}, "", assistant, models, cfg, timeout, attempts)
+}
+
+func predictWithCache(parent context.Context, parts contextParts, cacheKey, assistant string, models []string, cfg configuration, timeout time.Duration, attempts int) record {
 	if len(models) == 0 {
 		return record{"text": nil, "filter": "no_model"}
 	}
@@ -228,7 +240,14 @@ func predict(parent context.Context, user, assistant string, models []string, cf
 			break
 		}
 		start := time.Now()
-		result, err := askModel(parent, model, cfg, llm.Request{System: systemPrompt, User: user, MaxTokens: 1024}, budget, attempts)
+		result, err := askModel(parent, model, cfg, llm.Request{
+			System:      systemPrompt,
+			CacheBlocks: parts.CacheBlocks,
+			CachePrefix: parts.CachePrefix,
+			User:        parts.Dynamic,
+			CacheKey:    cacheKey,
+			MaxTokens:   1024,
+		}, budget, attempts)
 		if err != nil {
 			failures = append(failures, fmt.Sprintf("%s: %s", model, runePrefix(err.Error(), 200)))
 			continue

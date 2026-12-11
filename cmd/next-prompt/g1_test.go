@@ -176,11 +176,13 @@ func TestRecallContextNormalizesCurrentTurn(t *testing.T) {
 		{"role": "user", "content": "改api"}, {"role": "assistant", "content": "做完了"},
 	}
 	got := buildContext(stop, nil, events, messages, []string{"好了告诉我", "提交吧"}, "## topic")
-	if !strings.Contains(got, "<user_message_that_started_this_turn>\n改api\n</user_message_that_started_this_turn>") ||
-		strings.Count(got, "USER: ") != 1 ||
-		!strings.Contains(got, "USER: 先看代码\nAGENT (end of reply): 看过了") ||
+	if !strings.Contains(got, "<turn>\nUSER: 先看代码\nAGENT: 看过了\n</turn>") ||
+		!strings.Contains(got, "<turn>\nUSER: 改api\nAGENT: 做完了\n</turn>") ||
+		strings.Count(got, "USER: ") != 2 ||
 		strings.Contains(got, "好了告诉我") || !strings.Contains(got, "\n提交吧\n") ||
-		!strings.Contains(got, "<git_status>\n## topic\n</git_status>") {
+		!strings.Contains(got, "<git_status>\n## topic\n</git_status>") ||
+		strings.Index(got, "<style_samples") > strings.Index(got, "<turn>") ||
+		strings.LastIndex(got, "</turn>") > strings.Index(got, "<git_status>") {
 		t.Fatalf("unexpected Recall context: %s", got)
 	}
 }
