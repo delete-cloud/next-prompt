@@ -2,6 +2,21 @@
 
 All notable changes to `next-prompt` are documented in this file.
 
+## [v0.1.6] - 2026-12-11
+
+### Highlights
+- **Prompt-cache optimization (higher KV-cache hit rate & lower latency)**:
+  - Unified append-only prefix (`CacheBlocks`): frozen daily `<style_samples>` and uniform `<turn>` blocks (including the current turn at `USER 300/200`, `AGENT 200/1000`) are placed in the cacheable prefix so turn `t` warms the KV cache for turn `t+1`, leaving only `<git_status>` and the reply cue in the dynamic suffix.
+  - **Pinned session runway & cold-reset**: model-invoking predictions persist `prefix_anchor` and `prefix_style_day` in `events.jsonl`, pinning a 4–16 turn append-only window immune to 4 MB `eventTail` head drops and midnight style rollovers, and automatically resetting to the last 4 turns after 45 minutes of same-session inactivity.
+  - **Provider-aware cache hints**: Anthropic `messages` targets emit separate text blocks with an `ephemeral` `cache_control` breakpoint on the last stable block (omitted on `custom` gateways for compatibility); OpenAI and Magpie `chat` / `responses` targets include a session-scoped `prompt_cache_key`.
+  - **History parity**: skipped stops (`failed` / `cancelled` / `error_reply`) no longer mutate earlier turns (preserving `continuation` behavior); Recall history is capped at 64 messages with clip-order parity and only overrides local history when strictly longer.
+- **Refined question filter**:
+  - Replaced blanket trailing `?`/`？` filtering with language-aware `isFilteredQuestion`, allowing user-voice tentative guesses (e.g., `I guess …?`, `~3?`, `①我猜3倍，②能到70%？`) and softened directives (e.g., `要不直接提 PR？`) while continuing to filter genuine questions back to the agent.
+
+### Docs & Tests
+- Updated `docs/ARCHITECTURE.md` and the `models --probe` prompt to match the unified `<turn>` format.
+- Added unit, property, and wire-format tests covering pinned runways, head-drop immunity, 45m cold reset, midnight rollover preservation, Anthropic/OpenAI/Magpie/custom payloads, and question-filter edge cases.
+
 ## [v0.1.5] - 2026-12-10
 
 ### Highlights
