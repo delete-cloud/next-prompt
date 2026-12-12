@@ -190,6 +190,7 @@ func (a app) status() error {
 	counts := make(map[key][2]int)
 	filters := make(map[string]int)
 	var in, out int
+	var allCache, dayCache cacheTotals
 	day := timestamp(time.Now().Add(-24 * time.Hour))
 	for _, e := range events {
 		k := key{str(e["kind"]), stringOr(e["source"], "-")}
@@ -201,9 +202,13 @@ func (a app) status() error {
 		counts[k] = count
 		if k.kind == "prediction" {
 			filters[predictionDeliveryOutcome(e)]++
-			usage := object(e["usage"])
-			in += int(number(usage["input_tokens"], 0))
-			out += int(number(usage["output_tokens"], 0))
+			usage := recordUsage(e["usage"])
+			in += usage.InputTokens
+			out += usage.OutputTokens
+			allCache.add(usage)
+			if number(e["ts"], 0) >= day {
+				dayCache.add(usage)
+			}
 		}
 	}
 	keys := make([]key, 0, len(counts))
@@ -237,7 +242,19 @@ func (a app) status() error {
 			outcomes = append(outcomes, fmt.Sprintf("%s=%d", name, filters[name]))
 		}
 		fmt.Println("predictions by outcome: " + strings.Join(outcomes, ", "))
-		fmt.Printf("tokens spent on predictions: %d in / %d out\n", in, out)
+		if rate, ok := allCache.hitRate(); ok && (allCache.cacheRead > 0 || allCache.cacheWrite > 0) {
+			extra := ""
+			if allCache.cacheWrite > 0 {
+				extra = fmt.Sprintf(", write %d", allCache.cacheWrite)
+			}
+			fmt.Printf("tokens spent on predictions: %d in / %d out (cached %d%s, %.1f%% hit)\n",
+				in, out, allCache.cacheRead, extra, rate)
+		} else {
+			fmt.Printf("tokens spent on predictions: %d in / %d out\n", in, out)
+		}
+		if dayCache.totalInput() > 0 {
+			fmt.Printf("prompt cache (last 24h): %s\n", dayCache.summary("pred"))
+		}
 	}
 	if data, err := os.ReadFile(a.path("errors.log")); err == nil {
 		lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")

@@ -125,6 +125,7 @@ func (a app) replay(options replayOptions) error {
 	}
 	printComparison(fmt.Sprintf("\nreplay %s, same turns and same context:", run), models, rows)
 	printReplayUtility(models, rows)
+	printReplayCache(models, rows)
 	printReplayBySource(models, turns, judges)
 	if options.show {
 		fmt.Println()
@@ -185,6 +186,34 @@ func printReplayUtility(models []string, rows []reportStats) {
 		u10 := float64(r.same) - float64(diff)
 		fmt.Printf("  %-40s prec=%4.0f%%  cov=%4.0f%%  diff=%4d  U(0.5)=%6.1f  U(1.0)=%6.1f\n",
 			runePrefix(models[i], 40), prec, cov, diff, u05, u10)
+	}
+}
+
+func printReplayCache(models []string, rows []reportStats) {
+	hasInput := false
+	for _, r := range rows {
+		if r.cache.totalInput() > 0 {
+			hasInput = true
+			break
+		}
+	}
+	if !hasInput {
+		return
+	}
+	fmt.Println("\nprompt cache (hit=cache_read/total_in, uncached=avg non-cached input tok/turn):")
+	for i, r := range rows {
+		if r.cache.totalInput() <= 0 {
+			fmt.Printf("  %-40s -\n", runePrefix(models[i], 40))
+			continue
+		}
+		rate, _ := r.cache.hitRate()
+		extra := ""
+		if r.cache.cacheWrite > 0 {
+			extra = fmt.Sprintf("  write=%d", r.cache.cacheWrite)
+		}
+		fmt.Printf("  %-40s hit=%5.1f%%  cached=%6d/%-7d  uncached=%5d/turn  total=%5d/turn%s\n",
+			runePrefix(models[i], 40), rate, r.cache.cacheRead, r.cache.totalInput(),
+			r.cache.avgUncached(), r.cache.avgTotal(), extra)
 	}
 }
 

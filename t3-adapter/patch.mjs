@@ -71,13 +71,116 @@ const sectionOf = (source, marker) => {
 	return { start, end: next < 0 ? source.length : next };
 };
 
+const escapeRe = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+const isMinifiedAcpAdapterSource = (source) =>
+	source.includes("AcpAdapterV2") && source.includes("clientCapabilitiesMeta");
+
 export function isAcpAdapterSource(source) {
-	return source.includes(ADAPTER);
+	return source.includes(ADAPTER) || isMinifiedAcpAdapterSource(source);
+}
+
+function appendRegistry(source) {
+	const block = `\n${REGISTRY.trim()}\n`;
+	const mapIdx = source.lastIndexOf("\n//# sourceMappingURL=");
+	if (mapIdx >= 0) {
+		return source.slice(0, mapIdx) + block + source.slice(mapIdx + 1);
+	}
+	return source + block;
+}
+
+function patchMinifiedAcpAdapter(source, fail) {
+	const capability = once(source, /\.\.\.([\w$]+)\.clientCapabilitiesMeta\s*\?\s*\{\s*_meta:\s*\1\.clientCapabilitiesMeta\s*\}\s*:\s*\{\s*\}/);
+	const started = once(
+		source,
+		/yield\*\s*([\w$]+)\(([\w$]+),([\w$]+)\),yield\*\s*\1\([\w$]+,!1\);(let\s+[\w$]+=providerTurnPayload\(\3,(?:`running`|"running"|'running'),null\);yield\*emitProviderEvent\(\{type:(?:`provider_turn\.updated`|"provider_turn\.updated"|'provider_turn\.updated'),driver:([\w$]+),)/,
+	);
+	const settledHeader = once(source, /([\w$]+)\.finalizedStatus=([\w$]+),\1\.finalized=!0;/);
+	const received = once(
+		source,
+		/(case(?:`ExtNotification`|"ExtNotification"|'ExtNotification'):\{\s*)((?:let|const)\s+[\w$]+=[\w$]+\.get\(([\w$]+)\.method\);)/,
+	);
+
+	const missing = [];
+	if (capability === null) missing.push("capability");
+	if (started === null) missing.push("started");
+	if (settledHeader === null) missing.push("settled");
+	if (received === null) missing.push("received");
+	if (missing.length > 0) return fail(`anchors not found: ${missing.join(", ")}`);
+
+	const [, flavor] = capability;
+	const [, refSet, activeTurn, turnCtx, startedTail, driver] = started;
+	const [, ctx, statusVar] = settledHeader;
+	const [, caseHead, getStmt, notif] = received;
+
+	const finWindow = source.slice(settledHeader.index, Math.min(source.length, settledHeader.index + 8000));
+	const stopAt = finWindow.indexOf("scheduleDeferredFinalize");
+	const finSlice = stopAt > 0 ? finWindow.slice(0, stopAt) : finWindow;
+
+	const clearRe = new RegExp(`(if\\()?yield\\*\\s*${escapeRe(refSet)}\\(${escapeRe(activeTurn)},null\\)([,;])`);
+	const settledClear = once(finSlice, clearRe);
+	if (settledClear === null) return fail("anchors not found: settled");
+
+	for (const expected of [`${ctx}.nativeThreadId`, `${ctx}.input.threadId`, `${ctx}.input.runId`, "emitProviderEvent", `driver:${driver}`]) {
+		if (!finSlice.includes(expected)) return fail(`expected name not found: ${expected}`);
+	}
+	if (!source.slice(Math.max(0, started.index - 3500), started.index).includes("nativeThreadId:")) {
+		return fail("expected name not found: nativeThreadId");
+	}
+
+	const tag = `/* ${MARK} */`;
+	const settledExpr =
+		`{${tag}const __np=globalThis.__nextPromptT3?.settled(${ctx}.nativeThreadId,` +
+		`${statusVar}==="completed"&&${ctx}.input.runId!=null?{threadId:${ctx}.input.threadId,runId:${ctx}.input.runId}:null,` +
+		`emitProviderEvent,${driver});if(__np)yield*__np;}`;
+
+	let settledInsert;
+	if (settledClear[1] === "if(" && settledClear[2] === ",") {
+		settledInsert = `yield*${refSet}(${activeTurn},null);${settledExpr}if(`;
+	} else if (!settledClear[1] && settledClear[2] === ";") {
+		settledInsert = `${settledClear[0]}${settledExpr}`;
+	} else {
+		return fail("settled anchor has unexpected statement wrapper");
+	}
+
+	const startedInsertAt = started.index + started[0].length - startedTail.length;
+	const edits = [
+		{
+			at: capability.index,
+			remove: capability[0].length,
+			insert: `_meta:{...${flavor}.clientCapabilitiesMeta,lody:{promptSuggestions:{version:1}}}${tag}`,
+		},
+		{
+			at: startedInsertAt,
+			remove: 0,
+			insert: `globalThis.__nextPromptT3?.started(${turnCtx}.nativeThreadId);${tag}`,
+		},
+		{
+			at: settledHeader.index + settledClear.index,
+			remove: settledClear[0].length,
+			insert: settledInsert,
+		},
+		{
+			at: received.index,
+			remove: received[0].length,
+			insert:
+				`${caseHead}if(${notif}.method===${JSON.stringify(METHOD)}&&globalThis.__nextPromptT3){${tag}` +
+				`const __np=globalThis.__nextPromptT3.received(${notif}.params);if(__np)return __np;}${getStmt}`,
+		},
+	];
+	let out = source;
+	for (const e of edits.sort((x, y) => y.at - x.at)) {
+		out = out.slice(0, e.at) + e.insert + out.slice(e.at + e.remove);
+	}
+	return { source: appendRegistry(out), applied: true, reason: "ok" };
 }
 
 export function patchAcpAdapter(source) {
 	const fail = (reason) => ({ source, applied: false, reason });
 	if (source.includes(MARK)) return fail("already patched");
+	if (!source.includes(ADAPTER) && isMinifiedAcpAdapterSource(source)) {
+		return patchMinifiedAcpAdapter(source, fail);
+	}
 	const a = sectionOf(source, ADAPTER);
 	if (a === null) return fail("ACP adapter section not found");
 	const c = sectionOf(source, CLIENT);

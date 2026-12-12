@@ -7,7 +7,7 @@ import { join } from "node:path";
 import vm from "node:vm";
 
 const SRC = process.argv[2];
-const { patchAcpAdapter, REGISTRY, MARK, METHOD } = await import(`file://${SRC}/t3-adapter/patch.mjs`);
+const { isAcpAdapterSource, patchAcpAdapter, REGISTRY, MARK, METHOD } = await import(`file://${SRC}/t3-adapter/patch.mjs`);
 const failures = [];
 const check = (ok, what) => {
 	console.log(`${ok ? "ok  " : "FAIL"} ${what}`);
@@ -81,6 +81,66 @@ check(!r.applied && r.reason === "ACP client section not found", "without the AC
 r = patchAcpAdapter(bundle.replace("$2", "$9"));
 check(r.applied, "bundler-renamed helpers do not matter");
 
+// --- synthetic minified bundle (rolldown / T3 Code Nightly)
+const minBundle = `#!/usr/bin/env node
+import { x } from "./dep.mjs";
+const dispatch=(e)=>{switch(e._tag){case\`ExtNotification\`:{let t=s.get(e.method);return t?t(e.params):u?u(e.method,e.params):K}}};
+const AcpAdapterV2=()=>{const h=l.driver,emitProviderEvent=e=>[e],caps={...l.clientCapabilitiesMeta?{_meta:l.clientCapabilitiesMeta}:{}};
+const qr=Z(function*(e,t){if(e.finalized)return;let i=e.interrupted?\`interrupted\`:t;e.finalizedStatus=i,e.finalized=!0;yield*emitProviderEvent({type:\`turn.terminal\`,driver:h,threadId:e.input.threadId,runId:e.input.runId,id:e.nativeThreadId});if(yield*ig(E,null),yield*jt,i===\`completed\`){void 0}});
+const scheduleDeferredFinalize=()=>{};
+const start=Z(function*(e,n){let se={input:e,nativeThreadId:n};yield*ig(E,se),yield*ig(mt,!1);let pe=providerTurnPayload(se,\`running\`,null);yield*emitProviderEvent({type:\`provider_turn.updated\`,driver:h,threadId:e.threadId,providerTurn:pe});return se});
+return {caps,start,qr};
+};
+export { AcpAdapterV2 };
+//# sourceMappingURL=runtimeLayer-test.mjs.map
+`;
+check(isAcpAdapterSource(minBundle), "minified bundle is recognized as ACP adapter source");
+r = patchAcpAdapter(minBundle);
+check(r.applied && r.source.split(MARK).length - 1 === 5, "the minified synthetic bundle is patched at every anchor");
+check(patchAcpAdapter(r.source).reason === "already patched", "a patched minified bundle is not patched twice");
+check(r.source.trimEnd().endsWith("//# sourceMappingURL=runtimeLayer-test.mjs.map"), "minified patch preserves trailing sourceMappingURL");
+{
+	const minDir = mkdtempSync(join(tmpdir(), "next-prompt-t3-min-"));
+	try {
+		const out = join(minDir, "min.mjs");
+		writeFileSync(out, r.source);
+		let parsed = true;
+		try { execFileSync(process.execPath, ["--check", out], { stdio: "ignore" }); } catch { parsed = false; }
+		check(parsed, "the patched minified synthetic bundle parses");
+	} finally {
+		rmSync(minDir, { recursive: true, force: true });
+	}
+	// Execute the patched minified code end-to-end in vm to verify capabilities, started, tap, and settled.
+	const runnable = r.source
+		.replace(/^#!.*\n/, "")
+		.replace(/^import .*\n/m, "")
+		.replace(/^export \{ AcpAdapterV2 \};/m, "globalThis.__out = { AcpAdapterV2, dispatch };");
+	const ctx = {
+		s: new Map(), u: null, K: null, E: { cur: null }, mt: {}, jt: [],
+		l: { driver: "devin", clientCapabilitiesMeta: { existing: true } },
+		Z: (fn) => fn,
+		ig: (ref, val) => { ref.cur = val; return []; },
+		providerTurnPayload: () => ({}),
+	};
+	ctx.globalThis = ctx;
+	vm.runInNewContext(runnable, ctx);
+	const inst = ctx.__out.AcpAdapterV2();
+	check(inst.caps._meta?.existing === true && inst.caps._meta?.lody?.promptSuggestions?.version === 1,
+		"minified patch advertises promptSuggestions capability alongside existing meta");
+	const startGen = inst.start({ threadId: "t1", runId: "r1" }, "sess-min");
+	let step = startGen.next();
+	while (!step.done) step = startGen.next();
+	const turnCtx = step.value;
+	check(ctx.__out.dispatch({ _tag: "ExtNotification", method: METHOD, params: msg("sess-min", "跑测试") }) === null,
+		"minified tap buffers pre-settle suggestion");
+	const emitted = [...inst.qr(turnCtx, "completed")];
+	const sug = emitted.find((ev) => ev?.type === "prompt_suggestion.updated");
+	check(sug?.driver === "devin" && sug?.threadId === "t1" && sug?.runId === "r1" && sug?.text === "跑测试",
+		"minified finalizeTurn emits buffered prompt_suggestion.updated");
+}
+r = patchAcpAdapter(minBundle.replace("if(yield*ig(E,null),", "if(yield*ig(E,void 0),"));
+check(!r.applied && /anchors not found: settled/.test(r.reason), "a missing minified anchor changes nothing and names it");
+
 // --- the installed T3 Code, if any
 const app = process.env.NEXT_PROMPT_T3_APP || "/Applications/T3 Code (Nightly).app";
 const bin = join(app, "Contents/MacOS", app.split("/").pop().replace(/\.app$/, ""));
@@ -89,7 +149,7 @@ if (existsSync(bin)) {
 	try {
 		execFileSync(bin, ["-e", `const fs=require("fs"),p=require("path");const d=process.argv[1]+"/Contents/Resources/app.asar/apps/server/dist";for(const n of fs.readdirSync(d).filter(n=>/^runtimeLayer-.*\\.mjs$/.test(n)))fs.writeFileSync(p.join(process.argv[2],n),fs.readFileSync(p.join(d,n)))`, app, dir],
 			{ env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" }, stdio: "ignore" });
-		const files = readdirSync(dir).map((n) => readFileSync(join(dir, n), "utf8")).filter((s) => s.includes("// ../../packages/provider-acp/src/server/adapter.ts"));
+		const files = readdirSync(dir).map((n) => readFileSync(join(dir, n), "utf8")).filter((s) => isAcpAdapterSource(s));
 		r = files.length === 1 ? patchAcpAdapter(files[0]) : { applied: false, reason: `${files.length} candidate files` };
 		check(r.applied, `the installed T3 Code server bundle is patched (${r.reason})`);
 		if (r.applied) {

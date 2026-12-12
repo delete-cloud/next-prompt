@@ -175,12 +175,91 @@ func hasDeliveryChannel(pred record) bool {
 	return ok
 }
 
+type cacheTotals struct {
+	inputCount int
+	uncached   int
+	cacheRead  int
+	cacheWrite int
+}
+
+func recordUsage(value any) llm.Usage {
+	if usage, ok := value.(llm.Usage); ok {
+		return usage
+	}
+	m := object(value)
+	return llm.Usage{
+		InputTokens:         int(number(m["input_tokens"], 0)),
+		OutputTokens:        int(number(m["output_tokens"], 0)),
+		CacheReadTokens:     int(number(m["cache_read_input_tokens"], 0)),
+		CacheCreationTokens: int(number(m["cache_creation_input_tokens"], 0)),
+	}
+}
+
+func (c *cacheTotals) add(u llm.Usage) {
+	if u.InputTokens+u.CacheReadTokens+u.CacheCreationTokens <= 0 {
+		return
+	}
+	c.inputCount++
+	c.uncached += u.InputTokens
+	c.cacheRead += u.CacheReadTokens
+	c.cacheWrite += u.CacheCreationTokens
+}
+
+func (c cacheTotals) totalInput() int {
+	return c.uncached + c.cacheRead + c.cacheWrite
+}
+
+func (c cacheTotals) hitRate() (float64, bool) {
+	tot := c.totalInput()
+	if tot <= 0 {
+		return 0, false
+	}
+	return 100 * float64(c.cacheRead) / float64(tot), true
+}
+
+func (c cacheTotals) hitCell() string {
+	rate, ok := c.hitRate()
+	if !ok {
+		return "-"
+	}
+	return fmt.Sprintf("%.1f%%", rate)
+}
+
+func (c cacheTotals) avgUncached() int {
+	if c.inputCount <= 0 {
+		return 0
+	}
+	return (c.uncached + c.cacheWrite) / c.inputCount
+}
+
+func (c cacheTotals) avgTotal() int {
+	if c.inputCount <= 0 {
+		return 0
+	}
+	return c.totalInput() / c.inputCount
+}
+
+func (c cacheTotals) summary(unit string) string {
+	rate, _ := c.hitRate()
+	noun := unit + "s"
+	if c.inputCount == 1 {
+		noun = unit
+	}
+	extra := ""
+	if c.cacheWrite > 0 {
+		extra = fmt.Sprintf(", %d cache-write", c.cacheWrite)
+	}
+	return fmt.Sprintf("%.1f%% hit (%d/%d tok across %d %s, avg %d uncached/%s%s)",
+		rate, c.cacheRead, c.totalInput(), c.inputCount, noun, c.avgUncached(), unit, extra)
+}
+
 type reportStats struct {
 	pairs, typed, shown, shadow                                      int
 	exact, near, judged, same, partial, filtered, late, taken, sent  int
 	shadowExact, shadowNear, shadowJudged, shadowSame, shadowPartial int
 	attempts, noneCount, channelAttempts, channelNone                int
 	ms, output                                                       []int
+	cache                                                            cacheTotals
 }
 
 func (r *reportStats) tally(pred record, actual, verdict string, taken bool, when float64, compare bool) {
@@ -203,14 +282,16 @@ func (r *reportStats) tally(pred record, actual, verdict string, taken bool, whe
 			}
 		}
 	}
+	usage := recordUsage(pred["usage"])
+	r.cache.add(usage)
 	if !compare && !truthy(pred["text"]) {
 		return
 	}
 	if ms := reportMillis(pred["ms"]); ms != 0 {
 		r.ms = append(r.ms, ms)
 	}
-	if out := reportOutputTokens(pred["usage"]); out != 0 {
-		r.output = append(r.output, out)
+	if usage.OutputTokens != 0 {
+		r.output = append(r.output, usage.OutputTokens)
 	}
 	if !truthy(pred["text"]) {
 		return
@@ -271,13 +352,6 @@ func reportMillis(value any) int {
 		return int(ms)
 	}
 	return int(number(value, 0))
-}
-
-func reportOutputTokens(value any) int {
-	if usage, ok := value.(llm.Usage); ok {
-		return usage.OutputTokens
-	}
-	return int(number(object(value)["output_tokens"], 0))
 }
 
 func reportMedian(values []int) any {
@@ -385,8 +459,8 @@ func (a app) report(days float64, show int, all, grade bool) error {
 		headless = ""
 	}
 	fmt.Printf("typed = follow-ups up to 240 chars that are not slash commands or machine text%s\n\n", headless)
-	fmt.Printf("%-22s %6s %6s %6s %6s %6s %6s %7s %8s %9s %7s %7s %6s\n", "bucket", "pairs", "typed", "handed",
-		"shadow", "exact", "near", "judged", "same", "filt-hit", "late", "p50ms", "taken")
+	fmt.Printf("%-22s %6s %6s %6s %6s %6s %6s %7s %8s %9s %7s %7s %7s %6s\n", "bucket", "pairs", "typed", "handed",
+		"shadow", "exact", "near", "judged", "same", "filt-hit", "late", "p50ms", "cache", "taken")
 	slices.SortStableFunc(names, func(a, b string) int {
 		if a == b {
 			return 0
@@ -401,8 +475,8 @@ func (a app) report(days float64, show int, all, grade bool) error {
 	})
 	for _, key := range names {
 		r := rows[key]
-		fmt.Printf("%-22s %6d %6d %6d %6d %6d %6d %7d %8d %9d %7d %7v %6d\n", runePrefix(key, 22), r.pairs, r.typed,
-			r.shown, r.shadow, r.exact, r.near, r.judged, r.same, r.filtered, r.late, reportMedian(r.ms), r.taken)
+		fmt.Printf("%-22s %6d %6d %6d %6d %6d %6d %7d %8d %9d %7d %7v %7s %6d\n", runePrefix(key, 22), r.pairs, r.typed,
+			r.shown, r.shadow, r.exact, r.near, r.judged, r.same, r.filtered, r.late, reportMedian(r.ms), r.cache.hitCell(), r.taken)
 	}
 	if r := rows["ALL"]; r != nil && r.typed != 0 {
 		fmt.Println()
@@ -431,6 +505,9 @@ func (a app) report(days float64, show int, all, grade bool) error {
 				fmt.Printf("none rate: %d/%d = %.1f%% (all model attempts)\n",
 					r.noneCount, r.attempts, 100*float64(r.noneCount)/float64(r.attempts))
 			}
+		}
+		if r.cache.totalInput() > 0 {
+			fmt.Printf("prompt cache: %s\n", r.cache.summary("pred"))
 		}
 		fmt.Printf("taken into the input box: %d, of which %d were then sent as suggested or nearly (only Paseo and the paste hotkey report this; the text match above covers every host)\n", r.taken, r.sent)
 	}
@@ -486,10 +563,10 @@ func (a app) report(days float64, show int, all, grade bool) error {
 
 func printComparison(title string, models []string, rows []reportStats) {
 	fmt.Println(title)
-	fmt.Printf("  %-40s %5s %6s %8s %7s %5s %8s %9s %7s %8s\n", "model", "turns", "shown", "text-hit", "judged", "same", "partial", "filt-hit", "p50ms", "out-tok")
+	fmt.Printf("  %-40s %5s %6s %8s %7s %5s %8s %9s %7s %7s %8s\n", "model", "turns", "shown", "text-hit", "judged", "same", "partial", "filt-hit", "p50ms", "cache", "out-tok")
 	for i, r := range rows {
-		fmt.Printf("  %-40s %5d %6d %8d %7d %5d %8d %9d %7v %8v\n", runePrefix(models[i], 40), r.pairs, r.shown,
-			r.exact+r.near, r.judged, r.same, r.partial, r.filtered, reportMedian(r.ms), reportMean(r.output))
+		fmt.Printf("  %-40s %5d %6d %8d %7d %5d %8d %9d %7v %7s %8v\n", runePrefix(models[i], 40), r.pairs, r.shown,
+			r.exact+r.near, r.judged, r.same, r.partial, r.filtered, reportMedian(r.ms), r.cache.hitCell(), reportMean(r.output))
 	}
 }
 
