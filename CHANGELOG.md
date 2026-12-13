@@ -2,6 +2,26 @@
 
 All notable changes to `next-prompt` are documented in this file.
 
+## [v0.1.7] - 2026-12-13
+
+### Highlights
+- **Prompt cache visibility in CLI**:
+  - `next-prompt status`, `report`, and `replay` now surface prompt-cache hit rates and average uncached input tokens (all-time and last 24h in `status`, per-bucket breakdown and summary in `report`, and per-model comparison columns in `replay`).
+- **Minified T3 Code bundle support & syntax safety**:
+  - `t3-adapter/patch.mjs` now detects and patches minified rolldown T3 Code Nightly server bundles without hardcoded minified identifiers, while preserving legacy unminified bundle support.
+  - Added statement-list boundary validation and ESM syntax checking (`node --input-type=module --check`) before accepting patched bundles, rejecting braceless `if/else` control-flow anchors unchanged.
+- **Hardened lifecycle, storage, native policy, and replay correctness (15 audit fixes)**:
+  - **Windows launcher upgrade safety**: native Windows `.exe` launcher upgrades now use two-phase sidecar hashes (`pending_shim_sha256`), fail closed on hash read errors, and preserve `.next-prompt-orig` across consecutive interrupted upgrades.
+  - **Live pause & fallback abort**: `next-prompt off` immediately pauses already-running ACP and Claude shims (canceling in-flight predictions and restoring pass-through), and policy switches to `respect` abort remaining fallback models before issuing further requests.
+  - **Install / uninstall safety**: explicit empty `--only ""` / `" , "` lists are rejected before modifying any files; legacy Python hook detection is restricted to executable/script position so unrelated hooks are untouched; runtime asset re-materialization checks `.manifest.json` pre-flight and preserves locally modified or unmanaged files.
+  - **LLM HTTP 200 error & empty-envelope checks**: `Call` and `Models` now reject HTTP 200 error payloads (with API key redaction) and empty response envelopes across Chat, Messages, Responses, and Gemini, so probes do not false-pass and fallback models trigger properly.
+  - **JSONL tail durability (Unix & Windows)**: `events.jsonl` and `eval.jsonl` repair truncated trailing partial lines under exclusive lock and roll back failed writes (using `O_RDWR` + `Seek` + `Truncate` on Windows instead of `O_APPEND`).
+  - **ACP / Claude shim robustness**: ACP detects agent native suggestion capabilities independently of client capabilities; oversized (`>2 MB`) frames are strictly validated via `json.Valid` and scanned without payload allocation so turn tracking and pending queues stay aligned; async broken-pipe errors propagate to terminate silent child proxies cleanly.
+  - **Eval & cache accuracy**: Recall replay prevents follow-up prompt leaks across equal/skewed timestamps, colliding 60-rune prefixes, symbol-stripped collisions, and empty-anchor fallbacks; `report` buckets model comparisons by `(primary, alternative)` pair; prompt-cache `prefix_anchor` binds turn identity plus rendered content so repeated turns cannot mis-anchor the window.
+
+### Tests
+- Added unit, race, black-box, and Windows PowerShell E2E regression tests covering CLI cache metrics, minified and braceless T3 bundles, and all 15 audit fixes (`cmd/next-prompt/audit_fixes_test.go`, `internal/llm/client_test.go`, `tests/test_t3_patch.mjs`).
+
 ## [v0.1.6] - 2026-12-11
 
 ### Highlights
