@@ -34,10 +34,13 @@ func flock(f *os.File, mode int) error {
 }
 
 func eventOpenFlags(flags int) int {
-	// An append-only Windows handle lacks GENERIC_WRITE. Keep atomic append
-	// semantics and request GENERIC_READ, which also permits LockFileEx.
-	if flags&(os.O_WRONLY|os.O_APPEND) == os.O_WRONLY|os.O_APPEND {
-		return flags&^os.O_WRONLY | os.O_RDWR
+	// On Windows, Go's syscall.Open strips GENERIC_WRITE (FILE_WRITE_DATA) whenever
+	// O_APPEND is set without O_TRUNC, which causes File.Truncate (used for tail repair
+	// and write rollback) to fail with ERROR_ACCESS_DENIED. All event-log writers hold
+	// an exclusive LockFileEx lock and seek explicitly in writeEvents, so open R/W
+	// without O_APPEND.
+	if flags&os.O_APPEND != 0 {
+		return flags&^os.O_APPEND&^os.O_WRONLY | os.O_RDWR
 	}
 	return flags
 }

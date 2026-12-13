@@ -94,7 +94,7 @@ func (a app) recallHistory(parent context.Context, source, sid string, before *f
 		if ts > 1e11 {
 			ts /= 1000
 		}
-		if ts <= *before+1 {
+		if ts <= *before {
 			history = append(history, msg)
 		}
 	}
@@ -172,6 +172,7 @@ func comparablePrompt(s string) string {
 }
 
 type contextTurn struct {
+	id        string
 	prompt    string
 	assistant string
 }
@@ -184,7 +185,11 @@ func historyTurns(stop record, events []record) (turns []contextTurn, lastPrompt
 		switch e["kind"] {
 		case "prompt":
 			lastPrompt = cleanPrompt(str(e["prompt"]))
-			turns = append(turns, contextTurn{prompt: lastPrompt})
+			var id string
+			if ts := number(e["ts"], 0); ts > 0 {
+				id = fmt.Sprintf("p:%.9f", ts)
+			}
+			turns = append(turns, contextTurn{id: id, prompt: lastPrompt})
 		case "stop":
 			skip := str(e["skip"])
 			if len(turns) > 0 && str(e["stop_id"]) != str(stop["stop_id"]) && !isEmptyShutdownStop(e) && (skip == "" || skip == "continuation") {
@@ -206,7 +211,16 @@ func providerTurns(messages []record, lastPrompt string) []contextTurn {
 		}
 		switch m["role"] {
 		case "user":
-			turns = append(turns, contextTurn{prompt: cleanPrompt(clip(text, 3000, 1000))})
+			var id string
+			if msgID := str(m["id"]); msgID != "" {
+				id = "r:" + msgID
+			} else if ts := number(m["timestamp"], 0); ts > 0 {
+				if ts > 1e11 {
+					ts /= 1000
+				}
+				id = fmt.Sprintf("r:%.6f", ts)
+			}
+			turns = append(turns, contextTurn{id: id, prompt: cleanPrompt(clip(text, 3000, 1000))})
 		case "assistant":
 			if len(turns) > 0 {
 				turns[len(turns)-1].assistant = clip(text, 400, 2200)
@@ -338,8 +352,20 @@ func formatTurnBlock(t contextTurn) string {
 	return "<turn>\n" + strings.Join(lines, "\n") + "\n</turn>"
 }
 
+type renderedTurn struct {
+	id    string
+	block string
+}
+
 func turnBlockAnchor(block string) string {
 	return sha1Hex(block)[:16]
+}
+
+func renderedTurnAnchor(t renderedTurn) string {
+	if t.id == "" {
+		return turnBlockAnchor(t.block)
+	}
+	return sha1Hex(t.id + "\x00" + t.block)[:16]
 }
 
 func latestPrefixPin(stop record, events []record) prefixPin {
@@ -382,23 +408,45 @@ func latestPrefixPin(stop record, events []record) prefixPin {
 // contextColdResetTTL, or once the pinned block ages past contextMaxTurns, the window starts at
 // the last contextMinTurns blocks to minimize cold prefill and open a fresh multi-turn runway.
 func selectTurnWindow(blocks []string, pin prefixPin, nowTS float64) ([]string, string, bool) {
-	n := len(blocks)
+	turns := make([]renderedTurn, len(blocks))
+	for i, b := range blocks {
+		turns[i] = renderedTurn{block: b}
+	}
+	return selectRenderedTurnWindow(turns, pin, nowTS)
+}
+
+func selectRenderedTurnWindow(turns []renderedTurn, pin prefixPin, nowTS float64) ([]string, string, bool) {
+	n := len(turns)
 	if n == 0 {
 		return nil, "", false
+	}
+	blocks := func(from int) []string {
+		out := make([]string, n-from)
+		for i := from; i < n; i++ {
+			out[i-from] = turns[i].block
+		}
+		return out
 	}
 	if pin.Anchor != "" {
 		cold := nowTS > 0 && pin.TS > 0 && nowTS-pin.TS > contextColdResetTTL.Seconds()
 		if !cold {
 			lo := max(0, n-contextMaxTurns)
-			for i := lo; i < n; i++ {
-				if turnBlockAnchor(blocks[i]) == pin.Anchor {
-					return blocks[i:], pin.Anchor, true
+			// A prior warm pin always originated from an earlier turn, never the newly appended
+			// current turn at n-1. Stable turn IDs further prevent identical earlier turns from
+			// aliasing an aged-out pin.
+			limit := n - 1
+			if n == 1 {
+				limit = 1
+			}
+			for i := lo; i < limit; i++ {
+				if renderedTurnAnchor(turns[i]) == pin.Anchor {
+					return blocks(i), pin.Anchor, true
 				}
 			}
 		}
 	}
 	start := max(0, n-contextMinTurns)
-	return blocks[start:], turnBlockAnchor(blocks[start]), false
+	return blocks(start), renderedTurnAnchor(turns[start]), false
 }
 
 // contextParts splits the user message into cache-stable blocks (frozen style_samples +
@@ -450,6 +498,9 @@ func buildContextPartsWithPin(stop record, transcript []string, events, messages
 	}
 	if len(messages) > 0 {
 		if recent := providerTurns(messages, lastPrompt); len(recent) > len(turns) {
+			if len(turns) > 0 && recent[len(recent)-1].id == "" {
+				recent[len(recent)-1].id = turns[len(turns)-1].id
+			}
 			turns = recent
 		}
 	}
@@ -459,13 +510,17 @@ func buildContextPartsWithPin(stop record, transcript []string, events, messages
 		allTurns = append([]contextTurn(nil), turns...)
 		allTurns[len(allTurns)-1].assistant = str(stop["assistant"])
 	} else if assistant := str(stop["assistant"]); trim(assistant) != "" {
-		allTurns = []contextTurn{{assistant: assistant}}
+		var id string
+		if sid := str(stop["stop_id"]); sid != "" {
+			id = "s:" + sid
+		}
+		allTurns = []contextTurn{{id: id, assistant: assistant}}
 	}
 
-	var rendered []string
+	var rendered []renderedTurn
 	for _, t := range allTurns {
 		if b := formatTurnBlock(t); b != "" {
-			rendered = append(rendered, b)
+			rendered = append(rendered, renderedTurn{id: t.id, block: b})
 		}
 	}
 
@@ -476,7 +531,7 @@ func buildContextPartsWithPin(stop record, transcript []string, events, messages
 	} else {
 		pin = latestPrefixPin(stop, events)
 	}
-	selectedTurns, anchor, keptPin := selectTurnWindow(rendered, pin, stopTS)
+	selectedTurns, anchor, keptPin := selectRenderedTurnWindow(rendered, pin, stopTS)
 
 	styleDay := float64(0)
 	if stopTS > 0 {

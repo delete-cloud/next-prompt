@@ -19,7 +19,7 @@ func (a app) ignore(sessions []string, reason string) error {
 	if err := a.ensureDirs(); err != nil {
 		return err
 	}
-	f, err := a.openEvents(os.O_RDWR|os.O_APPEND|os.O_CREATE, lockExclusive)
+	f, err := a.openEvents(os.O_RDWR|os.O_CREATE, lockExclusive)
 	if err != nil {
 		return err
 	}

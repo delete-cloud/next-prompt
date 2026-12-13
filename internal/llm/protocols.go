@@ -1,6 +1,9 @@
 package llm
 
 import (
+	"bytes"
+	"encoding/json"
+	"fmt"
 	"net/url"
 	"strings"
 )
@@ -182,6 +185,8 @@ type tokenDetails struct {
 }
 
 type generationResponse struct {
+	Type              string
+	Error             json.RawMessage
 	Model             string
 	ModelVersion      string
 	StopReason        string `json:"stop_reason"`
@@ -189,7 +194,7 @@ type generationResponse struct {
 	IncompleteDetails struct{ Reason string } `json:"incomplete_details"`
 	Content           []textBlock
 	Choices           []struct {
-		Message      struct{ Content string }
+		Message      *struct{ Content *string }
 		FinishReason string `json:"finish_reason"`
 	}
 	Output []struct {
@@ -217,6 +222,103 @@ type generationResponse struct {
 	}
 }
 
+func payloadErrorMessage(raw json.RawMessage, apiKey string) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte("false")) {
+		return ""
+	}
+	var asString string
+	if json.Unmarshal(trimmed, &asString) == nil {
+		asString = strings.TrimSpace(asString)
+		if asString == "" {
+			return ""
+		}
+		return errorSummary(asString, apiKey, 240)
+	}
+	var rawObj map[string]any
+	if json.Unmarshal(trimmed, &rawObj) == nil && len(rawObj) == 0 {
+		return ""
+	}
+	var obj struct {
+		Message string `json:"message"`
+		Type    string `json:"type"`
+		Status  string `json:"status"`
+		Code    any    `json:"code"`
+	}
+	if json.Unmarshal(trimmed, &obj) == nil {
+		if msg := strings.TrimSpace(obj.Message); msg != "" {
+			return errorSummary(msg, apiKey, 240)
+		}
+		if obj.Type != "" || obj.Status != "" || obj.Code != nil {
+			return errorSummary(string(trimmed), apiKey, 240)
+		}
+	}
+	return errorSummary(string(trimmed), apiKey, 240)
+}
+
+func (r generationResponse) validate(target Target) error {
+	if msg := payloadErrorMessage(r.Error, target.APIKey); msg != "" {
+		return fmt.Errorf("llm %s: %s", target.Provider, msg)
+	}
+	if strings.EqualFold(r.Type, "error") {
+		return fmt.Errorf("llm %s: API error response", target.Provider)
+	}
+	switch target.Protocol {
+	case Chat:
+		if len(r.Choices) == 0 {
+			return fmt.Errorf("llm %s: empty chat completion response (no choices)", target.Provider)
+		}
+		first := r.Choices[0]
+		if first.FinishReason == "" && (first.Message == nil || first.Message.Content == nil || *first.Message.Content == "") {
+			return fmt.Errorf("llm %s: empty chat choice (missing message and finish_reason)", target.Provider)
+		}
+	case Messages:
+		hasBlock := false
+		for _, b := range r.Content {
+			if b.Type != "" {
+				hasBlock = true
+				break
+			}
+		}
+		if !hasBlock && r.StopReason == "" {
+			return fmt.Errorf("llm %s: empty messages response", target.Provider)
+		}
+	case Responses:
+		if r.Status == "failed" || r.Status == "cancelled" {
+			return fmt.Errorf("llm %s: response status %s", target.Provider, r.Status)
+		}
+		hasOutput := false
+		for _, item := range r.Output {
+			if item.Type != "" {
+				hasOutput = true
+				break
+			}
+		}
+		if !hasOutput && r.Status == "" {
+			return fmt.Errorf("llm %s: empty responses payload", target.Provider)
+		}
+	case Gemini:
+		if len(r.Candidates) == 0 {
+			if r.PromptFeedback.BlockReason == "" {
+				return fmt.Errorf("llm %s: empty gemini response (no candidates)", target.Provider)
+			}
+			return nil
+		}
+		first := r.Candidates[0]
+		hasText := false
+		for _, part := range first.Content.Parts {
+			if !part.Thought && part.Text != "" {
+				hasText = true
+				break
+			}
+		}
+		if first.FinishReason == "" && !hasText && r.PromptFeedback.BlockReason == "" {
+			return fmt.Errorf("llm %s: empty gemini candidate (missing text and finish_reason)", target.Provider)
+		}
+	}
+	return nil
+}
+
 func (r generationResponse) normalize(protocol Protocol) Response {
 	out := Response{Model: r.Model, Usage: r.Usage.Usage}
 	var text strings.Builder
@@ -232,7 +334,9 @@ func (r generationResponse) normalize(protocol Protocol) Response {
 	case Chat:
 		if len(r.Choices) > 0 {
 			first := r.Choices[0]
-			text.WriteString(first.Message.Content)
+			if first.Message != nil && first.Message.Content != nil {
+				text.WriteString(*first.Message.Content)
+			}
 			out.StopReason = first.FinishReason
 		}
 		out.Truncated = out.StopReason == "length"
@@ -265,7 +369,9 @@ func (r generationResponse) normalize(protocol Protocol) Response {
 					text.WriteString(part.Text)
 				}
 			}
-			out.StopReason = first.FinishReason
+			if first.FinishReason != "" {
+				out.StopReason = first.FinishReason
+			}
 		}
 		out.Truncated = out.StopReason == "MAX_TOKENS"
 		u := r.UsageMetadata

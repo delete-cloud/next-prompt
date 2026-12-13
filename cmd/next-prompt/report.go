@@ -414,11 +414,14 @@ func (a app) report(days float64, show int, all, grade bool) error {
 		fmt.Printf("judged %d new predictions\n\n", count)
 	}
 	taken := acceptedStopIDs(events)
+	type comparisonKey struct {
+		primary string
+		alt     string
+	}
 	type comparison struct {
 		primary, alt reportStats
-		primaryName  string
 	}
-	comparisons := make(map[string]*comparison)
+	comparisons := make(map[comparisonKey]*comparison)
 	rows := make(map[string]*reportStats)
 	var names []string
 	for _, pair := range pairs {
@@ -438,14 +441,14 @@ func (a app) report(days float64, show int, all, grade bool) error {
 			}
 		}
 		if typed && pair.primary != nil {
+			primaryLabel := reportModel(pair.primary)
 			for _, alt := range pair.alternatives {
-				label := reportModel(alt)
-				cmp := comparisons[label]
+				key := comparisonKey{primary: primaryLabel, alt: reportModel(alt)}
+				cmp := comparisons[key]
 				if cmp == nil {
 					cmp = &comparison{}
-					comparisons[label] = cmp
+					comparisons[key] = cmp
 				}
-				cmp.primaryName = reportModel(pair.primary)
 				cmp.primary.pairs++
 				cmp.alt.pairs++
 				cmp.primary.tally(pair.primary, actual, judges[judgeID{id, str(pair.primary["text"])}], false, when, true)
@@ -511,15 +514,20 @@ func (a app) report(days float64, show int, all, grade bool) error {
 		}
 		fmt.Printf("taken into the input box: %d, of which %d were then sent as suggested or nearly (only Paseo and the paste hotkey report this; the text match above covers every host)\n", r.taken, r.sent)
 	}
-	var labels []string
-	for label := range comparisons {
-		labels = append(labels, label)
+	var keys []comparisonKey
+	for key := range comparisons {
+		keys = append(keys, key)
 	}
-	slices.Sort(labels)
-	for _, label := range labels {
-		cmp := comparisons[label]
+	slices.SortFunc(keys, func(a, b comparisonKey) int {
+		if c := strings.Compare(a.alt, b.alt); c != 0 {
+			return c
+		}
+		return strings.Compare(a.primary, b.primary)
+	})
+	for _, key := range keys {
+		cmp := comparisons[key]
 		printComparison("\nmodel comparison, same turns and same context:",
-			[]string{cmp.primaryName + " (primary)", label}, []reportStats{cmp.primary, cmp.alt})
+			[]string{key.primary + " (primary)", key.alt}, []reportStats{cmp.primary, cmp.alt})
 	}
 	if show != 0 {
 		fmt.Printf("\nlatest %d pairs (pred → actual):\n", show)

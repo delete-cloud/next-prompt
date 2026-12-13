@@ -119,14 +119,21 @@ func formatHookCommand(exe, host, goos string) string {
 	return shellQuote(exe) + " hook --source " + host + " # " + hookMark
 }
 
+var (
+	ownedUnixMarkRe    = regexp.MustCompile(`(?:^|\s)#\s+` + regexp.QuoteMeta(hookMark) + `(?:\s|$)`)
+	ownedWindowsMarkRe = regexp.MustCompile(`(?:^|\s)--marker(?:=|\s+)` + regexp.QuoteMeta(windowsHookMark) + `(?:\s|$)`)
+	// Matches legacy Python hook commands only when next_prompt.py or np_shadow.py is in
+	// executable/script position (directly or via python/python3/py) followed by the hook subcommand.
+	ownedLegacyHookRe = regexp.MustCompile(
+		`(?i)^\s*(?:(?:"(?:[^"]*[/\\])?(?:python(?:\d+(?:\.\d+)?)?|py)(?:\.exe)?"|'(?:[^']*[/\\])?(?:python(?:\d+(?:\.\d+)?)?|py)(?:\.exe)?'|(?:[^\s"']*[/\\])?(?:python(?:\d+(?:\.\d+)?)?|py)(?:\.exe)?)(?:\s+-[A-Za-z0-9]+)*\s+)?(?:"(?:[^"]*[/\\])?(?:next_prompt|np_shadow)\.py"|'(?:[^']*[/\\])?(?:next_prompt|np_shadow)\.py'|(?:[^\s"']*[/\\])?(?:next_prompt|np_shadow)\.py)\s+hook(?:\s|$)`,
+	)
+)
+
 func ownedHook(value any) bool {
 	command := str(value)
-	for _, mark := range []string{hookMark, windowsHookMark, "next_prompt.py", "np_shadow.py"} {
-		if strings.Contains(command, mark) {
-			return true
-		}
-	}
-	return false
+	return ownedUnixMarkRe.MatchString(command) ||
+		ownedWindowsMarkRe.MatchString(command) ||
+		ownedLegacyHookRe.MatchString(command)
 }
 
 func stripHookGroups(groups []any) []any {
@@ -395,6 +402,9 @@ func (a app) editHostHook(target hostHook, exe, backup string, remove bool) (str
 
 func (a app) install(only string, remove bool) error {
 	wanted := commaList(only)
+	if only != "" && len(wanted) == 0 {
+		return fmt.Errorf("--only requires at least one target")
+	}
 	for _, name := range wanted {
 		if !includes([]string{"claude", "codex", "devin", "agy", "lody", "paseo", "t3", "runtime"}, name) {
 			return fmt.Errorf("unknown install target %q", name)
@@ -490,10 +500,43 @@ func (a app) install(only string, remove bool) error {
 	return nil
 }
 
+func containsOwnedHookEntry(v any) bool {
+	switch x := v.(type) {
+	case map[string]any:
+		if ownedHook(x["command"]) {
+			return true
+		}
+		for _, child := range x {
+			if containsOwnedHookEntry(child) {
+				return true
+			}
+		}
+	case []any:
+		for _, child := range x {
+			if containsOwnedHookEntry(child) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // hasOwnedHook reports whether a host settings file contains a next-prompt hook.
 func hasOwnedHook(path string) bool {
 	data, err := os.ReadFile(path)
-	return err == nil && ownedHook(string(data))
+	if err != nil {
+		return false
+	}
+	cfg, err := decodeInstallConfig(path, data)
+	if err != nil {
+		return false
+	}
+	for _, key := range []string{"hooks", "next-prompt", "np-shadow"} {
+		if containsOwnedHookEntry(cfg[key]) {
+			return true
+		}
+	}
+	return false
 }
 
 // installHostHooks edits the CLI hook files. Claude goes last so the Grok compat decision knows

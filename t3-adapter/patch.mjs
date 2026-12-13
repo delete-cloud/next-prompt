@@ -15,6 +15,9 @@
 // the code itself to break it. Every anchor must match exactly once; if anything is off, nothing is changed and
 // `applied` is false (hook.mjs logs the reason and sends a notification).
 
+import { execFileSync } from "node:child_process";
+import vm from "node:vm";
+
 const ADAPTER = "// ../../packages/provider-acp/src/server/adapter.ts";
 const CLIENT = "// ../../packages/effect-acp/src/client.ts";
 export const METHOD = "_lody/session/prompt_suggestion";
@@ -80,6 +83,39 @@ export function isAcpAdapterSource(source) {
 	return source.includes(ADAPTER) || isMinifiedAcpAdapterSource(source);
 }
 
+function validatePatchedModule(source) {
+	if (typeof vm.SourceTextModule === "function") {
+		try {
+			new vm.SourceTextModule(source);
+			return null;
+		} catch (err) {
+			return err?.message || String(err);
+		}
+	}
+	try {
+		const env = { ...process.env, ELECTRON_RUN_AS_NODE: "1" };
+		delete env.NODE_OPTIONS;
+		execFileSync(process.execPath, ["--input-type=module", "--check"], {
+			input: source,
+			env,
+			stdio: ["pipe", "ignore", "pipe"],
+			maxBuffer: 1024 * 1024,
+			timeout: 10000,
+		});
+		return null;
+	} catch (err) {
+		const stderr = err?.stderr ? String(err.stderr).trim() : "";
+		const firstLine = stderr.split("\n").find((line) => /SyntaxError/.test(line)) || stderr.split("\n")[0];
+		return firstLine || err?.message || String(err);
+	}
+}
+
+function hasStatementListBoundary(before) {
+	const trimmed = before.trimEnd();
+	const prev = trimmed[trimmed.length - 1] || "";
+	return prev === "{" || prev === ";" || prev === "}";
+}
+
 function appendRegistry(source) {
 	const block = `\n${REGISTRY.trim()}\n`;
 	const mapIdx = source.lastIndexOf("\n//# sourceMappingURL=");
@@ -120,6 +156,9 @@ function patchMinifiedAcpAdapter(source, fail) {
 	const clearRe = new RegExp(`(if\\()?yield\\*\\s*${escapeRe(refSet)}\\(${escapeRe(activeTurn)},null\\)([,;])`);
 	const settledClear = once(finSlice, clearRe);
 	if (settledClear === null) return fail("anchors not found: settled");
+	if (!hasStatementListBoundary(finSlice.slice(0, settledClear.index))) {
+		return fail("settled anchor is inside an unsupported control-flow branch");
+	}
 
 	for (const expected of [`${ctx}.nativeThreadId`, `${ctx}.input.threadId`, `${ctx}.input.runId`, "emitProviderEvent", `driver:${driver}`]) {
 		if (!finSlice.includes(expected)) return fail(`expected name not found: ${expected}`);
@@ -172,7 +211,10 @@ function patchMinifiedAcpAdapter(source, fail) {
 	for (const e of edits.sort((x, y) => y.at - x.at)) {
 		out = out.slice(0, e.at) + e.insert + out.slice(e.at + e.remove);
 	}
-	return { source: appendRegistry(out), applied: true, reason: "ok" };
+	const patched = appendRegistry(out);
+	const syntaxErr = validatePatchedModule(patched);
+	if (syntaxErr !== null) return fail(`patched module failed syntax check: ${syntaxErr}`);
+	return { source: patched, applied: true, reason: "ok" };
 }
 
 export function patchAcpAdapter(source) {
@@ -202,6 +244,9 @@ export function patchAcpAdapter(source) {
 	const finalize = adapter.indexOf("const finalizeTurn = ");
 	const status = adapter.indexOf("const settledStatus = ", finalize);
 	if (finalize < 0 || status < 0 || !(finalize < status && status < settled.index)) return fail("settled anchor is not inside finalizeTurn");
+	if (!hasStatementListBoundary(adapter.slice(0, settled.index))) {
+		return fail("settled anchor is inside an unsupported control-flow branch");
+	}
 	for (const name of ["const emitProviderEvent = ", "const driver = flavor.driver;", "context.nativeThreadId", "context.input.runId"]) {
 		if (!adapter.includes(name)) return fail(`expected name not found: ${name}`);
 	}
@@ -247,5 +292,7 @@ export function patchAcpAdapter(source) {
 	].sort((x, y) => y.start - x.start);
 	let out = source;
 	for (const p of parts) out = out.slice(0, p.start) + p.text + out.slice(p.end);
+	const syntaxErr = validatePatchedModule(out);
+	if (syntaxErr !== null) return fail(`patched module failed syntax check: ${syntaxErr}`);
 	return { source: out, applied: true, reason: "ok" };
 }

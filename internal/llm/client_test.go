@@ -450,3 +450,170 @@ func TestPromptCachingWireFormats(t *testing.T) {
 		})
 	}
 }
+
+func TestHTTP200ErrorPayloadAndEmptyEnvelope(t *testing.T) {
+	cases := []struct {
+		name     string
+		target   Target
+		body     string
+		wantSub  string
+		wantPass bool
+		wantText string
+	}{
+		{
+			name:    "chat_error_object",
+			target:  Target{Provider: "custom", Model: "m", Protocol: Chat, APIKey: "top-secret"},
+			body:    `{"error":{"message":"model unavailable top-secret","code":"503"}}`,
+			wantSub: "model unavailable [redacted]",
+		},
+		{
+			name:    "chat_error_string",
+			target:  Target{Provider: "custom", Model: "m", Protocol: Chat, APIKey: "top-secret"},
+			body:    `{"error":"rate limited"}`,
+			wantSub: "rate limited",
+		},
+		{
+			name:    "chat_empty_choices",
+			target:  Target{Provider: "custom", Model: "m", Protocol: Chat},
+			body:    `{"model":"m","choices":[]}`,
+			wantSub: "choices",
+		},
+		{
+			name:    "chat_empty_choice_object",
+			target:  Target{Provider: "custom", Model: "m", Protocol: Chat},
+			body:    `{"model":"m","choices":[{}]}`,
+			wantSub: "empty chat choice",
+		},
+		{
+			name:    "chat_empty_message_without_finish_reason",
+			target:  Target{Provider: "custom", Model: "m", Protocol: Chat},
+			body:    `{"model":"m","choices":[{"message":{}}]}`,
+			wantSub: "empty chat choice",
+		},
+		{
+			name:     "chat_empty_error_object_not_an_error",
+			target:   Target{Provider: "custom", Model: "m", Protocol: Chat},
+			body:     `{"model":"m","error":{},"choices":[{"finish_reason":"stop","message":{"content":"ok"}}]}`,
+			wantPass: true,
+			wantText: "ok",
+		},
+		{
+			name:     "chat_valid_NONE",
+			target:   Target{Provider: "custom", Model: "m", Protocol: Chat},
+			body:     `{"model":"m","choices":[{"finish_reason":"stop","message":{"content":"NONE"}}]}`,
+			wantPass: true,
+			wantText: "NONE",
+		},
+		{
+			name:    "messages_error_type",
+			target:  Target{Provider: "anthropic", Model: "claude", Protocol: Messages},
+			body:    `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`,
+			wantSub: "Overloaded",
+		},
+		{
+			name:    "messages_empty_object",
+			target:  Target{Provider: "anthropic", Model: "claude", Protocol: Messages},
+			body:    `{}`,
+			wantSub: "empty messages",
+		},
+		{
+			name:    "responses_failed_status",
+			target:  Target{Provider: "openai", Model: "gpt-5.1", Protocol: Responses},
+			body:    `{"status":"failed","error":{"message":"backend timeout"}}`,
+			wantSub: "backend timeout",
+		},
+		{
+			name:    "responses_empty_object",
+			target:  Target{Provider: "openai", Model: "gpt-5.1", Protocol: Responses},
+			body:    `{}`,
+			wantSub: "empty responses",
+		},
+		{
+			name:    "gemini_error_object",
+			target:  Target{Provider: "google", Model: "gemini-2.5-flash", Protocol: Gemini},
+			body:    `{"error":{"code":503,"message":"service unavailable"}}`,
+			wantSub: "service unavailable",
+		},
+		{
+			name:    "gemini_empty_object",
+			target:  Target{Provider: "google", Model: "gemini-2.5-flash", Protocol: Gemini},
+			body:    `{}`,
+			wantSub: "candidates",
+		},
+		{
+			name:    "gemini_empty_first_candidate_with_populated_second",
+			target:  Target{Provider: "google", Model: "gemini-2.5-flash", Protocol: Gemini},
+			body:    `{"candidates":[{},{"content":{"parts":[{"text":"ok"}]}}]}`,
+			wantSub: "empty gemini candidate",
+		},
+		{
+			name:    "gemini_empty_first_candidate_part_without_finish_reason",
+			target:  Target{Provider: "google", Model: "gemini-2.5-flash", Protocol: Gemini},
+			body:    `{"candidates":[{"content":{"parts":[{}]}}]}`,
+			wantSub: "empty gemini candidate",
+		},
+		{
+			name:     "gemini_valid_candidate_with_finish_reason",
+			target:   Target{Provider: "google", Model: "gemini-2.5-flash", Protocol: Gemini},
+			body:     `{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"NONE"}]}}]}`,
+			wantPass: true,
+			wantText: "NONE",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				fmt.Fprint(w, tc.body)
+			}))
+			defer srv.Close()
+			target := tc.target
+			target.BaseURL = srv.URL
+			got, err := Call(context.Background(), target, Request{System: "sys", User: "ask", MaxTokens: 64})
+			if tc.wantPass {
+				if err != nil || got.Text != tc.wantText {
+					t.Fatalf("Call = (%+v, %v), want text %q", got, err, tc.wantText)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("Call succeeded with %+v on HTTP 200 error/empty body %s", got, tc.body)
+			}
+			if tc.wantSub != "" && !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantSub)
+			}
+			if tc.target.APIKey != "" && strings.Contains(err.Error(), tc.target.APIKey) {
+				t.Fatalf("error leaked API key: %q", err.Error())
+			}
+		})
+	}
+
+	t.Run("models_http_200_error", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, `{"error":{"message":"invalid gateway key"}}`)
+		}))
+		defer srv.Close()
+		_, err := Models(context.Background(), Target{Provider: "custom", Protocol: Chat, BaseURL: srv.URL, APIKey: "test-secret"})
+		if err == nil || !strings.Contains(err.Error(), "invalid gateway key") {
+			t.Fatalf("Models error = %v, want invalid gateway key", err)
+		}
+	})
+
+	t.Run("models_http_200_empty_object_rejected_but_empty_array_allowed", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.Contains(r.URL.RawQuery, "empty=arr") {
+				fmt.Fprint(w, `{"data":[]}`)
+				return
+			}
+			fmt.Fprint(w, `{}`)
+		}))
+		defer srv.Close()
+		if _, err := Models(context.Background(), Target{Provider: "custom", Protocol: Chat, BaseURL: srv.URL}); err == nil {
+			t.Fatal("Models succeeded on empty {} body")
+		}
+		got, err := Models(context.Background(), Target{Provider: "custom", Protocol: Chat, BaseURL: srv.URL + "?empty=arr"})
+		if err != nil || len(got) != 0 {
+			t.Fatalf("Models on {\"data\":[]} = (%v, %v), want empty slice without error", got, err)
+		}
+	})
+}

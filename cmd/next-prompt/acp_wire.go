@@ -51,6 +51,7 @@ type acpProxy struct {
 	boundary     bool
 	outputClosed bool
 	outputErr    error // the host write failure that closed output
+	onOutputErr  func(error)
 
 	mu       sync.Mutex
 	initID   string
@@ -133,6 +134,10 @@ func (s *acpProxy) canInject() bool {
 // suggestions counts as a host signal for native suggestions. A switch to respect cancels in-flight
 // predictions and a switch to shadow cancels override ones. Safe with or without mu held.
 func (s *acpProxy) currentPolicy(agentHasNative bool) nativePolicy {
+	if s.app.paused() {
+		s.predictors.settle(nativeRespect)
+		return nativeRespect
+	}
 	var host record
 	if agentHasNative {
 		host = record{"native_suggestions": true}
@@ -177,6 +182,9 @@ func (s *acpProxy) persist(ctx context.Context) {
 				return
 			}
 			if item.kind == "adapter" {
+				if s.app.paused() {
+					continue
+				}
 				if err := s.ensureDirs(); err != nil {
 					continue
 				}
@@ -266,7 +274,402 @@ func (s *acpProxy) session(id string) *acpSession {
 
 var t3UserRequest = regexp.MustCompile(`(?s)<user_request>\n?(.*)\n?</user_request>`)
 
+type oversizedMeta struct {
+	valid            bool
+	hasResultOrError bool
+	method           string
+	msgType          string
+	sessionID        string
+	uuid             string
+	userMessageUUIDs []string
+	paramSessionID   string
+	requestSubtype   string
+}
+
+type jsonByteScanner struct {
+	data []byte
+	pos  int
+}
+
+func (sc *jsonByteScanner) skipWS() {
+	for sc.pos < len(sc.data) {
+		switch sc.data[sc.pos] {
+		case ' ', '\t', '\r', '\n':
+			sc.pos++
+		default:
+			return
+		}
+	}
+}
+
+// readShortString advances past a JSON string literal without allocating when the raw token
+// exceeds maxBytes (so multi-megabyte base64 blobs are skipped in O(n) with zero heap churn).
+func (sc *jsonByteScanner) readShortString(maxBytes int) (string, bool) {
+	sc.skipWS()
+	if sc.pos >= len(sc.data) || sc.data[sc.pos] != '"' {
+		return "", false
+	}
+	start := sc.pos
+	sc.pos++
+	for sc.pos < len(sc.data) {
+		b := sc.data[sc.pos]
+		sc.pos++
+		if b == '\\' {
+			if sc.pos >= len(sc.data) {
+				return "", false
+			}
+			sc.pos++
+			continue
+		}
+		if b == '"' {
+			if maxBytes > 0 && sc.pos-start <= maxBytes {
+				var out string
+				if json.Unmarshal(sc.data[start:sc.pos], &out) != nil {
+					return "", false
+				}
+				return out, true
+			}
+			return "", true
+		}
+	}
+	return "", false
+}
+
+func (sc *jsonByteScanner) skipValue(depth int) bool {
+	if depth > 512 {
+		return false
+	}
+	sc.skipWS()
+	if sc.pos >= len(sc.data) {
+		return false
+	}
+	switch sc.data[sc.pos] {
+	case '"':
+		_, ok := sc.readShortString(0)
+		return ok
+	case '{':
+		sc.pos++
+		sc.skipWS()
+		if sc.pos < len(sc.data) && sc.data[sc.pos] == '}' {
+			sc.pos++
+			return true
+		}
+		for {
+			if _, ok := sc.readShortString(0); !ok {
+				return false
+			}
+			sc.skipWS()
+			if sc.pos >= len(sc.data) || sc.data[sc.pos] != ':' {
+				return false
+			}
+			sc.pos++
+			if !sc.skipValue(depth + 1) {
+				return false
+			}
+			sc.skipWS()
+			if sc.pos >= len(sc.data) {
+				return false
+			}
+			if sc.data[sc.pos] == ',' {
+				sc.pos++
+				continue
+			}
+			if sc.data[sc.pos] == '}' {
+				sc.pos++
+				return true
+			}
+			return false
+		}
+	case '[':
+		sc.pos++
+		sc.skipWS()
+		if sc.pos < len(sc.data) && sc.data[sc.pos] == ']' {
+			sc.pos++
+			return true
+		}
+		for {
+			if !sc.skipValue(depth + 1) {
+				return false
+			}
+			sc.skipWS()
+			if sc.pos >= len(sc.data) {
+				return false
+			}
+			if sc.data[sc.pos] == ',' {
+				sc.pos++
+				continue
+			}
+			if sc.data[sc.pos] == ']' {
+				sc.pos++
+				return true
+			}
+			return false
+		}
+	case 't':
+		if bytes.HasPrefix(sc.data[sc.pos:], []byte("true")) {
+			sc.pos += 4
+			return true
+		}
+		return false
+	case 'f':
+		if bytes.HasPrefix(sc.data[sc.pos:], []byte("false")) {
+			sc.pos += 5
+			return true
+		}
+		return false
+	case 'n':
+		if bytes.HasPrefix(sc.data[sc.pos:], []byte("null")) {
+			sc.pos += 4
+			return true
+		}
+		return false
+	default:
+		start := sc.pos
+		for sc.pos < len(sc.data) {
+			b := sc.data[sc.pos]
+			if (b >= '0' && b <= '9') || b == '-' || b == '+' || b == '.' || b == 'e' || b == 'E' {
+				sc.pos++
+				continue
+			}
+			break
+		}
+		return sc.pos > start
+	}
+}
+
+func (sc *jsonByteScanner) scanSubObject(wantKey string, maxBytes int) (string, bool) {
+	sc.skipWS()
+	if sc.pos >= len(sc.data) {
+		return "", false
+	}
+	if sc.data[sc.pos] != '{' {
+		return "", sc.skipValue(1)
+	}
+	sc.pos++
+	sc.skipWS()
+	if sc.pos < len(sc.data) && sc.data[sc.pos] == '}' {
+		sc.pos++
+		return "", true
+	}
+	var found string
+	for {
+		key, ok := sc.readShortString(64)
+		if !ok {
+			return "", false
+		}
+		sc.skipWS()
+		if sc.pos >= len(sc.data) || sc.data[sc.pos] != ':' {
+			return "", false
+		}
+		sc.pos++
+		if key == wantKey {
+			sc.skipWS()
+			if sc.pos < len(sc.data) && sc.data[sc.pos] == '"' {
+				val, ok := sc.readShortString(maxBytes)
+				if !ok {
+					return "", false
+				}
+				found = val
+			} else if !sc.skipValue(2) {
+				return "", false
+			}
+		} else if !sc.skipValue(2) {
+			return "", false
+		}
+		sc.skipWS()
+		if sc.pos >= len(sc.data) {
+			return "", false
+		}
+		if sc.data[sc.pos] == ',' {
+			sc.pos++
+			continue
+		}
+		if sc.data[sc.pos] == '}' {
+			sc.pos++
+			return found, true
+		}
+		return "", false
+	}
+}
+
+func (sc *jsonByteScanner) scanShortStringArray(maxItems, maxBytes int) ([]string, bool) {
+	sc.skipWS()
+	if sc.pos >= len(sc.data) {
+		return nil, false
+	}
+	if sc.data[sc.pos] != '[' {
+		return nil, sc.skipValue(1)
+	}
+	sc.pos++
+	sc.skipWS()
+	if sc.pos < len(sc.data) && sc.data[sc.pos] == ']' {
+		sc.pos++
+		return nil, true
+	}
+	var items []string
+	for {
+		sc.skipWS()
+		if sc.pos < len(sc.data) && sc.data[sc.pos] == '"' && len(items) < maxItems {
+			val, ok := sc.readShortString(maxBytes)
+			if !ok {
+				return nil, false
+			}
+			if val != "" {
+				items = append(items, val)
+			}
+		} else if !sc.skipValue(2) {
+			return nil, false
+		}
+		sc.skipWS()
+		if sc.pos >= len(sc.data) {
+			return nil, false
+		}
+		if sc.data[sc.pos] == ',' {
+			sc.pos++
+			continue
+		}
+		if sc.data[sc.pos] == ']' {
+			sc.pos++
+			return items, true
+		}
+		return nil, false
+	}
+}
+
+// inspectOversizedJSON extracts routing/invalidation metadata from an oversized JSON frame
+// without allocating the frame's large payload fields.
+func inspectOversizedJSON(line []byte) oversizedMeta {
+	if !json.Valid(line) {
+		return oversizedMeta{}
+	}
+	sc := jsonByteScanner{data: line}
+	sc.skipWS()
+	if sc.pos >= len(sc.data) || sc.data[sc.pos] != '{' {
+		return oversizedMeta{}
+	}
+	sc.pos++
+	sc.skipWS()
+	var meta oversizedMeta
+	if sc.pos < len(sc.data) && sc.data[sc.pos] == '}' {
+		sc.pos++
+		sc.skipWS()
+		if sc.pos != len(sc.data) {
+			return oversizedMeta{}
+		}
+		meta.valid = true
+		return meta
+	}
+	for {
+		key, ok := sc.readShortString(64)
+		if !ok {
+			return oversizedMeta{}
+		}
+		sc.skipWS()
+		if sc.pos >= len(sc.data) || sc.data[sc.pos] != ':' {
+			return oversizedMeta{}
+		}
+		sc.pos++
+		switch key {
+		case "method", "type", "session_id", "uuid", "user_message_uuid":
+			sc.skipWS()
+			if sc.pos < len(sc.data) && sc.data[sc.pos] == '"' {
+				val, ok := sc.readShortString(256)
+				if !ok {
+					return oversizedMeta{}
+				}
+				switch key {
+				case "method":
+					meta.method = val
+				case "type":
+					meta.msgType = val
+				case "session_id":
+					meta.sessionID = val
+				case "uuid":
+					meta.uuid = val
+				case "user_message_uuid":
+					if val != "" {
+						meta.userMessageUUIDs = append(meta.userMessageUUIDs, val)
+					}
+				}
+			} else if !sc.skipValue(1) {
+				return oversizedMeta{}
+			}
+		case "user_message_uuids":
+			vals, ok := sc.scanShortStringArray(64, 256)
+			if !ok {
+				return oversizedMeta{}
+			}
+			meta.userMessageUUIDs = append(meta.userMessageUUIDs, vals...)
+		case "result", "error":
+			meta.hasResultOrError = true
+			if !sc.skipValue(1) {
+				return oversizedMeta{}
+			}
+		case "params":
+			val, ok := sc.scanSubObject("sessionId", 256)
+			if !ok {
+				return oversizedMeta{}
+			}
+			meta.paramSessionID = val
+		case "request":
+			val, ok := sc.scanSubObject("subtype", 128)
+			if !ok {
+				return oversizedMeta{}
+			}
+			meta.requestSubtype = val
+		default:
+			if !sc.skipValue(1) {
+				return oversizedMeta{}
+			}
+		}
+		sc.skipWS()
+		if sc.pos >= len(sc.data) {
+			return oversizedMeta{}
+		}
+		if sc.data[sc.pos] == ',' {
+			sc.pos++
+			continue
+		}
+		if sc.data[sc.pos] == '}' {
+			sc.pos++
+			sc.skipWS()
+			if sc.pos != len(sc.data) {
+				return oversizedMeta{}
+			}
+			meta.valid = true
+			return meta
+		}
+		return oversizedMeta{}
+	}
+}
+
+func (s *acpProxy) invalidateTurns(sid string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if sid != "" {
+		sess := s.session(sid)
+		sess.generation++
+		sess.text.Reset()
+		sess.previous = ""
+		return
+	}
+	for _, sess := range s.sessions {
+		sess.generation++
+		sess.text.Reset()
+		sess.previous = ""
+	}
+}
+
 func (s *acpProxy) fromHost(line []byte) {
+	if len(line) > acpMaxInspectBytes {
+		meta := inspectOversizedJSON(line)
+		// Host JSON-RPC responses (e.g. >2 MB fs/read_text_file results) carry result/error and
+		// no method; leave active turns intact so their stop is not dropped.
+		if !meta.valid || meta.method == "session/prompt" || (meta.method == "" && !meta.hasResultOrError) {
+			s.invalidateTurns(meta.paramSessionID)
+		}
+		return
+	}
 	message := decodeACP(line)
 	params := object(message["params"])
 	if params == nil {
@@ -296,6 +699,9 @@ func (s *acpProxy) fromHost(line []byte) {
 		sid, ok := params["sessionId"].(string)
 		if !ok {
 			return
+		}
+		if s.app.paused() {
+			s.predictors.settle(nativeRespect)
 		}
 		prompt := trim(blockText(list(params["prompt"]), false))
 		if strings.Contains(prompt, "<t3_code_instructions>") {
@@ -433,6 +839,15 @@ func (s *acpProxy) initialize(message, result record, now float64) []byte {
 	state := "host_does_not_support_suggestions"
 	var replacement []byte
 	var lody record
+	if result != nil {
+		if caps := object(result["agentCapabilities"]); caps != nil {
+			if meta := object(caps["_meta"]); meta != nil {
+				if existingLody := object(meta["lody"]); existingLody != nil {
+					s.agentHasNative = truthy(existingLody["promptSuggestions"])
+				}
+			}
+		}
+	}
 	if s.clientOK {
 		state = "no_initialize_result"
 		if result != nil {
@@ -546,6 +961,9 @@ func (s *acpProxy) deliver(sid string, generation uint64, message record) (bool,
 	}
 	if _, err := s.output.Write(line); err != nil {
 		s.boundary, s.outputClosed, s.outputErr = false, true, err
+		if s.onOutputErr != nil {
+			s.onOutputErr(err)
+		}
 		return false, err
 	}
 	if text != nil {

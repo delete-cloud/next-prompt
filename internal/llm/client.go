@@ -73,6 +73,9 @@ func Call(ctx context.Context, target Target, req Request) (Response, error) {
 	if err := exchange(ctx, target, base.JoinPath(path), body, &reply); err != nil {
 		return Response{}, err
 	}
+	if err := reply.validate(target); err != nil {
+		return Response{}, err
+	}
 	return reply.normalize(target.Protocol), nil
 }
 
@@ -98,11 +101,22 @@ func Models(ctx context.Context, target Target) ([]Model, error) {
 	}
 	endpoint.RawQuery = query.Encode()
 	var reply struct {
+		Type   string
+		Error  json.RawMessage
 		Data   []Model
 		Models []struct{ Name, DisplayName string }
 	}
 	if err := exchange(ctx, target, endpoint, nil, &reply); err != nil {
 		return nil, err
+	}
+	if msg := payloadErrorMessage(reply.Error, target.APIKey); msg != "" {
+		return nil, fmt.Errorf("llm %s: %s", target.Provider, msg)
+	}
+	if strings.EqualFold(reply.Type, "error") {
+		return nil, fmt.Errorf("llm %s: API error response", target.Provider)
+	}
+	if reply.Data == nil && reply.Models == nil {
+		return nil, fmt.Errorf("llm %s: empty models response (missing data/models list)", target.Provider)
 	}
 	models := make([]Model, 0, len(reply.Data)+len(reply.Models))
 	for _, model := range reply.Data {

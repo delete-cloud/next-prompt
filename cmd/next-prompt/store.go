@@ -252,6 +252,55 @@ func writeJSON(w io.Writer, v any) error {
 	return err
 }
 
+// repairTrailingLine checks whether f ends cleanly with a newline while holding an exclusive lock.
+// A valid JSON object missing only its trailing newline is kept (caller prepends '\n'); a truncated
+// or malformed trailing fragment is truncated back to the previous newline so subsequent appends
+// cannot be concatenated onto corrupt bytes and lost.
+func repairTrailingLine(f *os.File, size int64) (writeStart int64, needLeadingNL bool, err error) {
+	if size <= 0 {
+		return 0, false, nil
+	}
+	var last [1]byte
+	if _, err := f.ReadAt(last[:], size-1); err != nil {
+		return size, false, err
+	}
+	if last[0] == '\n' {
+		return size, false, nil
+	}
+	const chunkSize int64 = 64 * 1024
+	lineStart := int64(0)
+	for end := size; end > 0; {
+		start := max(int64(0), end-chunkSize)
+		buf := make([]byte, end-start)
+		if _, err := f.ReadAt(buf, start); err != nil {
+			return size, false, err
+		}
+		if idx := bytes.LastIndexByte(buf, '\n'); idx >= 0 {
+			lineStart = start + int64(idx) + 1
+			break
+		}
+		end = start
+	}
+	tail := make([]byte, size-lineStart)
+	if _, err := f.ReadAt(tail, lineStart); err != nil {
+		return size, false, err
+	}
+	if len(bytes.TrimSpace(tail)) == 0 {
+		if err := f.Truncate(lineStart); err != nil {
+			return size, false, err
+		}
+		return lineStart, false, nil
+	}
+	var rec record
+	if json.Unmarshal(tail, &rec) == nil && rec != nil {
+		return size, true, nil
+	}
+	if err := f.Truncate(lineStart); err != nil {
+		return size, false, err
+	}
+	return lineStart, false, nil
+}
+
 func writeEvents(f *os.File, events ...record) error {
 	var data bytes.Buffer
 	for _, event := range events {
@@ -259,8 +308,35 @@ func writeEvents(f *os.File, events ...record) error {
 			return err
 		}
 	}
-	_, err := f.Write(data.Bytes())
-	return err
+	if data.Len() == 0 {
+		return nil
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	writeStart, needNL, err := repairTrailingLine(f, info.Size())
+	if err != nil {
+		return err
+	}
+	payload := data.Bytes()
+	if needNL {
+		payload = append([]byte{'\n'}, payload...)
+	}
+	if _, err := f.Seek(writeStart, io.SeekStart); err != nil {
+		return err
+	}
+	n, err := f.Write(payload)
+	if err != nil || n != len(payload) {
+		if err == nil {
+			err = io.ErrShortWrite
+		}
+		if truncErr := f.Truncate(writeStart); truncErr != nil {
+			return errors.Join(err, fmt.Errorf("rollback truncate: %w", truncErr))
+		}
+		return err
+	}
+	return nil
 }
 
 func readTail(f *os.File, limit int64) ([]byte, error) {
@@ -317,7 +393,7 @@ func (a app) openEvents(flags, lock int) (*os.File, error) {
 }
 
 func (a app) append(events ...record) error {
-	f, err := a.openEvents(os.O_WRONLY|os.O_APPEND|os.O_CREATE, lockExclusive)
+	f, err := a.openEvents(os.O_RDWR|os.O_CREATE, lockExclusive)
 	if err != nil {
 		return err
 	}
@@ -326,7 +402,7 @@ func (a app) append(events ...record) error {
 }
 
 func (a app) appendEval(events ...record) error {
-	f, err := a.openLog("eval.jsonl", os.O_WRONLY|os.O_APPEND|os.O_CREATE, lockExclusive)
+	f, err := a.openLog("eval.jsonl", os.O_RDWR|os.O_CREATE, lockExclusive)
 	if err != nil {
 		return err
 	}

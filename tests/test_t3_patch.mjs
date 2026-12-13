@@ -141,6 +141,28 @@ check(r.source.trimEnd().endsWith("//# sourceMappingURL=runtimeLayer-test.mjs.ma
 r = patchAcpAdapter(minBundle.replace("if(yield*ig(E,null),", "if(yield*ig(E,void 0),"));
 check(!r.applied && /anchors not found: settled/.test(r.reason), "a missing minified anchor changes nothing and names it");
 
+// Braceless control-flow branches around settled clear must be rejected rather than emitting broken syntax.
+const bracelessIfElse = minBundle.replace(
+	"if(yield*ig(E,null),yield*jt,i===`completed`){void 0}",
+	"if(i===`completed`)yield*ig(E,null);else void 0",
+);
+r = patchAcpAdapter(bracelessIfElse);
+check(!r.applied && r.source === bracelessIfElse, "minified braceless if/else around settled clear is rejected unchanged");
+
+const elseIfComma = minBundle.replace(
+	"if(yield*ig(E,null),yield*jt,i===`completed`){void 0}",
+	"if(e.interrupted)void 0;else if(yield*ig(E,null),yield*jt,i===`completed`){void 0}",
+);
+r = patchAcpAdapter(elseIfComma);
+check(!r.applied && r.source === elseIfComma, "minified else-if comma around settled clear is rejected unchanged");
+
+const nonMinBraceless = bundle.replace(
+	"\tyield* set$2(activeTurn, null);\n",
+	"\tif (status === \"completed\")\n\tyield* set$2(activeTurn, null);\n\telse void 0;\n",
+);
+r = patchAcpAdapter(nonMinBraceless);
+check(!r.applied && r.source === nonMinBraceless, "non-minified braceless if/else around settled clear is rejected unchanged");
+
 // --- the installed T3 Code, if any
 const app = process.env.NEXT_PROMPT_T3_APP || "/Applications/T3 Code (Nightly).app";
 const bin = join(app, "Contents/MacOS", app.split("/").pop().replace(/\.app$/, ""));

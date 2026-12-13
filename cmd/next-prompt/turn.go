@@ -321,8 +321,8 @@ func (a app) suggest(ctx context.Context, stop record, cfg configuration, transc
 	}
 
 	ctxParts := buildContextPartsWithIgnored(stop, transcript, events, messages, a.styleSeed(), gitState(ctx, str(stop["cwd"])), ignored)
-	rec := predictWithCache(ctx, ctxParts, sessionCacheKey(sid), assistant, models, cfg, 15*time.Second, 1)
-	if aborted() {
+	rec := predictWithCacheAbort(ctx, ctxParts, sessionCacheKey(sid), assistant, models, cfg, 15*time.Second, 1, aborted)
+	if aborted() || str(rec["filter"]) == "policy_suppressed" {
 		return errPolicySuppressed
 	}
 	text, filter := str(rec["text"]), str(rec["filter"])
@@ -334,6 +334,9 @@ func (a app) suggest(ctx context.Context, stop record, cfg configuration, transc
 		}, staleTail)
 		if err != nil {
 			return err
+		}
+		if aborted() {
+			return errPolicySuppressed
 		}
 		if movedOn(recent, stop) {
 			rec["stale"] = true
@@ -355,9 +358,15 @@ func (a app) suggest(ctx context.Context, stop record, cfg configuration, transc
 			rec["stale"] = true
 			rec["filter"] = "stale"
 		case mode == deliveryHook:
+			if aborted() {
+				return errPolicySuppressed
+			}
 			notified = a.notification(text, source)
 		}
 	} else if _, _, suppressed := a.handOver(mode, deliver, clear(sid, filter)); suppressed {
+		return errPolicySuppressed
+	}
+	if aborted() {
 		return errPolicySuppressed
 	}
 	switch mode {
@@ -385,7 +394,7 @@ func (a app) accepted(id, via, source string) error {
 	if err := a.ensureDirs(); err != nil {
 		return err
 	}
-	f, err := a.openEvents(os.O_RDWR|os.O_APPEND|os.O_CREATE, lockExclusive)
+	f, err := a.openEvents(os.O_RDWR|os.O_CREATE, lockExclusive)
 	if err != nil {
 		return err
 	}

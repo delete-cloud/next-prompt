@@ -222,5 +222,12 @@ func runClaude(args []string) int {
 	}
 	sid := stringOr(claudeOption(args, "--resume", "-r"), claudeOption(args, "--session-id"))
 	shim := newClaudeShim(a, sid, os.Stdout, host)
-	return runStdioProxy("claude-np", argv, shim.readInput, shim.writeOutput, shim.closeOutput, shim.drain)
+	asyncErr := make(chan error, 1)
+	shim.onOutputErr = func(err error) {
+		select {
+		case asyncErr <- err:
+		default:
+		}
+	}
+	return runStdioProxyWithAbort("claude-np", argv, shim.readInput, shim.writeOutput, shim.closeOutput, shim.drain, asyncErr)
 }

@@ -418,6 +418,9 @@ func (a app) runJob(path string) error {
 		return fmt.Errorf("worker job must be a regular file")
 	}
 	defer os.Remove(absolute)
+	if a.paused() {
+		return nil
+	}
 	data, err := os.ReadFile(absolute)
 	if err != nil {
 		return err
@@ -433,5 +436,9 @@ func (a app) runJob(path string) error {
 	if j.Shadow {
 		mode = deliveryShadow
 	}
-	return a.suggest(context.Background(), j.Stop, a.config(), j.Transcript, j.History, mode, nil, nil)
+	err = a.suggest(context.Background(), j.Stop, a.config(), j.Transcript, j.History, mode, nil, a.paused)
+	if errors.Is(err, errPolicySuppressed) {
+		return nil
+	}
+	return err
 }

@@ -13,12 +13,17 @@ import (
 const lodyLauncherSuffix = ".next-prompt-launcher.json"
 
 type lodyLauncherSpec struct {
-	Mark       string `json:"mark"`
-	Source     string `json:"source"`
-	Real       string `json:"real"`
-	Always     bool   `json:"always"`
-	ShimSHA256 string `json:"shim_sha256,omitempty"`
+	Mark              string `json:"mark"`
+	Source            string `json:"source"`
+	Real              string `json:"real"`
+	Always            bool   `json:"always"`
+	ShimSHA256        string `json:"shim_sha256,omitempty"`
+	PendingShimSHA256 string `json:"pending_shim_sha256,omitempty"`
 }
+
+// Test hook invoked during native launcher upgrade after the binary is replaced
+// and before the final sidecar metadata is committed.
+var afterNativeLauncherBinaryWrite func() error
 
 func fileSHA256(path string) (string, error) {
 	data, err := os.ReadFile(path)
@@ -28,12 +33,16 @@ func fileSHA256(path string) (string, error) {
 	return sha256Hex(data), nil
 }
 
-func nativeEntryMatchesShim(path string, spec lodyLauncherSpec) bool {
-	if spec.ShimSHA256 == "" {
-		return true
+func nativeEntryMatchesShim(path string, spec lodyLauncherSpec) (bool, error) {
+	if spec.ShimSHA256 == "" && spec.PendingShimSHA256 == "" {
+		return true, nil
 	}
 	sum, err := fileSHA256(path)
-	return err == nil && sum == spec.ShimSHA256
+	if err != nil {
+		return false, err
+	}
+	return (spec.ShimSHA256 != "" && sum == spec.ShimSHA256) ||
+		(spec.PendingShimSHA256 != "" && sum == spec.PendingShimSHA256), nil
 }
 
 func nativeLodyPath(path string) bool { return strings.EqualFold(filepath.Ext(path), ".exe") }
@@ -114,7 +123,11 @@ func wrapNativeLody(exe string, entry lodyEntry) (string, error) {
 	}
 	sidecar := path + lodyLauncherSuffix
 	if current != nil {
-		if !nativeEntryMatchesShim(path, *current) {
+		matches, err := nativeEntryMatchesShim(path, *current)
+		if err != nil {
+			return "", fmt.Errorf("verify launcher %s: %w", path, err)
+		}
+		if !matches {
 			// Lody repaired or replaced the executable in place: discard stale shim metadata and backup,
 			// then wrap the new binary cleanly as the fresh original.
 			if backup, berr := regularEntry(original); berr == nil && !os.SameFile(source, backup) {
@@ -166,10 +179,32 @@ func wrapNativeLody(exe string, entry lodyEntry) (string, error) {
 		}
 		change := ""
 		if !bytes.Equal(old, payload) {
+			// Publish the verified on-disk shim SHA-256 alongside the incoming hash before
+			// replacing the executable so even consecutive interrupted upgrades (v1->v2, then v3)
+			// never lose the on-disk hash and misidentify the shim as a Lody-repaired original.
+			prepared := *current
+			prepared.ShimSHA256 = sha256Hex(old)
+			prepared.PendingShimSHA256 = spec.ShimSHA256
+			prepData, err := json.Marshal(prepared)
+			if err != nil {
+				return "", err
+			}
+			if err := atomicFile(sidecar, append(prepData, '\n'), 0600); err != nil {
+				return "", err
+			}
 			if err := atomicFile(path, payload, 0755); err != nil {
 				return "", err
 			}
 			change = "launcher updated"
+			if afterNativeLauncherBinaryWrite != nil {
+				if err := afterNativeLauncherBinaryWrite(); err != nil {
+					return change, err
+				}
+			}
+			if err := atomicFile(sidecar, metadata, 0600); err != nil {
+				return change, err
+			}
+			return change, nil
 		}
 		if *current != spec {
 			if err := atomicFile(sidecar, metadata, 0600); err != nil {
@@ -231,7 +266,11 @@ func restoreNativeLody(path string, spec lodyLauncherSpec) (string, error) {
 	if errors.Is(origErr, os.ErrNotExist) {
 		// Interrupted restore after renaming original back but before deleting sidecar:
 		// if path is no longer our shim, finish cleanup cleanly so uninstall is idempotent.
-		if !nativeEntryMatchesShim(path, spec) {
+		matches, err := nativeEntryMatchesShim(path, spec)
+		if err != nil {
+			return "", fmt.Errorf("verify launcher %s: %w", path, err)
+		}
+		if !matches {
 			return "original restored", os.Remove(sidecar)
 		}
 		return "", fmt.Errorf("launcher original: %w", origErr)
@@ -239,13 +278,19 @@ func restoreNativeLody(path string, spec lodyLauncherSpec) (string, error) {
 	if origErr != nil {
 		return "", fmt.Errorf("launcher original: %w", origErr)
 	}
-	if !os.SameFile(current, original) && !nativeEntryMatchesShim(path, spec) {
-		// Lody repaired or replaced the executable in place: preserve the repaired binary
-		// and clean up only our stale backup and sidecar metadata.
-		if err := os.Remove(spec.Real); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return "", err
+	if !os.SameFile(current, original) {
+		matches, err := nativeEntryMatchesShim(path, spec)
+		if err != nil {
+			return "", fmt.Errorf("verify launcher %s: %w", path, err)
 		}
-		return "removed stale launcher metadata (kept repaired binary)", os.Remove(sidecar)
+		if !matches {
+			// Lody repaired or replaced the executable in place: preserve the repaired binary
+			// and clean up only our stale backup and sidecar metadata.
+			if err := os.Remove(spec.Real); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return "", err
+			}
+			return "removed stale launcher metadata (kept repaired binary)", os.Remove(sidecar)
+		}
 	}
 	if os.SameFile(current, original) {
 		// Renaming hard links to the same inode can leave both paths intact.

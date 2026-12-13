@@ -194,6 +194,8 @@ func run(args []string) int {
 			err = fmt.Errorf("unexpected number of positional arguments")
 		case cmd == "hook" && !setFlag(flags, "source"):
 			err = fmt.Errorf("the following arguments are required: --source")
+		case (cmd == "install" || cmd == "uninstall") && setFlag(flags, "only") && len(commaList(only)) == 0:
+			err = fmt.Errorf("--only requires at least one target")
 		case cmd == "notify" && !includes([]string{"on", "off"}, positional[0]):
 			err = fmt.Errorf("notify state must be on or off")
 		case cmd == "native":

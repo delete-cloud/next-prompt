@@ -301,6 +301,152 @@ func replayEligible(pair reportPair, scope string, accepted map[string]bool) boo
 	return !accepted[str(pair.stop["stop_id"])]
 }
 
+func normalizeProviderTS(raw any) float64 {
+	ts := number(raw, 0)
+	if ts > 1e11 {
+		ts /= 1000
+	}
+	return ts
+}
+
+// validateReplayMessages ensures provider history (e.g. Recall) cannot leak the follow-up prompt
+// being predicted into replay context. When timestamps lack sub-second precision or do not align
+// with the current stop boundary, it trims to the current turn or falls back to local events (nil).
+func validateReplayMessages(messages []record, stop record, history []record, nextPromptRec record) []record {
+	if len(messages) == 0 {
+		return nil
+	}
+	stopTS := number(stop["ts"], 0)
+	nextTS := number(nextPromptRec["ts"], 0)
+	nextClean := cleanPrompt(clip(str(nextPromptRec["prompt"]), 3000, 1000))
+	nextFull := comparablePrompt(nextClean)
+	nextKey := runePrefix(nextFull, 60)
+
+	sid := str(stop["sid"])
+	var lastPrompt string
+	var lastPromptTS float64
+	for _, e := range history {
+		if str(e["sid"]) != sid || number(e["ts"], 0) > stopTS {
+			continue
+		}
+		if e["kind"] == "prompt" {
+			lastPrompt = cleanPrompt(str(e["prompt"]))
+			lastPromptTS = number(e["ts"], 0)
+		}
+	}
+	lastClean := cleanPrompt(clip(lastPrompt, 3000, 1000))
+	lastFull := comparablePrompt(lastClean)
+	lastKey := runePrefix(lastFull, 60)
+	prefixCollides := nextKey != "" && nextKey == lastKey && nextClean != lastClean
+	coarseOverlap := nextTS > 0 && stopTS > 0 && nextTS-stopTS < 1.0
+
+	var filtered []record
+	for _, m := range messages {
+		ts := normalizeProviderTS(m["timestamp"])
+		if stopTS > 0 && ts > stopTS {
+			continue
+		}
+		if nextTS > 0 && m["role"] == "user" && ts > 0 && ts >= nextTS {
+			break
+		}
+		// Integer-second provider timestamps cannot distinguish a stop and follow-up within the same second.
+		if coarseOverlap && m["role"] == "user" && ts > 0 && ts == math.Trunc(ts) && ts >= math.Floor(stopTS) {
+			break
+		}
+		filtered = append(filtered, m)
+	}
+	if len(filtered) == 0 {
+		return nil
+	}
+	if lastKey != "" {
+		matched := -1
+		for i := len(filtered) - 1; i >= 0; i-- {
+			if filtered[i]["role"] != "user" {
+				continue
+			}
+			cClean := cleanPrompt(clip(str(filtered[i]["content"]), 3000, 1000))
+			cFull := comparablePrompt(cClean)
+			cKey := runePrefix(cFull, 60)
+			if cKey != lastKey {
+				continue
+			}
+			// If the follow-up collides with lastPrompt's 60-rune comparable key (either via a
+			// shared prefix or symbol-stripped equality such as "Use C" vs "Use C++"), require
+			// exact symbol-preserving equality so the follow-up cannot be mistaken for lastPrompt.
+			if prefixCollides && cClean != lastClean {
+				continue
+			}
+			matched = i
+			break
+		}
+		if matched >= 0 {
+			// Only truncate at matched if it is the trailing user turn or every later user turn
+			// occurred at/after the current turn's timestamp (so lagged Recall with an earlier
+			// repeated short prompt like "继续" does not erase valid intermediate turns).
+			canTruncate := true
+			for i := matched + 1; i < len(filtered); i++ {
+				if filtered[i]["role"] != "user" {
+					continue
+				}
+				ts := normalizeProviderTS(filtered[i]["timestamp"])
+				if lastPromptTS > 0 && ts > 0 && ts < math.Floor(lastPromptTS) {
+					canTruncate = false
+					break
+				}
+			}
+			if canTruncate {
+				return filtered[:matched+1]
+			}
+		}
+		// Current turn not found in provider history: reject if any provider user turn appears
+		// newer than the local turn or matches the ground-truth follow-up prompt.
+		for _, m := range filtered {
+			if m["role"] != "user" {
+				continue
+			}
+			ts := normalizeProviderTS(m["timestamp"])
+			if lastPromptTS > 0 && ts > lastPromptTS {
+				return nil
+			}
+			cClean := cleanPrompt(clip(str(m["content"]), 3000, 1000))
+			cFull := comparablePrompt(cClean)
+			cKey := runePrefix(cFull, 60)
+			if nextClean != "" && nextClean != lastClean && cClean == nextClean {
+				return nil
+			}
+			if nextFull != "" && nextFull != lastFull && cFull == nextFull {
+				return nil
+			}
+			if nextKey != "" && cKey == nextKey && (nextKey != lastKey || (prefixCollides && cClean != lastClean)) {
+				return nil
+			}
+		}
+		return filtered
+	}
+	// Without a local comparable lastPrompt anchor, refuse coarse-boundary overlap, user turns
+	// newer than any recorded local prompt, or any retained provider user turn matching the follow-up.
+	if coarseOverlap {
+		return nil
+	}
+	for _, m := range filtered {
+		if m["role"] != "user" {
+			continue
+		}
+		ts := normalizeProviderTS(m["timestamp"])
+		if lastPromptTS > 0 && ts > lastPromptTS {
+			return nil
+		}
+		cClean := cleanPrompt(clip(str(m["content"]), 3000, 1000))
+		if cClean == "" {
+			continue
+		}
+		if (nextClean != "" && cClean == nextClean) || (nextKey != "" && runePrefix(comparablePrompt(cClean), 60) == nextKey) {
+			return nil
+		}
+	}
+	return filtered
+}
+
 func (a app) runReplay(events []record, cfg configuration, pairs []reportPair, models []string, run, scope string, limit int, ignored map[string]bool) ([]replayTurn, error) {
 	accepted := acceptedStopIDs(events)
 	var eligible []reportPair
@@ -318,17 +464,35 @@ func (a app) runReplay(events []record, cfg configuration, pairs []reportPair, m
 	ctx := context.Background()
 	seed := a.styleSeed()
 	pins := make(map[string]prefixPin)
+	stopPos := make(map[string]int, len(events))
+	for idx, e := range events {
+		if e["kind"] == "stop" {
+			if sid := str(e["stop_id"]); sid != "" {
+				stopPos[sid] = idx
+			}
+		}
+	}
 	for _, pair := range todo {
 		stop := pair.stop
+		id, source, sid := str(stop["stop_id"]), str(stop["source"]), str(stop["sid"])
 		when := number(stop["ts"], 0)
+		limitIdx, hasStopPos := stopPos[id]
 		var history []record
-		for _, e := range events {
+		for idx, e := range events {
+			if hasStopPos && idx > limitIdx {
+				break
+			}
 			if number(e["ts"], 0) <= when {
 				history = append(history, e)
 			}
 		}
-		id, source, sid := str(stop["stop_id"]), str(stop["source"]), str(stop["sid"])
 		reader, messages := a.sessionHistory(ctx, cfg, source, sid, &when, nil)
+		if len(messages) > 0 {
+			messages = validateReplayMessages(messages, stop, history, pair.prompt)
+			if len(messages) == 0 {
+				reader = "hook"
+			}
+		}
 		pin := pins[sid]
 		ctxParts := buildContextPartsWithPin(stop, nil, history, messages, seed, "", ignored, &pin)
 		ctxChars := utf8.RuneCountInString(ctxParts.Combined())

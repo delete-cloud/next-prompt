@@ -103,32 +103,110 @@ func (a app) materializeRuntimeLocked(exe string) error {
 	return a.materializeRuntimeFor(exe, runtime.GOOS)
 }
 
+type runtimeAsset struct {
+	name string
+	data []byte
+	mode os.FileMode
+}
+
+func (a app) readRuntimeManifest() (*runtimeManifest, error) {
+	root := a.path("runtime")
+	info, err := os.Lstat(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("runtime asset directory %s is not a directory", root)
+	}
+	manifestPath := filepath.Join(root, runtimeManifestName)
+	manifestInfo, err := os.Lstat(manifestPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !manifestInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("runtime manifest %s is not a regular file", manifestPath)
+	}
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return nil, err
+	}
+	var manifest runtimeManifest
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		return nil, fmt.Errorf("runtime manifest %s: %w", manifestPath, err)
+	}
+	return &manifest, nil
+}
+
+func (a app) checkRuntimeAssetWritable(name string, data []byte, existing *runtimeManifest) error {
+	relative := "runtime/" + name
+	dir := a.data
+	for _, component := range strings.Split(path.Dir(relative), "/") {
+		dir = filepath.Join(dir, component)
+		info, err := os.Lstat(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("runtime asset directory %s is not a directory", dir)
+		}
+	}
+	target := a.path(filepath.FromSlash(relative))
+	info, err := os.Lstat(target)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("runtime asset %s is not a regular file", target)
+	}
+	current, err := os.ReadFile(target)
+	if err != nil {
+		return err
+	}
+	if bytes.Equal(current, data) {
+		return nil
+	}
+	if existing != nil {
+		if expectedHash, ok := existing.Files[name]; ok && sha256Hex(current) == expectedHash {
+			return nil
+		}
+	}
+	return fmt.Errorf("runtime asset %s was modified locally or is unmanaged; move or remove it before reinstalling", target)
+}
+
 func (a app) materializeRuntimeFor(exe, goos string) error {
 	if err := os.MkdirAll(a.data, 0700); err != nil {
 		return err
 	}
-	manifest := runtimeManifest{Files: make(map[string]string)}
-	writeTracked := func(name string, data []byte, mode os.FileMode) error {
-		if err := a.writeRuntimeFile(name, data, mode); err != nil {
-			return err
-		}
-		manifest.Files[name] = sha256Hex(data)
-		return nil
+	existing, err := a.readRuntimeManifest()
+	if err != nil {
+		return err
+	}
+	var planned []runtimeAsset
+	add := func(name string, data []byte, mode os.FileMode) {
+		planned = append(planned, runtimeAsset{name: name, data: data, mode: mode})
 	}
 	platform := lodyPlatform(goos, runtime.GOARCH)
 	if goos == "windows" {
 		for _, launcher := range windowsRuntimeLaunchersFor(platform) {
-			if err := writeTracked("launchers/"+launcher.name, windowsLauncher(exe, launcher.command), 0755); err != nil {
-				return err
-			}
+			add("launchers/"+launcher.name, windowsLauncher(exe, launcher.command), 0755)
 		}
 	} else {
 		bin := "bin=\"${NEXT_PROMPT_BIN:-}\"\n[ -n \"$bin\" ] || bin=" + shellQuote(exe) + "\n"
 		for _, launcher := range unixRuntimeLaunchers(platform) {
 			script := "#!/bin/sh\n# next-prompt: " + launcher.comment + "\n" + bin + launcher.body
-			if err := writeTracked("launchers/"+launcher.name, []byte(script), 0755); err != nil {
-				return err
-			}
+			add("launchers/"+launcher.name, []byte(script), 0755)
 		}
 	}
 	for _, asset := range []struct {
@@ -146,16 +224,27 @@ func (a app) materializeRuntimeFor(exe, goos string) error {
 			if err != nil {
 				return err
 			}
-			return writeTracked(name, data, 0644)
+			add(name, data, 0644)
+			return nil
 		})
 		if err != nil {
 			return err
 		}
 	}
 	if goos != "windows" {
-		if err := writeTracked("bin/t3-np", assets.T3LauncherScript, 0755); err != nil {
+		add("bin/t3-np", assets.T3LauncherScript, 0755)
+	}
+	for _, asset := range planned {
+		if err := a.checkRuntimeAssetWritable(asset.name, asset.data, existing); err != nil {
 			return err
 		}
+	}
+	manifest := runtimeManifest{Files: make(map[string]string, len(planned))}
+	for _, asset := range planned {
+		if err := a.writeRuntimeFile(asset.name, asset.data, asset.mode); err != nil {
+			return err
+		}
+		manifest.Files[asset.name] = sha256Hex(asset.data)
 	}
 	encoded, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {

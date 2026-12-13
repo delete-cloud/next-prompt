@@ -15,6 +15,7 @@ type claudeTurn struct {
 	prompt, sid, uuid, loggedSID string
 	started                      float64
 	cancelled                    bool
+	oversized                    bool
 }
 
 type claudeShim struct {
@@ -29,6 +30,7 @@ type claudeShim struct {
 	latest, nativeTurn  *claudeTurn
 	nativeStop          record
 	inject, boundary    bool
+	onOutputErr         func(error)
 	ctx                 context.Context
 	cancel              context.CancelFunc
 	workers             sync.WaitGroup
@@ -55,6 +57,10 @@ func newClaudeShim(a app, sid string, out io.Writer, host record) *claudeShim {
 // currentPolicy is the claude-np policy, re-read only when config.json changes. A switch to respect
 // cancels in-flight predictions and a switch to shadow cancels override ones.
 func (s *claudeShim) currentPolicy() nativePolicy {
+	if s.app.paused() {
+		s.predictors.settle(nativeRespect)
+		return nativeRespect
+	}
 	policy, _ := resolveNativePolicy(s.policy.config(s.app), entryClaudeShim, "claude", nil)
 	s.predictors.settle(policy)
 	return policy
@@ -73,7 +79,7 @@ func (s *claudeShim) base(sid string) record {
 }
 
 func (s *claudeShim) start(turn *claudeTurn, sid string) {
-	if sid == "" || turn.loggedSID == sid {
+	if sid == "" || turn.loggedSID == sid || turn.oversized {
 		return
 	}
 	rec := s.base(sid)
@@ -87,6 +93,33 @@ func (s *claudeShim) start(turn *claudeTurn, sid string) {
 }
 
 func (s *claudeShim) readInput(line []byte) {
+	if len(line) > acpMaxInspectBytes {
+		meta := inspectOversizedJSON(line)
+		s.state.Lock()
+		defer s.state.Unlock()
+		switch {
+		case !meta.valid || meta.msgType == "" || meta.msgType == "user":
+			if s.latest != nil {
+				s.latest.cancelled = true
+			}
+			turn := &claudeTurn{sid: meta.sessionID, uuid: meta.uuid, cancelled: true, oversized: true}
+			if meta.valid && meta.msgType == "user" {
+				// Enqueue a non-logging placeholder so a subsequent normal turn cannot be consumed
+				// when this oversized turn's result arrives before or without matching UUIDs.
+				s.pending = append(s.pending, turn)
+			}
+			s.latest = turn
+			s.nativeStop, s.nativeTurn = nil, nil
+		case meta.msgType == "control_request" && (meta.requestSubtype == "" || meta.requestSubtype == "interrupt"):
+			for _, turn := range s.pending {
+				turn.cancelled = true
+			}
+			if s.latest != nil {
+				s.latest.cancelled = true
+			}
+		}
+		return
+	}
 	msg := decodeACP(line)
 	switch msg["type"] {
 	case "user":
@@ -141,6 +174,9 @@ func (s *claudeShim) finishTurn(msg record, policy nativePolicy) (*claudeTurn, r
 		s.pending[i] = nil
 	}
 	s.pending = s.pending[index+1:]
+	if turn.oversized {
+		return nil, nil
+	}
 	sid := stringOr(msg["session_id"], stringOr(s.sid, turn.sid))
 	if sid == "" {
 		return nil, nil
@@ -186,6 +222,32 @@ func (s *claudeShim) recordNative(msg record, policy nativePolicy) bool {
 }
 
 func (s *claudeShim) writeOutput(line []byte) error {
+	if len(line) > acpMaxInspectBytes {
+		meta := inspectOversizedJSON(line)
+		s.outMu.Lock()
+		defer s.outMu.Unlock()
+		if !meta.valid || meta.msgType == "" || meta.msgType == "result" {
+			s.state.Lock()
+			s.nativeStop, s.nativeTurn = nil, nil
+			s.assistant = ""
+			if meta.valid && meta.msgType == "result" && len(s.pending) > 0 {
+				index := 0
+				for i, turn := range s.pending {
+					for _, id := range meta.userMessageUUIDs {
+						if turn.uuid != "" && turn.uuid == id {
+							index = i
+						}
+					}
+				}
+				for i := 0; i <= index; i++ {
+					s.pending[i] = nil
+				}
+				s.pending = s.pending[index+1:]
+			}
+			s.state.Unlock()
+		}
+		return s.write(line)
+	}
 	msg := decodeACP(line)
 	var policy nativePolicy
 	switch msg["type"] {
@@ -317,6 +379,12 @@ func (s *claudeShim) deliver(turn *claudeTurn, sid, text string) (bool, error) {
 		return false, errStaleDelivery
 	}
 	err = s.write(data)
+	if err != nil {
+		s.inject, s.boundary = false, false
+		if s.onOutputErr != nil {
+			s.onOutputErr(err)
+		}
+	}
 	return err == nil, err
 }
 

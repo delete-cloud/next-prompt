@@ -192,6 +192,10 @@ func modelTimeout(parent context.Context, fallback time.Duration, remainingModel
 }
 
 func askModel(parent context.Context, model string, cfg configuration, request llm.Request, timeout time.Duration, attempts int) (llm.Response, error) {
+	return askModelAbort(parent, model, cfg, request, timeout, attempts, nil)
+}
+
+func askModelAbort(parent context.Context, model string, cfg configuration, request llm.Request, timeout time.Duration, attempts int, shouldAbort func() bool) (llm.Response, error) {
 	target, err := configuredTarget(model, cfg)
 	var result llm.Response
 	if err != nil {
@@ -199,6 +203,9 @@ func askModel(parent context.Context, model string, cfg configuration, request l
 	}
 	target.ConnectTimeout = min(5*time.Second, timeout)
 	for attempt := 0; attempt < attempts; attempt++ {
+		if shouldAbort != nil && shouldAbort() {
+			return result, errPolicySuppressed
+		}
 		if err = parent.Err(); err != nil {
 			break
 		}
@@ -225,11 +232,18 @@ func predict(parent context.Context, user, assistant string, models []string, cf
 }
 
 func predictWithCache(parent context.Context, parts contextParts, cacheKey, assistant string, models []string, cfg configuration, timeout time.Duration, attempts int) record {
+	return predictWithCacheAbort(parent, parts, cacheKey, assistant, models, cfg, timeout, attempts, nil)
+}
+
+func predictWithCacheAbort(parent context.Context, parts contextParts, cacheKey, assistant string, models []string, cfg configuration, timeout time.Duration, attempts int, shouldAbort func() bool) record {
 	if len(models) == 0 {
 		return record{"text": nil, "filter": "no_model"}
 	}
 	var failures []string
 	for i, model := range models {
+		if shouldAbort != nil && shouldAbort() {
+			return record{"text": nil, "filter": "policy_suppressed"}
+		}
 		if err := parent.Err(); err != nil {
 			failures = append(failures, fmt.Sprintf("%s: %s", model, err))
 			break
@@ -240,14 +254,17 @@ func predictWithCache(parent context.Context, parts contextParts, cacheKey, assi
 			break
 		}
 		start := time.Now()
-		result, err := askModel(parent, model, cfg, llm.Request{
+		result, err := askModelAbort(parent, model, cfg, llm.Request{
 			System:      systemPrompt,
 			CacheBlocks: parts.CacheBlocks,
 			CachePrefix: parts.CachePrefix,
 			User:        parts.Dynamic,
 			CacheKey:    cacheKey,
 			MaxTokens:   1024,
-		}, budget, attempts)
+		}, budget, attempts, shouldAbort)
+		if errors.Is(err, errPolicySuppressed) {
+			return record{"text": nil, "filter": "policy_suppressed"}
+		}
 		if err != nil {
 			failures = append(failures, fmt.Sprintf("%s: %s", model, runePrefix(err.Error(), 200)))
 			continue

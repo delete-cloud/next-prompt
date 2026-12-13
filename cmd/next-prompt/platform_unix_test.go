@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -109,7 +110,7 @@ func TestStdioProxyExitsBoundedlyOnHostDisconnect(t *testing.T) {
 	}
 	var calls int
 	start := time.Now()
-	code := runStdioProxy("test-proxy", []string{script}, func([]byte) {}, func(line []byte) error {
+	code := runStdioProxy("test-proxy", []string{"/bin/sh", script}, func([]byte) {}, func(line []byte) error {
 		calls++
 		if calls >= 2 {
 			return syscall.EPIPE
@@ -133,7 +134,7 @@ func TestStdioProxyKillsChildIgnoringSIGTERM(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	code := runStdioProxy("test-proxy", []string{script}, func([]byte) {}, func([]byte) error {
+	code := runStdioProxy("test-proxy", []string{"/bin/sh", script}, func([]byte) {}, func([]byte) error {
 		return syscall.EPIPE
 	}, func() {}, func() {})
 	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
@@ -315,7 +316,22 @@ func TestMaterializeRuntime(t *testing.T) {
 		t.Fatal(err)
 	}
 	patch := filepath.Join(runtimeDir, "t3-adapter/patch.mjs")
-	if err := os.WriteFile(patch, []byte("obsolete patch"), 0644); err != nil {
+	stalePatch := []byte("obsolete patch")
+	if err := os.WriteFile(patch, stalePatch, 0644); err != nil {
+		t.Fatal(err)
+	}
+	// Record the stale hash in the previous manifest so materialization treats it as a managed older asset.
+	manifestPath := filepath.Join(runtimeDir, runtimeManifestName)
+	var manifest runtimeManifest
+	if err := json.Unmarshal(mustReadRuntimeFile(t, manifestPath), &manifest); err != nil {
+		t.Fatal(err)
+	}
+	manifest.Files["t3-adapter/patch.mjs"] = sha256Hex(stalePatch)
+	updatedManifest, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(manifestPath, append(updatedManifest, '\n'), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.materializeRuntime(exe); err != nil {
