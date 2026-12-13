@@ -453,7 +453,7 @@ func TestACPCustomLookupIgnoresOwnAliasesAndReturns126(t *testing.T) {
 	}
 }
 func TestLodyRegistryCandidateTable(t *testing.T) {
-	expected := strings.Fields("amp-acp autohand cortex-code corust-agent crow-cli harn kimchi kiro muse-code opencode-v2 poolside vtcode")
+	expected := strings.Fields("amp-acp autohand cortex-code corust-agent crow-cli gitlab-duo harn kimchi kiro muse-code opencode-v2 poolside vtcode")
 	if len(lodyRegistryCommand) != len(expected) {
 		t.Fatalf("invalid command table size: %d", len(lodyRegistryCommand))
 	}
@@ -467,6 +467,7 @@ func TestLodyRegistryCandidateTable(t *testing.T) {
 		decoys       []string
 	}{
 		{"poolside", "pool-darwin-arm64", []string{"pool-helper", "bin/pool", "libpool.dylib", "pool-darwin-arm64.next-prompt-orig", "pool-darwin-arm64.next-prompt.tmp"}},
+		{"gitlab-duo", "duo-darwin-arm64", []string{"duo-helper", "gitlab-duo-helper", "bin/duo", "libduo.dylib", "duo-darwin-arm64.next-prompt-orig", "duo-darwin-arm64.next-prompt.tmp"}},
 		{"cortex-code", "coco-1.0.73+180-darwin-arm64/cortex", []string{"cortex", "coco-1.0.73+180-darwin-arm64/cortex-helper", "coco-1.0.73+180-darwin-arm64/bin/cortex"}},
 		{"kiro", "kirocli/bin/kiro-cli", []string{"kiro", "kirocli/bin/kiro-cli-chat"}},
 		{"kimchi", "bin/kimchi", []string{"kimchi", "bin/kimchi-helper"}},

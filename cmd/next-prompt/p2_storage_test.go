@@ -15,6 +15,7 @@ import (
 )
 
 func TestIgnoreFreshInstallNoSelfDeadlock(t *testing.T) {
+	isolateAmbientEnv(t)
 	a := app{home: t.TempDir(), data: t.TempDir()}
 	if err := a.ensureDirs(); err != nil {
 		t.Fatal(err)
@@ -65,6 +66,7 @@ func appendPaddingOverTail(t *testing.T, a app, startTS float64) {
 }
 
 func TestIgnoreReconcilesLegacyAndInterruptedWritesBeyond4MBTail(t *testing.T) {
+	isolateAmbientEnv(t)
 	now := timestamp(time.Now())
 
 	t.Run("pre-upgrade ignore beyond 4MB tail is bootstrapped and honored", func(t *testing.T) {
@@ -236,6 +238,7 @@ func TestIgnoreReconcilesLegacyAndInterruptedWritesBeyond4MBTail(t *testing.T) {
 }
 
 func TestPruneInPlaceSameInodeBackupAndOffsetReset(t *testing.T) {
+	isolateAmbientEnv(t)
 	a := app{home: t.TempDir(), data: t.TempDir()}
 	if err := a.ensureDirs(); err != nil {
 		t.Fatal(err)
@@ -406,6 +409,7 @@ func TestEvalJSONLSplitAndUnionOrdering(t *testing.T) {
 }
 
 func TestPruneRejectsNonFiniteDaysAndMalformedLines(t *testing.T) {
+	isolateAmbientEnv(t)
 	now := timestamp(time.Now())
 	oldTS := now - 120*86400
 
@@ -567,6 +571,7 @@ func TestIgnoredCorruptAndFutureVersionResilience(t *testing.T) {
 }
 
 func TestIgnoredConcurrentReadAndAtomicRewrite(t *testing.T) {
+	isolateAmbientEnv(t)
 	a := app{home: t.TempDir(), data: t.TempDir()}
 	if err := a.ensureDirs(); err != nil {
 		t.Fatal(err)

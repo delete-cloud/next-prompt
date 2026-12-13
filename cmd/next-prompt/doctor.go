@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -49,6 +50,13 @@ func (a app) doctor(days float64, runProbe bool) (int, error) {
 			hardErrors = append(hardErrors, fmt.Sprintf("paseo plugin %s (%s)", paseo.label, paseo.display))
 		case strings.HasPrefix(paseo.label, "disabled"):
 			warnings = append(warnings, fmt.Sprintf("paseo plugin %s (%s)", paseo.label, paseo.display))
+		case paseo.label == "configured":
+			legacyPath, err := a.paseoLegacyPluginPath()
+			if err != nil {
+				hardErrors = append(hardErrors, fmt.Sprintf("paseo config invalid: %v", err))
+			} else if legacyPath != "" {
+				warnings = append(warnings, fmt.Sprintf("paseo plugin points to legacy path %s instead of managed %s (run 'next-prompt install --only paseo')", legacyPath, a.paseoManagedPluginPath()))
+			}
 		}
 	}
 
@@ -230,4 +238,30 @@ func (a app) claudeHookCompat(seen map[string]bool) bool {
 		}
 	}
 	return false
+}
+
+// paseoLegacyPluginPath returns the configured directory path when ~/.paseo/config.json points
+// plugins.next-prompt at an existing directory outside <data>/runtime/paseo-plugin.
+func (a app) paseoLegacyPluginPath() (string, error) {
+	paseoPath := a.paseoConfigPath()
+	data, err := os.ReadFile(paseoPath)
+	if err != nil {
+		return "", err
+	}
+	_, plugins, err := decodePaseoConfig(paseoPath, data)
+	if err != nil {
+		return "", err
+	}
+	entry := object(plugins["next-prompt"])
+	if entry == nil || str(entry["source"]) != "directory" {
+		return "", nil
+	}
+	pluginDir := str(entry["path"])
+	if pluginDir == "" || !exists(pluginDir) {
+		return "", nil
+	}
+	if sameResolvedPath(pluginDir, a.paseoManagedPluginPath()) {
+		return "", nil
+	}
+	return pluginDir, nil
 }

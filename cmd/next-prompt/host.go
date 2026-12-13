@@ -12,12 +12,12 @@ import (
 )
 
 var (
-	hostEnvValues = strings.Fields("LODY_SESSION_ID LODY_PARENT_SESSION_ID LODY_WORKSPACE_SESSION_ID PASEO_TERMINAL_ID CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_CHILD_SESSION CLAUDE_CODE_SESSION_ATTENDED GROK_SESSION_ID TERM_PROGRAM")
-	hostEnvNames  = strings.Fields("T3 CONFER DEVIN CODEX AGY ANTIGRAVITY PASEO LODY")
+	hostEnvValues = strings.Fields("LODY_SESSION_ID LODY_PARENT_SESSION_ID LODY_WORKSPACE_SESSION_ID PASEO_TERMINAL_ID HERDR_ENV HERDR_PANE_ID HC_TERMINAL_ID CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_CHILD_SESSION CLAUDE_CODE_SESSION_ATTENDED GROK_SESSION_ID TERM_PROGRAM")
+	hostEnvNames  = strings.Fields("T3 CONFER DEVIN CODEX AGY ANTIGRAVITY PASEO LODY HERDR")
 	harnessBins   = strings.Fields("claude codex devin grok agy gemini")
 	hosts         = [][2]string{
 		{"confer", "confer"},
-		{"t3code", "t3 code"}, {"lody", "lody"}, {"paseo", "paseo"},
+		{"t3code", "t3 code"}, {"lody", "lody"}, {"paseo", "paseo"}, {"herdr", "herdr-core"}, {"herdr", "herdr"},
 		{"vscode", "code helper"}, {"vscode", "visual studio code"}, {"antigravity", "antigravity.app"},
 		{"ghostty", "ghostty"}, {"warp", "warp"}, {"tmux", "tmux"}, {"terminal", "terminal.app"}, {"iterm", "iterm"},
 	}
@@ -72,6 +72,33 @@ func hostFromChain(chain []string) string {
 	return ""
 }
 
+func hasHerdrEnv(values map[string]string) bool {
+	return values["HERDR_ENV"] != "" || values["HERDR_PANE_ID"] != "" || values["HC_TERMINAL_ID"] != "" ||
+		strings.EqualFold(values["TERM_PROGRAM"], "herdr")
+}
+
+func isOuterTerminalHost(host string) bool {
+	switch host {
+	case "ghostty", "warp", "tmux", "terminal", "iterm":
+		return true
+	default:
+		return false
+	}
+}
+
+func hostFromEnv(values map[string]string) string {
+	switch {
+	case hasHerdrEnv(values):
+		return "herdr"
+	case values["LODY_SESSION_ID"] != "" || values["LODY_WORKSPACE_SESSION_ID"] != "":
+		return "lody"
+	case values["PASEO_TERMINAL_ID"] != "":
+		return "paseo"
+	default:
+		return ""
+	}
+}
+
 // isOrchestrated reports whether host belongs to a non-interactive peer orchestrator (Confer).
 // Live hostInfo scans up to 12 ancestry levels on Unix via /bin/ps before truncating stored
 // chain to 8 entries / 40-char basenames; on Windows ancestry() is unavailable and orchestrated
@@ -102,7 +129,6 @@ func isOrchestrated(host record) bool {
 
 func hostInfo(source string) (string, record) {
 	chain := processAncestry()
-	host := hostFromChain(chain)
 	var harness string
 	for _, path := range chain {
 		path = strings.ToLower(path)
@@ -123,6 +149,12 @@ func hostInfo(source string) (string, record) {
 		if value := os.Getenv(name); value != "" {
 			values[name] = value
 		}
+	}
+	host := hostFromChain(chain)
+	if host == "" {
+		host = hostFromEnv(values)
+	} else if isOuterTerminalHost(host) && hasHerdrEnv(values) {
+		host = "herdr"
 	}
 	names := []string{}
 	for _, item := range os.Environ() {

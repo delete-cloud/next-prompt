@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -47,16 +48,70 @@ type Response struct {
 	StopReason string
 }
 
-var client = &http.Client{
-	Transport: &http.Transport{
-		Proxy:             http.ProxyFromEnvironment,
-		DialContext:       (&net.Dialer{KeepAlive: 30 * time.Second}).DialContext,
-		ForceAttemptHTTP2: true,
-		IdleConnTimeout:   90 * time.Second,
-	},
-	// A gateway may use a nonstandard authentication header. Keep it on
-	// the requested endpoint, and report redirects as non-2xx responses.
-	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+var (
+	clientMu       sync.RWMutex
+	client         = newHTTPClient(0)
+	timeoutClients = make(map[time.Duration]*http.Client)
+)
+
+func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+func newTransport(connectTimeout time.Duration) *http.Transport {
+	return &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   connectTimeout,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:   true,
+		MaxIdleConnsPerHost: 8,
+		IdleConnTimeout:     90 * time.Second,
+	}
+}
+
+func newHTTPClient(connectTimeout time.Duration) *http.Client {
+	return &http.Client{
+		Transport: newTransport(connectTimeout),
+		// A gateway may use a nonstandard authentication header. Keep it on
+		// the requested endpoint, and report redirects as non-2xx responses.
+		CheckRedirect: noRedirect,
+	}
+}
+
+func normalizeConnectTimeout(d time.Duration) time.Duration {
+	if d <= 0 {
+		return 0
+	}
+	if d >= time.Second {
+		return d.Truncate(100 * time.Millisecond)
+	}
+	if d >= 10*time.Millisecond {
+		return d.Truncate(10 * time.Millisecond)
+	}
+	return d
+}
+
+// clientFor returns a pooled *http.Client whose *http.Transport is reused across
+// calls with the same ConnectTimeout so TCP/TLS connections stay warm.
+func clientFor(connectTimeout time.Duration) *http.Client {
+	key := normalizeConnectTimeout(connectTimeout)
+	if key <= 0 {
+		return client
+	}
+	clientMu.RLock()
+	c := timeoutClients[key]
+	clientMu.RUnlock()
+	if c != nil {
+		return c
+	}
+	clientMu.Lock()
+	defer clientMu.Unlock()
+	if c = timeoutClients[key]; c != nil {
+		return c
+	}
+	c = newHTTPClient(key)
+	timeoutClients[key] = c
+	return c
 }
 
 // Call sends one non-streaming generation request under the caller's context.
@@ -166,15 +221,7 @@ func exchange(ctx context.Context, target Target, endpoint *url.URL, body map[st
 			req.Header.Set("Authorization", "Bearer "+target.APIKey)
 		}
 	}
-	requestClient := client
-	if target.ConnectTimeout > 0 {
-		transport := client.Transport.(*http.Transport).Clone()
-		transport.DialContext = (&net.Dialer{Timeout: target.ConnectTimeout}).DialContext
-		defer transport.CloseIdleConnections()
-		scoped := *client
-		scoped.Transport = transport
-		requestClient = &scoped
-	}
+	requestClient := clientFor(target.ConnectTimeout)
 	resp, err := requestClient.Do(req)
 	if err != nil {
 		return err
@@ -185,12 +232,15 @@ func exchange(ctx context.Context, target Target, endpoint *url.URL, body map[st
 		// Read one key length past the limit, so a key that starts before the
 		// cut is redacted whole instead of leaking the part before the cut.
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, int64(summaryLimit+len(target.APIKey)+1)))
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		message := errorSummary(string(raw), target.APIKey, summaryLimit)
 		return fmt.Errorf("llm %s HTTP %d: %s", target.Provider, resp.StatusCode, strings.TrimSpace(message))
 	}
 	if err := json.NewDecoder(resp.Body).Decode(reply); err != nil {
 		return fmt.Errorf("llm %s: decode response: %w", target.Provider, err)
 	}
+	// Drain trailing whitespace/newline so HTTP/1.1 keep-alive returns the connection to the pool.
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	return nil
 }
 

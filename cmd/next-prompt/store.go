@@ -472,7 +472,7 @@ func (a app) eventsAfter(anchor func(record) bool, tail int64) ([]record, error)
 }
 
 func (a app) loadConfig() (configuration, error) {
-	data, err := os.ReadFile(a.path("config.json"))
+	data, err := readFileShareDelete(a.path("config.json"))
 	if errors.Is(err, os.ErrNotExist) {
 		return make(configuration), nil
 	}
@@ -556,7 +556,7 @@ func (a app) mutateConfig(mutate func(configuration) error) error {
 	if err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), a.path("config.json"))
+	return replaceFile(f.Name(), a.path("config.json"))
 }
 
 func ignoredSessions(events []record) map[string]bool {

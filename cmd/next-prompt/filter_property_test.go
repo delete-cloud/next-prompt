@@ -62,6 +62,11 @@ func FuzzFilterReasonClosedSet(f *testing.F) {
 	f.Add("**bold**", "")
 	f.Add(strings.Repeat("长", 120), "")
 	f.Add(" 我去试试", "？")
+	f.Add("#714 装到 o6n 和 HK 吧", "")
+	f.Add("# Heading", "")
+	f.Add("我已经重新登录过了，还是连不上", "")
+	f.Add("我已完成修改", "")
+	f.Add("A", "选 A 还是 B？")
 	reasons := map[string]bool{"": true, "empty": true, "none": true, "meta": true, "formatting": true, "label": true,
 		"error_text": true, "too_long": true, "too_few_words": true, "multi_sentence": true, "question": true,
 		"evaluative": true, "agent_voice": true, "empty_wait": true, "self_action": true}

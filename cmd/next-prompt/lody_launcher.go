@@ -248,7 +248,7 @@ func wrapNativeLody(exe string, entry lodyEntry) (string, error) {
 	if err != nil || !os.SameFile(source, dest) {
 		err = errors.Join(fmt.Errorf("%s changed during launcher install", path), err)
 	} else {
-		err = os.Rename(staged, path)
+		err = replaceFile(staged, path)
 	}
 	if err != nil {
 		return "", errors.Join(err, os.Remove(sidecar), removeNewBackup())
@@ -297,7 +297,7 @@ func restoreNativeLody(path string, spec lodyLauncherSpec) (string, error) {
 		if err := os.Remove(spec.Real); err != nil {
 			return "", err
 		}
-	} else if err := os.Rename(spec.Real, path); err != nil {
+	} else if err := replaceFile(spec.Real, path); err != nil {
 		return "", err
 	}
 	return "original restored", os.Remove(sidecar)

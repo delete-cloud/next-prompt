@@ -49,6 +49,7 @@ func stubAncestry(t *testing.T, chain []string) {
 }
 
 func TestReportHandedShadowTakenAndNoneRate(t *testing.T) {
+	isolateAmbientEnv(t)
 	a := app{home: t.TempDir(), data: t.TempDir()}
 	if err := a.ensureDirs(); err != nil {
 		t.Fatal(err)
@@ -144,6 +145,7 @@ func TestReportHandedShadowTakenAndNoneRate(t *testing.T) {
 }
 
 func TestNotificationRecordsNotifiedOnHookPath(t *testing.T) {
+	isolateAmbientEnv(t)
 	if runtime.GOOS == "windows" {
 		t.Skip("desktop notification is a no-op on Windows")
 	}
@@ -261,6 +263,7 @@ func TestHostPriorityConferBeatsOuterHosts(t *testing.T) {
 }
 
 func TestHandleHookSkipsOrchestratedBeforeEnsureDirsAndLodySync(t *testing.T) {
+	isolateAmbientEnv(t)
 	stubAncestry(t, []string{"grok", "confer", "Lody Nightly Helper"})
 	t.Setenv("NEXT_PROMPT_SHIM", "")
 	t.Setenv("NP_SHADOW_SHIM", "")
@@ -289,6 +292,7 @@ func TestHandleHookSkipsOrchestratedBeforeEnsureDirsAndLodySync(t *testing.T) {
 }
 
 func TestShimsExecPassthroughWhenOrchestrated(t *testing.T) {
+	isolateAmbientEnv(t)
 	stubAncestry(t, []string{"claude", "confer", "Lody Nightly Helper"})
 	t.Setenv("NEXT_PROMPT_SHIM", "")
 	t.Setenv("NP_SHADOW_SHIM", "")
@@ -343,6 +347,7 @@ func TestShimsExecPassthroughWhenOrchestrated(t *testing.T) {
 }
 
 func TestAdapterCommandsSkipOrchestratedTurns(t *testing.T) {
+	isolateAmbientEnv(t)
 	for _, tc := range []struct {
 		name  string
 		chain []string
@@ -388,6 +393,7 @@ func TestAdapterCommandsSkipOrchestratedTurns(t *testing.T) {
 }
 
 func TestRetroactiveConferFilteringAndDelegatedTurnContract(t *testing.T) {
+	isolateAmbientEnv(t)
 	a := app{home: t.TempDir(), data: t.TempDir()}
 	if err := a.ensureDirs(); err != nil {
 		t.Fatal(err)

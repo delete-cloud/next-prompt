@@ -52,7 +52,14 @@ func cleanPrompt(s string) string {
 	return trim(s)
 }
 
-var machinePrompt = regexp.MustCompile(`^<[a-zA-Z_-]+[ >]|^\[(T3 Code: this message came through T3 Code's tools|Lody\] This message was sent by another)`)
+var (
+	machinePrompt    = regexp.MustCompile(`^<[a-zA-Z_-]+[ >]|^\[(T3 Code: this message came through T3 Code's tools|Lody\] This message was sent by another)|^The results returned by delegated work follow\.`)
+	interAgentPrompt = regexp.MustCompile(`^\[Lody\] This message was sent by another agent`)
+)
+
+func isInterAgentPrompt(raw string) bool {
+	return interAgentPrompt.MatchString(cleanPrompt(raw))
+}
 
 func promptClass(raw string) string {
 	clean := cleanPrompt(raw)
@@ -93,7 +100,10 @@ func cleanModelText(s string) string {
 var (
 	allowedSingle = strings.Fields("yes yeah yep yup y ok okay no nope continue go proceed push commit deploy merge stop retry check test run rebase ship lgtm next again undo")
 	evaluative    = regexp.MustCompile(`(?i)\b(thanks|thank you|looks good|sounds good|that works|that worked|that's all|nice|great|perfect|makes sense|awesome|excellent)\b|谢谢|感谢|太好了|完美|辛苦|厉害|明白了|懂了`)
-	agentVoice    = regexp.MustCompile(`(?i)^(let me|i'll|i've|i'm|i can|i would|i think|i notice|here's|here is|here are|that's|this is|this will|you can|you should|you could|sure,|of course|certainly)\b|^(让我|我来|我会|我将|我可以|我已|我先|我建议|你可以|您可以|你应该|当然|以下是|这是)`)
+	agentVoice    = regexp.MustCompile(`(?i)^(let me|i'll|i've|i'm|i can|i would|i think|i notice|here's|here is|here are|that's|this is|this will|you can|you should|you could|sure,|of course|certainly)\b|^(让我|我来|我会|我将|我可以|我已(?:经)?(?:(?:帮|为|替)[你您]|完成|修复|修好|修改|改好|更新|提交|推送|合并|创建|新建|添加|新增|补充|补齐|实现|重构|优化|调整|移除|删除|清理|回滚|发布|发版|部署|生成|写入|整理|处理|排查|解决|将)|我先|我建议|你可以|您可以|你应该|当然|以下是|这是)`)
+	mdHeading     = regexp.MustCompile(`^#+\s`)
+	optionReply   = regexp.MustCompile(`^(?:[1-9]|[A-Fa-f])[.)]?$`)
+	choiceCue     = regexp.MustCompile(`(?i)选项|方案\s*[A-Fa-f1-9]|option\s+[A-Fa-f1-9]|\b(?:choose|pick|select|prefer)\b`)
 	cjk           = regexp.MustCompile(`[\x{3400}-\x{9fff}\x{3040}-\x{30ff}\x{ac00}-\x{d7af}]`)
 	word          = regexp.MustCompile(`[A-Za-z0-9_][A-Za-z0-9_./'\-]*`)
 	label         = regexp.MustCompile(`^(suggestion|prediction|next|user|next message)` + pythonSpace + `*[:：]`)
@@ -111,6 +121,19 @@ func agentAsks(assistant string) bool {
 	lines := lineBreak.Split(trim(assistant), -1)
 	last := []rune(lines[len(lines)-1])
 	return asks.MatchString(string(last[max(0, len(last)-200):]))
+}
+
+func assistantOffersOptions(assistant string) bool {
+	if agentAsks(assistant) {
+		return true
+	}
+	r := []rune(trim(assistant))
+	tail := string(r[max(0, len(r)-600):])
+	return asks.MatchString(tail) || choiceCue.MatchString(tail)
+}
+
+func isOptionReply(t, assistant string) bool {
+	return optionReply.MatchString(trim(t)) && assistantOffersOptions(assistant)
 }
 
 func isSelfAction(t string) bool {
@@ -179,7 +202,7 @@ func filterReason(t, assistant string) string {
 		return "none"
 	case strings.ContainsRune("([（【", first) && strings.ContainsRune(")]）】", last):
 		return "meta"
-	case strings.Contains(t, "\n"), strings.Contains(t, "**"), hasPrefix(t, "#", "- ", "* "):
+	case strings.Contains(t, "\n"), strings.Contains(t, "**"), mdHeading.MatchString(t), hasPrefix(t, "- ", "* "):
 		return "formatting"
 	case label.MatchString(low):
 		return "label"
@@ -190,7 +213,7 @@ func filterReason(t, assistant string) string {
 	switch {
 	case utf8.RuneCountInString(t) > 100 || words*5+cjkCount*2 > 60:
 		return "too_long"
-	case cjkCount == 0 && words < 2 && !includes(allowedSingle, strings.Trim(low, ".!")) && !strings.HasPrefix(t, "/"):
+	case cjkCount == 0 && words < 2 && !includes(allowedSingle, strings.Trim(low, ".!")) && !strings.HasPrefix(t, "/") && !isOptionReply(t, assistant):
 		return "too_few_words"
 	case hasMultipleSentences(t):
 		return "multi_sentence"

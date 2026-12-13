@@ -419,7 +419,8 @@ func (a app) report(days float64, show int, all, grade bool) error {
 		alt     string
 	}
 	type comparison struct {
-		primary, alt reportStats
+		primary, alt    reportStats
+		exposed, shadow int
 	}
 	comparisons := make(map[comparisonKey]*comparison)
 	rows := make(map[string]*reportStats)
@@ -442,6 +443,8 @@ func (a app) report(days float64, show int, all, grade bool) error {
 		}
 		if typed && pair.primary != nil {
 			primaryLabel := reportModel(pair.primary)
+			primaryExposed := truthy(pair.primary["text"]) && str(pair.primary["filter"]) == "" &&
+				!truthy(pair.primary["stale"]) && predictionHanded(pair.primary)
 			for _, alt := range pair.alternatives {
 				key := comparisonKey{primary: primaryLabel, alt: reportModel(alt)}
 				cmp := comparisons[key]
@@ -451,6 +454,11 @@ func (a app) report(days float64, show int, all, grade bool) error {
 				}
 				cmp.primary.pairs++
 				cmp.alt.pairs++
+				if primaryExposed {
+					cmp.exposed++
+				} else {
+					cmp.shadow++
+				}
 				cmp.primary.tally(pair.primary, actual, judges[judgeID{id, str(pair.primary["text"])}], false, when, true)
 				cmp.alt.tally(alt, actual, judges[judgeID{id, str(alt["text"])}], false, when, true)
 			}
@@ -528,6 +536,10 @@ func (a app) report(days float64, show int, all, grade bool) error {
 		cmp := comparisons[key]
 		printComparison("\nmodel comparison, same turns and same context:",
 			[]string{key.primary + " (primary)", key.alt}, []reportStats{cmp.primary, cmp.alt})
+		if cmp.exposed > 0 {
+			fmt.Printf("  note: primary was delivered on %d/%d turns (exposed=%d, shadow=%d; Tab-accept exposure bias favors primary over hidden %s)\n",
+				cmp.exposed, cmp.primary.pairs, cmp.exposed, cmp.shadow, key.alt)
+		}
 	}
 	if show != 0 {
 		fmt.Printf("\nlatest %d pairs (pred → actual):\n", show)

@@ -264,6 +264,25 @@ func acpID(message record) string {
 	return string(raw)
 }
 
+// acpIDKey canonicalizes a short raw JSON "id" token using the exact same
+// Decode(UseNumber) + Marshal representation as acpID, without allocating oversized values.
+func acpIDKey(raw []byte) string {
+	if len(raw) == 0 || len(raw) > 256 {
+		return ""
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var value any
+	if dec.Decode(&value) != nil || len(bytes.TrimSpace(raw[dec.InputOffset():])) != 0 {
+		return ""
+	}
+	canonical, err := json.Marshal(value)
+	if err != nil {
+		return ""
+	}
+	return string(canonical)
+}
+
 // Called with mu held.
 func (s *acpProxy) session(id string) *acpSession {
 	if s.sessions[id] == nil {
@@ -276,6 +295,8 @@ var t3UserRequest = regexp.MustCompile(`(?s)<user_request>\n?(.*)\n?</user_reque
 
 type oversizedMeta struct {
 	valid            bool
+	hasID            bool
+	idKey            string
 	hasResultOrError bool
 	method           string
 	msgType          string
@@ -570,6 +591,14 @@ func inspectOversizedJSON(line []byte) oversizedMeta {
 		}
 		sc.pos++
 		switch key {
+		case "id":
+			sc.skipWS()
+			start := sc.pos
+			if !sc.skipValue(1) {
+				return oversizedMeta{}
+			}
+			meta.hasID = true
+			meta.idKey = acpIDKey(sc.data[start:sc.pos])
 		case "method", "type", "session_id", "uuid", "user_message_uuid":
 			sc.skipWS()
 			if sc.pos < len(sc.data) && sc.data[sc.pos] == '"' {
@@ -752,8 +781,58 @@ func (s *acpProxy) update(params record) {
 	}
 }
 
+func (s *acpProxy) resetSessionText(sid string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if sid != "" {
+		if sess := s.sessions[sid]; sess != nil {
+			sess.text.Reset()
+			sess.previous = ""
+		}
+		return
+	}
+	for _, sess := range s.sessions {
+		sess.text.Reset()
+		sess.previous = ""
+	}
+}
+
 // fromAgent inspects one agent line. rewritten replaces the line when non-nil; drop withholds it.
 func (s *acpProxy) fromAgent(line []byte) (rewritten []byte, drop bool) {
+	if len(line) > acpMaxInspectBytes {
+		meta := inspectOversizedJSON(line)
+		if !meta.valid {
+			return nil, false
+		}
+		if meta.method != "" {
+			switch meta.method {
+			case "session/update":
+				s.resetSessionText(meta.paramSessionID)
+			case acpSuggestionMethod:
+				if native := s.nativeState(); !meta.hasID && native && s.currentPolicy(native) == nativeOverride {
+					return nil, true
+				}
+			}
+			return nil, false
+		}
+		if !meta.hasID || meta.idKey == "" {
+			return nil, false
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		pending, known := s.pending[meta.idKey]
+		delete(s.pending, meta.idKey)
+		if meta.idKey == s.initID {
+			s.initID = ""
+		}
+		if known && pending.method == "session/prompt" {
+			if sess := s.sessions[pending.sid]; sess != nil && sess.generation == pending.generation {
+				sess.text.Reset()
+				sess.previous = ""
+			}
+		}
+		return nil, false
+	}
 	message := decodeACP(line)
 	if message == nil {
 		return nil, false

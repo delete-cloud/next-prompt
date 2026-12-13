@@ -617,3 +617,60 @@ func TestHTTP200ErrorPayloadAndEmptyEnvelope(t *testing.T) {
 		}
 	})
 }
+
+func TestCallReusesTCPConnectionWithConnectTimeout(t *testing.T) {
+	var addrs []string
+	// Pad response beyond json.Decoder's initial read buffer and include a trailing newline
+	// to ensure keep-alive reuse holds for realistic HTTP/1.1 JSON responses too.
+	padding := strings.Repeat(" ", 1024)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		addrs = append(addrs, r.RemoteAddr)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"model":"served","choices":[{"finish_reason":"stop","message":{"content":"ok"}}]}%s`+"\n", padding)
+	}))
+	defer srv.Close()
+
+	target := Target{
+		Provider:       "custom",
+		Model:          "m",
+		Protocol:       Chat,
+		BaseURL:        srv.URL,
+		APIKey:         "test-key",
+		ConnectTimeout: 5 * time.Second,
+	}
+	req := Request{System: "sys", User: "ask", MaxTokens: 32}
+
+	for i := 0; i < 3; i++ {
+		got, err := Call(context.Background(), target, req)
+		if err != nil || got.Text != "ok" {
+			t.Fatalf("Call #%d = (%+v, %v), want text ok", i+1, got, err)
+		}
+	}
+	if len(addrs) != 3 {
+		t.Fatalf("saw %d requests, want 3", len(addrs))
+	}
+	if addrs[0] == "" || addrs[0] != addrs[1] || addrs[1] != addrs[2] {
+		t.Fatalf("expected consecutive Call() requests with same ConnectTimeout to reuse TCP connection, got RemoteAddrs %v", addrs)
+	}
+
+	c1, c2 := clientFor(5*time.Second), clientFor(5*time.Second)
+	if c1 != c2 || c1.Transport != c2.Transport {
+		t.Fatalf("expected identical pooled *http.Client/*http.Transport for same ConnectTimeout")
+	}
+	tr, ok := c1.Transport.(*http.Transport)
+	if !ok || tr.MaxIdleConnsPerHost != 8 || tr.IdleConnTimeout != 90*time.Second {
+		t.Fatalf("unexpected pooled transport config: %+v", c1.Transport)
+	}
+
+	// Redirect blocking must remain intact on pooled timeout clients.
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, srv.URL+"/redirected", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+	redirTarget := target
+	redirTarget.BaseURL = redirSrv.URL
+	_, err := Call(context.Background(), redirTarget, req)
+	if err == nil || !strings.Contains(err.Error(), "HTTP 302") {
+		t.Fatalf("redirect with ConnectTimeout = %v, want HTTP 302 error (no redirect following)", err)
+	}
+}

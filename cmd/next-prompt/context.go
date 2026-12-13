@@ -485,16 +485,53 @@ func buildContextPartsWithIgnored(stop record, transcript []string, events, mess
 	return buildContextPartsWithPin(stop, transcript, events, messages, seed, git, ignored, nil)
 }
 
+func sameTurnPrompt(a, b string) bool {
+	if a == b {
+		return a != ""
+	}
+	ca, cb := comparablePrompt(a), comparablePrompt(b)
+	if ca == "" || cb == "" {
+		return false
+	}
+	return runePrefix(ca, 60) == runePrefix(cb, 60)
+}
+
+func mergeTranscriptTurns(turns []contextTurn, transcript []string) []contextTurn {
+	var fromTranscript []contextTurn
+	for _, raw := range transcript {
+		if p := cleanPrompt(clip(raw, 3000, 1000)); p != "" {
+			fromTranscript = append(fromTranscript, contextTurn{prompt: p})
+		}
+	}
+	if len(fromTranscript) <= len(turns) {
+		return turns
+	}
+	if len(turns) > 0 {
+		matched := false
+		for ti, li := len(fromTranscript)-1, len(turns)-1; ti >= 0 && li >= 0; ti, li = ti-1, li-1 {
+			if !sameTurnPrompt(fromTranscript[ti].prompt, turns[li].prompt) {
+				break
+			}
+			matched = true
+			if fromTranscript[ti].id == "" {
+				fromTranscript[ti].id = turns[li].id
+			}
+			if fromTranscript[ti].assistant == "" && turns[li].assistant != "" {
+				fromTranscript[ti].assistant = turns[li].assistant
+			}
+		}
+		if !matched && turns[len(turns)-1].prompt != "" {
+			fromTranscript = append(fromTranscript, turns[len(turns)-1])
+		}
+	}
+	return fromTranscript
+}
+
 func buildContextPartsWithPin(stop record, transcript []string, events, messages []record, seed []string, git string, ignored map[string]bool, pinOverride *prefixPin) contextParts {
 	turns, lastPrompt := historyTurns(stop, events)
 	prompts := promptsFromTurns(turns)
 	if len(prompts) < 2 && len(transcript) > 0 {
-		turns = nil
-		for _, raw := range transcript {
-			if p := cleanPrompt(clip(raw, 3000, 1000)); p != "" {
-				turns = append(turns, contextTurn{prompt: p})
-			}
-		}
+		turns = mergeTranscriptTurns(turns, transcript)
 	}
 	if len(messages) > 0 {
 		if recent := providerTurns(messages, lastPrompt); len(recent) > len(turns) {

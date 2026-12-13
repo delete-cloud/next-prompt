@@ -78,10 +78,17 @@ func replaceFile(src, dst string) error {
 	return err
 }
 
+// windowsLongPath normalizes absolute Windows paths at or above 248 bytes
+// with the Win32 extended-length prefix (\\?\ or \\?\UNC\) so direct
+// windows.CreateFile calls succeed beyond MAX_PATH.
+func windowsLongPath(path string) string {
+	return toWindowsLongPath(filepath.Clean(path))
+}
+
 // readFileShareDelete opens a file for reading with FILE_SHARE_DELETE and retries
 // briefly on transient Windows sharing/access errors during concurrent atomic renames.
 func readFileShareDelete(path string) ([]byte, error) {
-	namePtr, err := windows.UTF16PtrFromString(path)
+	namePtr, err := windows.UTF16PtrFromString(windowsLongPath(path))
 	if err != nil {
 		return nil, err
 	}
@@ -154,7 +161,7 @@ func createPrivateFileExclusive(path string) (*os.File, error) {
 		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
 		SecurityDescriptor: sd,
 	}
-	namePtr, err := windows.UTF16PtrFromString(path)
+	namePtr, err := windows.UTF16PtrFromString(windowsLongPath(path))
 	if err != nil {
 		return nil, err
 	}

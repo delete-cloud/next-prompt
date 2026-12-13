@@ -37,9 +37,10 @@ BINARY = {
     "cortex-code": ("coco-*/cortex", ["acp", "serve"]),
     "corust-agent": ("corust-agent-acp", []),
     "crow-cli": ("crow-cli", ["acp"]),
+    "gitlab-duo": ("duo-*-*", ["acp"]),
     "harn": ("harn", ["serve", "acp"]),
     "kimchi": ("bin/kimchi", ["--mode", "acp"]),
-    "kiro": ("kirocli/bin/kiro-cli", ["acp", "--agent-engine=v3"]),
+    "kiro": ("kirocli/bin/kiro-cli", ["acp"]),
     "muse-code": ("muse", ["acp"]),
     "opencode-v2": ("opencode", ["acp"]),
     "poolside": ("pool-*", ["acp"]),
@@ -59,7 +60,6 @@ NPX = {
     "github-copilot-cli": ("@github/copilot", ["--acp"]),
     "glm-acp-agent": ("glm-acp-agent", []),
     "kilo": ("@kilocode/cli", ["acp"]),
-    "minimax-code": ("@minimax-ai/code-acp", ["acp"]),
     "nova": ("@compass-ai/nova", ["acp"]),
     "qoder": ("@qoder-ai/qodercli", ["--acp"]),
     "qwen-code": ("@qwen-code/qwen-code", ["--acp", "--experimental-skills"]),
@@ -343,7 +343,7 @@ def verify_registry(probe):
         "kind_changed": {key: (expected[key], actual[key])
                          for key in sorted(expected.keys() & actual.keys()) if actual[key] != expected[key]},
     }
-    counts = {"binary": 12, "npx": 19, "uvx": 1, "local": 7}
+    counts = {"binary": 13, "npx": 18, "uvx": 1, "local": 7}
     assert (probe["registryCount"] == len(probe["agents"]) == 39 and probe["counts"] == counts
             and not any(diff.values())), f"expected 39 {counts}; got {probe['registryCount']} {probe['counts']}; {diff}"
 
@@ -438,7 +438,7 @@ def verify_package(agent, repo, sandbox):
 
 def run_matrix(repo, sandbox, probe, checks):
     agents = probe["agents"]
-    with checks.case(LODY, "registry is exactly 39 = 12 binary + 19 npx + 1 uvx + 7 local"):
+    with checks.case(LODY, "registry is exactly 39 = 13 binary + 18 npx + 1 uvx + 7 local"):
         verify_registry(probe)
     if checks.failures:
         return
@@ -455,7 +455,7 @@ def run_matrix(repo, sandbox, probe, checks):
         path = executable(Path(agent["command"]))
         originals[path] = file_identity(path)
         name = {"kiro": "kiro-cli-chat", "cortex-code": "cortex-helper",
-                "poolside": "pool-helper"}.get(agent_id, f"{agent_id}-helper")
+                "gitlab-duo": "duo-helper", "poolside": "pool-helper"}.get(agent_id, f"{agent_id}-helper")
         decoy = executable(path.with_name(name), "#!/bin/sh\nexit 91\n")
         decoys[decoy] = file_identity(decoy)
 
@@ -469,7 +469,7 @@ def run_matrix(repo, sandbox, probe, checks):
     initial_paths = set(binary_root.rglob("*"))
     with checks.case(EXEC, "install --only lody"):
         next_prompt(repo, sandbox, "install", "--only", "lody")
-    with checks.case(f"{LODY} {EXEC} {AGENT}", "install wraps exactly the 12 resolved commands and leaves every decoy intact"):
+    with checks.case(f"{LODY} {EXEC} {AGENT}", "install wraps exactly the 13 resolved commands and leaves every decoy intact"):
         touched = {path for path in binary_root.rglob("*") if path.is_file() and is_launcher(path)}
         missing = sorted(str(path.relative_to(binary_root)) for path in originals.keys() - touched)
         extra = sorted(str(path.relative_to(binary_root)) for path in touched - originals.keys())
@@ -489,7 +489,7 @@ def run_matrix(repo, sandbox, probe, checks):
     finally:
         with checks.case(EXEC, "uninstall --only lody"):
             next_prompt(repo, sandbox, "uninstall", "--only", "lody")
-        with checks.case(f"{EXEC} {AGENT}", "after uninstall all 12 original inodes/modes are present with zero next-prompt artifacts"):
+        with checks.case(f"{EXEC} {AGENT}", "after uninstall all 13 original inodes/modes are present with zero next-prompt artifacts"):
             changed = [path for path, identity in (originals | decoys).items()
                        if not path.is_file() or file_identity(path) != identity]
             paths = set(binary_root.rglob("*"))

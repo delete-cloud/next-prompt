@@ -2,6 +2,28 @@
 
 All notable changes to `next-prompt` are documented in this file.
 
+## [v0.1.8] - 2026-12-14
+
+### Highlights
+- **Lower prediction latency & cleaner prompt-cache pinning**:
+  - Pooled `http.Transport` instances by `ConnectTimeout` in `internal/llm/client.go` with TCP/TLS keep-alive reuse instead of cloning and closing idle connections per request (saving TCP+TLS handshakes on direct HTTPS providers in long-lived shims).
+  - Fixed `claude-np` Turn 1 → Turn 2 `prefix_anchor` flip (`context.go` only adopts transcript turns when strictly longer than local history while preserving local turn IDs; `claude_wire.go` stops rescanning `~/.claude/projects/*` once a session has 2+ completed turns).
+- **Windows durability, Devin hooks & cross-platform host detection**:
+  - `install` now targets `%APPDATA%\devin\config.json` on Windows (with legacy `~/.config/devin/config.json` fallback).
+  - Shortened install backup basenames (`<base>-<sha1[:8]>`) and added Win32 `\\?\` extended-length path normalization in `platform_windows.go`, plus `replaceFile` / `readFileShareDelete` retries on `config.json` and Lody launcher replacements.
+  - Added env-based host detection fallback in `host.go` for headless Linux Lody (`LODY_SESSION_ID` / `LODY_WORKSPACE_SESSION_ID`), Paseo (`PASEO_TERMINAL_ID`), and Herdr / `herdr-app` (`HERDR_ENV`, `HERDR_PANE_ID`, `HC_TERMINAL_ID`, `TERM_PROGRAM=herdr`).
+- **T3, ACP & Lody Nightly compatibility**:
+  - Added an async `'error'` listener on `spawn(...)` in `t3-adapter/hook.mjs` so missing notifier binaries cannot crash T3 Code, and trimmed Windows CRLF `\r` in `t3-adapter/patch.mjs` syntax diagnostics.
+  - Added `inspectOversizedJSON` handling to `acpProxy.fromAgent` so `>2 MB` agent responses cleanly retire `pending` entries without leaking.
+  - Added `gitlab-duo` (`duo-*-*`) to `lodyRegistryCommand` and updated `tests/lody_probe.mjs` + `tests/test_lody_registry.py` for Lody Nightly `0.122+`.
+- **Signal quality, filters & diagnostics**:
+  - Suppressed predictions after `[Lody] This message was sent by another agent...` inter-agent messages (`inter_agent`, 0 model calls) while classifying `The results returned by delegated work follow.` as `machine` without suppressing predictions.
+  - Refined `filter.go` to allow GitHub issue/PR refs (`#714 ...`), user status phrasing (`我已经重新登录过了...`), and option-prompted single-choice replies (`A`/`1`).
+  - Annotated Tab-accept exposure bias in `report` head-to-head model comparisons, added a non-fatal `doctor` warning for legacy non-`runtime/` Paseo plugin paths, and removed the implicit 30-day cutoff when inspecting a stored `replay --run <id>`.
+
+### Tests
+- Isolated ambient `PASEO_HOME`, `APPDATA`, `LOCALAPPDATA`, `NEXT_PROMPT_T3_STATE`, and `LODY_DATA_DIR` across Go tests, `tests/run.sh`, and `.github/scripts/test-windows-e2e.ps1`, and added full regression suites (`v018_install_win_test.go`, `v018_runtime_host_test.go`, `v018_eval_filter_test.go`).
+
 ## [v0.1.7] - 2026-12-13
 
 ### Highlights

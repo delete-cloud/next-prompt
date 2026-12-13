@@ -29,6 +29,7 @@ type claudeShim struct {
 	pending             []*claudeTurn
 	latest, nativeTurn  *claudeTurn
 	nativeStop          record
+	completedTurns      map[string]int
 	inject, boundary    bool
 	onOutputErr         func(error)
 	ctx                 context.Context
@@ -51,7 +52,7 @@ func newClaudeShim(a app, sid string, out io.Writer, host record) *claudeShim {
 	host["shim"] = true
 	cwd, _ := os.Getwd()
 	return &claudeShim{app: a, output: out, sid: sid, cwd: cwd, host: host,
-		inject: true, boundary: true, ctx: ctx, cancel: cancel}
+		completedTurns: make(map[string]int), inject: true, boundary: true, ctx: ctx, cancel: cancel}
 }
 
 // currentPolicy is the claude-np policy, re-read only when config.json changes. A switch to respect
@@ -297,14 +298,28 @@ func (s *claudeShim) writeOutput(line []byte) error {
 	}
 	s.state.Lock()
 	s.nativeStop, s.nativeTurn = stop, turn
+	scanTranscript := true
+	if stop["skip"] == nil {
+		sid := str(stop["sid"])
+		if turn.loggedSID == sid && trim(turn.prompt) != "" {
+			if s.completedTurns == nil {
+				s.completedTurns = make(map[string]int)
+			}
+			s.completedTurns[sid]++
+		}
+		scanTranscript = s.completedTurns[sid] < 2
+	}
 	s.state.Unlock()
 	if stop["skip"] == nil {
 		ctx, done := s.predictors.add(s.ctx, policy)
 		s.workers.Add(1)
-		go s.predict(ctx, done, turn, stop, cfg, policy)
+		go s.predict(ctx, done, turn, stop, cfg, policy, scanTranscript)
 	}
 	return nil
 }
+
+// claudeTranscriptHistory is a test seam over transcriptHistory for claudeShim.
+var claudeTranscriptHistory = transcriptHistory
 
 func (s *claudeShim) write(line []byte) error {
 	_, err := s.output.Write(line)
@@ -313,7 +328,7 @@ func (s *claudeShim) write(line []byte) error {
 }
 
 // predict runs one prediction admitted under policy (override or shadow).
-func (s *claudeShim) predict(parent context.Context, done func(), turn *claudeTurn, stop record, cfg configuration, policy nativePolicy) {
+func (s *claudeShim) predict(parent context.Context, done func(), turn *claudeTurn, stop record, cfg configuration, policy nativePolicy, scanTranscript bool) {
 	defer s.workers.Done()
 	defer done()
 	ctx, cancel := context.WithTimeout(parent, acpPredictionLimit)
@@ -324,12 +339,12 @@ func (s *claudeShim) predict(parent context.Context, done func(), turn *claudeTu
 	}
 	sid := str(stop["sid"])
 	var prompts []string
-	if filepath.Base(sid) == sid && sid != "." && sid != ".." {
+	if scanTranscript && filepath.Base(sid) == sid && sid != "." && sid != ".." {
 		for _, dir := range globPaths(filepath.Join(s.app.home, ".claude", "projects", "*")) {
 			candidate := filepath.Join(dir, sid+".jsonl")
 			if isRegularACP(candidate, false) {
 				var err error
-				prompts, _, err = transcriptHistory(candidate, "claude")
+				prompts, _, err = claudeTranscriptHistory(candidate, "claude")
 				if err != nil && !aborted() {
 					s.app.logError("claude_shim.transcript", err)
 				}

@@ -68,6 +68,8 @@ func (a app) recordTurnEnd(turn record, cfg configuration) (record, error) {
 		skip = "error_reply"
 	case final == "" && !(includes(historyOrder(cfg), "recall") && recallSources[str(base["source"])] != ""):
 		skip = "no_assistant"
+	case isInterAgentPrompt(str(turn["prompt"])):
+		skip = "inter_agent"
 	}
 	stop := copyRecord(base)
 	stop["kind"], stop["ts"], stop["skip"], stop["outcome"] = "stop", now, skip, outcome
@@ -124,7 +126,57 @@ func (a app) handOver(mode deliveryMode, deliver deliverMessage, message record)
 }
 
 func isNonModelFilter(reason string) bool {
-	return reason == "daily_cap" || reason == "shadow_cap" || reason == "no_model" || reason == "no_assistant"
+	return reason == "daily_cap" || reason == "shadow_cap" || reason == "no_model" || reason == "no_assistant" || reason == "inter_agent"
+}
+
+// currentTurnPrompt resolves the prompt that started stop from local events for the current turn,
+// falling back to host/provider messages or transcript when no prompt event was recorded for it.
+func currentTurnPrompt(stop record, transcript []string, events, messages []record) string {
+	sid := str(stop["sid"])
+	stopID := str(stop["stop_id"])
+	stopTS := number(stop["ts"], 0)
+	var prompt string
+	var matched bool
+	for _, e := range events {
+		if str(e["sid"]) != sid {
+			continue
+		}
+		if stopID != "" && e["kind"] == "stop" && str(e["stop_id"]) == stopID {
+			break
+		}
+		if stopTS > 0 && number(e["ts"], 0) > stopTS {
+			continue
+		}
+		switch e["kind"] {
+		case "prompt":
+			prompt = str(e["prompt"])
+			matched = true
+		case "start":
+			prompt = ""
+			matched = false
+		case "stop":
+			if !nonSupersedingStop(e) {
+				prompt = ""
+				matched = false
+			}
+		}
+	}
+	if matched && trim(prompt) != "" {
+		return prompt
+	}
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i]["role"] == "user" {
+			if content := str(messages[i]["content"]); trim(content) != "" {
+				return content
+			}
+		}
+	}
+	for i := len(transcript) - 1; i >= 0; i-- {
+		if trim(transcript[i]) != "" {
+			return transcript[i]
+		}
+	}
+	return ""
 }
 
 // recent is a bounded tail of the event log. The counter file is authoritative within a day; without
@@ -301,6 +353,9 @@ func (a app) suggest(ctx context.Context, stop record, cfg configuration, transc
 	}
 	if aborted() {
 		return errPolicySuppressed
+	}
+	if isInterAgentPrompt(currentTurnPrompt(stop, transcript, events, messages)) {
+		return suppress("inter_agent")
 	}
 	ignored, err := a.reconcileAndLoadIgnored()
 	if err != nil {

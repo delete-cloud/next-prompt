@@ -51,7 +51,10 @@ func (a app) replay(options replayOptions) error {
 	if scope != "all" && scope != "shadow" {
 		return fmt.Errorf("invalid --scope %q (expected all or shadow)", options.scope)
 	}
-	since := timestamp(time.Now()) - options.days*86400
+	var since float64
+	if options.run == "" || (options.daysSet && options.days > 0) {
+		since = timestamp(time.Now()) - options.days*86400
+	}
 	if options.since != "" {
 		parsed, err := parseReplaySince(options.since)
 		if err != nil {

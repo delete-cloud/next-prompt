@@ -447,3 +447,92 @@ func TestCacheMetricsInStatusReportAndReplay(t *testing.T) {
 		}
 	}
 }
+
+func TestContextCacheTurn1ToTurn2AnchorStabilityWithTranscript(t *testing.T) {
+	// Place Turn 1 right before local midnight and Turn 2 right after local midnight so
+	// preserving StyleDay proves keptPin == true in addition to identical PrefixAnchor.
+	beforeMidnight := time.Date(2026, 12, 11, 23, 55, 0, 0, time.Local)
+	afterMidnight := time.Date(2026, 12, 12, 0, 5, 0, 0, time.Local)
+
+	var events []record
+	for i := 0; i < 6; i++ {
+		events = append(events, record{
+			"kind": "prompt", "ts": float64(beforeMidnight.Unix() - 86400 + int64(i*10)),
+			"sid": "prior", "prompt": fmt.Sprintf("旧短句%d", i+1),
+		})
+	}
+	events = append(events, record{
+		"kind": "prompt", "ts": float64(beforeMidnight.Unix() - 3600),
+		"sid": "other", "prompt": "当天新短句",
+	})
+
+	// Fresh session Turn 1: 1 local prompt AND a 1-turn transcript matching Turn 1.
+	events = append(events, record{
+		"kind": "prompt", "ts": float64(beforeMidnight.Unix()),
+		"sid": "fresh-sess", "prompt": "帮我看下这个报错",
+	})
+	stop1 := record{
+		"kind": "stop", "ts": float64(beforeMidnight.Unix() + 10),
+		"sid": "fresh-sess", "stop_id": "st-1", "assistant": "定位到原因了，要我修吗？",
+	}
+	parts1 := buildContextPartsWithIgnored(stop1, []string{"帮我看下这个报错"}, events, nil, nil, "", nil)
+	if parts1.PrefixAnchor == "" {
+		t.Fatal("Turn 1 produced empty PrefixAnchor")
+	}
+	events = append(events, stop1, record{
+		"kind": "prediction", "ts": float64(beforeMidnight.Unix() + 12),
+		"sid": "fresh-sess", "stop_id": "st-1",
+		"prefix_anchor": parts1.PrefixAnchor, "prefix_style_day": parts1.StyleDay, "text": "修吧",
+	})
+
+	// Turn 2: 2 local prompts, no transcript (or 2-turn transcript).
+	events = append(events, record{
+		"kind": "prompt", "ts": float64(afterMidnight.Unix()),
+		"sid": "fresh-sess", "prompt": "修吧",
+	})
+	stop2 := record{
+		"kind": "stop", "ts": float64(afterMidnight.Unix() + 10),
+		"sid": "fresh-sess", "stop_id": "st-2", "assistant": "修好了，跑测试？",
+	}
+	parts2 := buildContextPartsWithIgnored(stop2, nil, events, nil, nil, "", nil)
+	if parts2.PrefixAnchor != parts1.PrefixAnchor {
+		t.Fatalf("Turn 1 -> Turn 2 changed PrefixAnchor (%q -> %q) when Turn 1 had a 1-turn transcript",
+			parts1.PrefixAnchor, parts2.PrefixAnchor)
+	}
+	if parts2.StyleDay != parts1.StyleDay {
+		t.Fatalf("Turn 1 -> Turn 2 dropped warm pin (keptPin=false): StyleDay %.0f -> %.0f",
+			parts1.StyleDay, parts2.StyleDay)
+	}
+	if !strings.HasPrefix(parts2.CachePrefix, parts1.CachePrefix+"\n\n<turn>\n") {
+		t.Fatalf("Turn 1 -> Turn 2 broke append-only CachePrefix:\nturn1=%s\nturn2=%s",
+			parts1.CachePrefix, parts2.CachePrefix)
+	}
+
+	// Resumed session: transcript has strictly more turns than local history (3 vs 1)
+	// and must load prior prompts while preserving the current turn's p:<ts> ID on the tail.
+	resEvents := []record{
+		{"kind": "prompt", "ts": float64(beforeMidnight.Unix()), "sid": "resumed-sess", "prompt": "继续修"},
+	}
+	resStop := record{
+		"kind": "stop", "ts": float64(beforeMidnight.Unix() + 10),
+		"sid": "resumed-sess", "stop_id": "res-1", "assistant": "修好了。",
+	}
+	resTranscript := []string{"历史问题一", "历史问题二", "继续修"}
+	resParts := buildContextPartsWithIgnored(resStop, resTranscript, resEvents, nil, nil, "", nil)
+	for _, want := range []string{"历史问题一", "历史问题二", "继续修", "修好了。"} {
+		if !strings.Contains(resParts.CachePrefix, want) {
+			t.Fatalf("resumed session context missing %q:\n%s", want, resParts.CachePrefix)
+		}
+	}
+	// Directly verify mergeTranscriptTurns preserves local p:<ts> IDs on the matching tail
+	// (and keeps current turn when a lagged transcript omits it).
+	localTurns, _ := historyTurns(resStop, resEvents)
+	merged := mergeTranscriptTurns(localTurns, resTranscript)
+	if len(merged) != 3 || merged[2].id == "" || merged[2].id != localTurns[0].id {
+		t.Fatalf("mergeTranscriptTurns did not preserve tail ID: got %+v, want tail id %q", merged, localTurns[0].id)
+	}
+	laggedMerged := mergeTranscriptTurns(localTurns, []string{"历史问题一", "历史问题二"})
+	if len(laggedMerged) != 3 || laggedMerged[2].prompt != "继续修" || laggedMerged[2].id != localTurns[0].id {
+		t.Fatalf("mergeTranscriptTurns lagged transcript lost current turn/id: got %+v", laggedMerged)
+	}
+}

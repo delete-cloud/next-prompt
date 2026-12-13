@@ -28,7 +28,7 @@ mkdir -p "$TMPDIR"
 (cd "$repo" && go build -o "$tmp/next-prompt.new" ./cmd/next-prompt)
 mv "$tmp/next-prompt.new" "$tmp/next-prompt"
 export HOME="$tmp/home" LODY_DATA_DIR="$tmp/lody" NEXT_PROMPT_HOME="$tmp/data"
-unset NEXT_PROMPT_LODY_RUNTIMES NEXT_PROMPT_LODY_ACP_BIN NP_SHADOW_LODY_RUNTIMES NP_SHADOW_LODY_ACP_BIN NP_LIVE_MAGPIE NP_GOLDEN_FILE
+unset PASEO_HOME NEXT_PROMPT_T3_STATE NEXT_PROMPT_LODY_RUNTIMES NEXT_PROMPT_LODY_ACP_BIN NP_SHADOW_LODY_RUNTIMES NP_SHADOW_LODY_ACP_BIN NP_LIVE_MAGPIE NP_GOLDEN_FILE
 mkdir "$HOME" "$LODY_DATA_DIR" "$NEXT_PROMPT_HOME" "$tmp/fake"
 printf '继续' > "$tmp/fake/reply.txt"
 printf '0' > "$tmp/fake/delay.txt"

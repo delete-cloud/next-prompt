@@ -12,8 +12,25 @@ import (
 	"time"
 )
 
+func isolateAmbientEnv(t *testing.T) {
+	t.Helper()
+	for _, key := range []string{
+		"PASEO_HOME",
+		"NEXT_PROMPT_T3_STATE",
+		"LODY_DATA_DIR",
+		"APPDATA",
+		"NEXT_PROMPT_LODY_RUNTIMES",
+		"NEXT_PROMPT_LODY_ACP_BIN",
+		"NP_SHADOW_LODY_RUNTIMES",
+		"NP_SHADOW_LODY_ACP_BIN",
+	} {
+		t.Setenv(key, "")
+	}
+}
+
 func clearModelEnv(t *testing.T) {
 	t.Helper()
+	isolateAmbientEnv(t)
 	for _, key := range []string{"NEXT_PROMPT_MODEL", "NP_SHADOW_MODEL", "NEXT_PROMPT_JUDGE", "NP_SHADOW_JUDGE",
 		"NEXT_PROMPT_DISABLE", "NP_SHADOW_DISABLE"} {
 		t.Setenv(key, "")
@@ -78,6 +95,9 @@ func TestDoctorExitCodesAndReadOnly(t *testing.T) {
 			t.Fatal(err)
 		}
 		paseoCfg := a.paseoConfigPath()
+		if !insidePath(home, paseoCfg) {
+			t.Fatalf("paseoConfigPath %q escaped temp home %q", paseoCfg, home)
+		}
 		if err := os.MkdirAll(filepath.Dir(paseoCfg), 0700); err != nil {
 			t.Fatal(err)
 		}

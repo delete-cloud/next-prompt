@@ -35,6 +35,8 @@ func runtimeCLIApp(t *testing.T) app {
 	a := scratchApp(t)
 	t.Setenv("HOME", a.home)
 	t.Setenv("USERPROFILE", a.home)
+	t.Setenv("APPDATA", filepath.Join(a.home, "AppData", "Roaming"))
+	t.Setenv("LOCALAPPDATA", filepath.Join(a.home, "AppData", "Local"))
 	t.Setenv("NEXT_PROMPT_HOME", a.data)
 	t.Setenv("NEXT_PROMPT_BIN", "")
 	t.Setenv("PASEO_HOME", "")

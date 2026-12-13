@@ -31,7 +31,7 @@ var lodyExcluded = strings.Fields("antigravity-acp claude-acp claude-code claude
 
 var lodyRegistryCommand = map[string]string{
 	"amp-acp": "amp-acp", "autohand": "autohand", "cortex-code": "coco-*/cortex", "corust-agent": "corust-agent-acp",
-	"crow-cli": "crow-cli", "harn": "harn", "kimchi": "bin/kimchi", "kiro": "kirocli/bin/kiro-cli",
+	"crow-cli": "crow-cli", "gitlab-duo": "duo-*-*", "harn": "harn", "kimchi": "bin/kimchi", "kiro": "kirocli/bin/kiro-cli",
 	"muse-code": "muse", "opencode-v2": "opencode", "poolside": "pool-*-*", "vtcode": "vtcode",
 }
 
@@ -371,7 +371,7 @@ func wrapLody(exe string, entry lodyEntry) (string, error) {
 		if err != nil || !os.SameFile(backup, checkBackup) {
 			return "", err
 		}
-		return "launcher updated", os.Rename(staged, path)
+		return "launcher updated", replaceFile(staged, path)
 	}
 
 	staged, err := stagedFile(path, launcher, mode)
@@ -389,10 +389,10 @@ func wrapLody(exe string, entry lodyEntry) (string, error) {
 	if err != nil || !os.SameFile(source, current) {
 		return "", err
 	}
-	if err := os.Rename(link, original); err != nil {
+	if err := replaceFile(link, original); err != nil {
 		return "", err
 	}
-	return "launcher installed", os.Rename(staged, path)
+	return "launcher installed", replaceFile(staged, path)
 }
 
 func stageLodyOriginal(path, link string, source os.FileInfo) (bool, error) {
@@ -427,7 +427,7 @@ func restoreLody(path string) (string, error) {
 		return "", nil
 	}
 	if isLodyWrapped(path) {
-		return "original restored", os.Rename(original, path)
+		return "original restored", replaceFile(original, path)
 	}
 	return "stale original removed", os.Remove(original)
 }

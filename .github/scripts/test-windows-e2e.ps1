@@ -11,11 +11,15 @@ $root = Join-Path ([System.IO.Path]::GetTempPath()) ("next-prompt-win-e2e-" + [S
 try {
     $spaceDir = Join-Path $root 'Program Dir'
     $homeDir = Join-Path $root 'home'
+    $appDataDir = Join-Path $homeDir 'AppData\Roaming'
+    $localAppDataDir = Join-Path $homeDir 'AppData\Local'
+    $devinDir = Join-Path $appDataDir 'devin'
+    $devinConfig = Join-Path $devinDir 'config.json'
     $dataDir = Join-Path $root 'data'
     $paseoDir = Join-Path $root 'paseo'
     $lodyDir = Join-Path $root 'lody'
 
-    New-Item -ItemType Directory -Force -Path $spaceDir, (Join-Path $homeDir '.claude'), (Join-Path $homeDir '.codex'), $paseoDir, $lodyDir | Out-Null
+    New-Item -ItemType Directory -Force -Path $spaceDir, (Join-Path $homeDir '.claude'), (Join-Path $homeDir '.codex'), $devinDir, $localAppDataDir, $paseoDir, $lodyDir | Out-Null
 
     $npPlain = Join-Path $root 'next-prompt.exe'
     $npSpace = Join-Path $spaceDir 'next-prompt.exe'
@@ -24,13 +28,17 @@ try {
 
     Set-Content -Path (Join-Path $homeDir '.claude\settings.json') -Value '{}'
     Set-Content -Path (Join-Path $homeDir '.codex\hooks.json') -Value '{}'
+    Set-Content -Path $devinConfig -Value '{}'
     Set-Content -Path (Join-Path $paseoDir 'config.json') -Value '{"pluginsEnabled":true,"plugins":{"other":{"enabled":true}}}'
 
     $env:USERPROFILE = $homeDir
     $env:HOME = $homeDir
+    $env:APPDATA = $appDataDir
+    $env:LOCALAPPDATA = $localAppDataDir
     $env:NEXT_PROMPT_HOME = $dataDir
     $env:PASEO_HOME = $paseoDir
     $env:LODY_DATA_DIR = $lodyDir
+    Remove-Item Env:NEXT_PROMPT_T3_STATE -ErrorAction SilentlyContinue
     Remove-Item Env:NEXT_PROMPT_BIN -ErrorAction SilentlyContinue
     Remove-Item Env:NEXT_PROMPT_REPO -ErrorAction SilentlyContinue
 
@@ -47,6 +55,13 @@ try {
     Write-Output ("HOOK_SPACE=" + $cmdSpace)
     '{"hook_event_name":"UserPromptSubmit","session_id":"win-ps-space","prompt":"hello"}' | powershell -NoProfile -Command $cmdSpace
     if ($LASTEXITCODE -ne 0) { throw "space hook execution failed ($LASTEXITCODE)" }
+
+    $cfgDevin = Get-Content $devinConfig -Raw | ConvertFrom-Json
+    $cmdDevin = $cfgDevin.hooks.UserPromptSubmit[0].hooks[0].command
+    if ([string]::IsNullOrWhiteSpace($cmdDevin) -or $cmdDevin -notmatch '--source devin' -or $cmdDevin -notmatch 'next-prompt-hook') {
+        throw "unexpected Windows APPDATA Devin hook command: $cmdDevin"
+    }
+    Write-Output ("HOOK_DEVIN=" + $cmdDevin)
 
     # 2. Install from a no-space path and execute the generated Codex hook command; also verify
     #    explicit --only claude opt-in installs Claude hooks while native=respect skips writes.
@@ -121,8 +136,12 @@ try {
     if (-not $paseoAfter.plugins.other.enabled) {
         throw "other Paseo plugin was lost during uninstall"
     }
-    foreach ($hookFile in @('.codex\hooks.json', '.claude\settings.json')) {
-        $rawHook = Get-Content (Join-Path $homeDir $hookFile) -Raw
+    foreach ($hookFile in @(
+        (Join-Path $homeDir '.codex\hooks.json'),
+        (Join-Path $homeDir '.claude\settings.json'),
+        $devinConfig
+    )) {
+        $rawHook = Get-Content $hookFile -Raw
         if ($rawHook -match 'next-prompt') {
             throw "owned hook was not removed from ${hookFile}: $rawHook"
         }

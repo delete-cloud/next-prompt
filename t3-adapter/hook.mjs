@@ -45,7 +45,9 @@ const alert = (file, reason) => {
 			: notifier
 				? [notifier, ["-title", title, "-message", message, "-group", "next-prompt-t3"]]
 				: ["/usr/bin/osascript", ["-e", `display notification ${JSON.stringify(message)} with title ${JSON.stringify(title)}`]];
-		spawn(cmd, args, { detached: true, stdio: "ignore" }).unref();
+		const child = spawn(cmd, args, { detached: true, stdio: "ignore" });
+		child.on("error", (error) => log(`alert spawn failed ${error}`));
+		child.unref();
 	} catch (error) {
 		log(`alert failed ${error}`);
 	}

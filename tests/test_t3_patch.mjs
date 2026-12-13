@@ -1,13 +1,13 @@
 // The T3 Code patch (t3-adapter/patch.mjs): its registry's timing rules, all-or-nothing anchors on a synthetic
 // bundle, and, when T3 Code is installed, the real server bundle.
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import vm from "node:vm";
 
 const SRC = process.argv[2];
-const { isAcpAdapterSource, patchAcpAdapter, REGISTRY, MARK, METHOD } = await import(`file://${SRC}/t3-adapter/patch.mjs`);
+const { isAcpAdapterSource, patchAcpAdapter, REGISTRY, MARK, METHOD, extractSyntaxError } = await import(`file://${SRC}/t3-adapter/patch.mjs`);
 const failures = [];
 const check = (ok, what) => {
 	console.log(`${ok ? "ok  " : "FAIL"} ${what}`);
@@ -162,6 +162,55 @@ const nonMinBraceless = bundle.replace(
 );
 r = patchAcpAdapter(nonMinBraceless);
 check(!r.applied && r.source === nonMinBraceless, "non-minified braceless if/else around settled clear is rejected unchanged");
+
+// --- Windows CRLF stderr sanitization in validatePatchedModule
+check(typeof extractSyntaxError === "function", "extractSyntaxError helper is exported");
+if (typeof extractSyntaxError === "function") {
+	const crlfSyntax = "file:///x.mjs:1\r\nconst =;\r\n      ^\r\n\r\n  SyntaxError: Unexpected token '='  \r\n    at foo\r\n";
+	const gotSyntax = extractSyntaxError(Buffer.from(crlfSyntax, "utf8"), "fallback");
+	check(gotSyntax === "SyntaxError: Unexpected token '='", `CRLF SyntaxError trimmed without CR (got ${JSON.stringify(gotSyntax)})`);
+	const gotFirst = extractSyntaxError("  first line  \r\nsecond line\r\n", "fallback");
+	check(gotFirst === "first line", `CRLF first-line fallback trimmed without CR (got ${JSON.stringify(gotFirst)})`);
+	check(extractSyntaxError(" \r\n ", "fallback") === "fallback", "empty CRLF stderr uses fallback");
+}
+
+// --- hook.mjs: missing notifier binary (ENOENT) must not crash the T3 server
+{
+	const hookDir = mkdtempSync(join(tmpdir(), "next-prompt-t3-hook-"));
+	try {
+		const distDir = join(hookDir, "apps", "server", "dist");
+		const stateDir = join(hookDir, "state");
+		mkdirSync(distDir, { recursive: true });
+		writeFileSync(join(distDir, "runtimeLayer-broken.mjs"), "export const AcpAdapterV2 = () => ({ clientCapabilitiesMeta: {} });\n");
+		const binPath = join(distDir, "bin.mjs");
+		writeFileSync(binPath, 'import "./runtimeLayer-broken.mjs";\nawait new Promise((r) => setTimeout(r, 150));\n');
+		const env = {
+			...process.env,
+			NEXT_PROMPT_NOTIFIER: join(hookDir, "definitely-missing-notifier-bin"),
+			NEXT_PROMPT_T3_STATE: stateDir,
+		};
+		delete env.NEXT_PROMPT_DISABLE;
+		delete env.NP_SHADOW_DISABLE;
+		let hookCrashed = false;
+		let crashDetail = "";
+		try {
+			execFileSync(process.execPath, ["--import", `file://${SRC}/t3-adapter/hook.mjs`, binPath], {
+				env,
+				stdio: ["ignore", "pipe", "pipe"],
+				timeout: 5000,
+			});
+		} catch (err) {
+			hookCrashed = true;
+			crashDetail = String(err?.stderr || err?.message || err);
+		}
+		check(!hookCrashed, `hook.mjs survives ENOENT notifier spawn without crashing server${crashDetail ? " (" + crashDetail.trim().split(/\r?\n/)[0] + ")" : ""}`);
+		const hookLogPath = join(stateDir, "hook.log");
+		const hookLog = existsSync(hookLogPath) ? readFileSync(hookLogPath, "utf8") : "";
+		check(hookLog.includes("NOT patched") && hookLog.includes("alert spawn failed"), "hook.mjs logs NOT patched and notifier spawn error");
+	} finally {
+		rmSync(hookDir, { recursive: true, force: true });
+	}
+}
 
 // --- the installed T3 Code, if any
 const app = process.env.NEXT_PROMPT_T3_APP || "/Applications/T3 Code (Nightly).app";

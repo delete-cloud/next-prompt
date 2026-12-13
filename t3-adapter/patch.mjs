@@ -83,6 +83,14 @@ export function isAcpAdapterSource(source) {
 	return source.includes(ADAPTER) || isMinifiedAcpAdapterSource(source);
 }
 
+export function extractSyntaxError(stderr, fallback = "") {
+	const text = stderr ? String(stderr).trim() : "";
+	if (!text) return fallback;
+	const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+	const firstLine = lines.find((line) => /SyntaxError/.test(line)) || lines[0];
+	return firstLine || fallback;
+}
+
 function validatePatchedModule(source) {
 	if (typeof vm.SourceTextModule === "function") {
 		try {
@@ -104,9 +112,7 @@ function validatePatchedModule(source) {
 		});
 		return null;
 	} catch (err) {
-		const stderr = err?.stderr ? String(err.stderr).trim() : "";
-		const firstLine = stderr.split("\n").find((line) => /SyntaxError/.test(line)) || stderr.split("\n")[0];
-		return firstLine || err?.message || String(err);
+		return extractSyntaxError(err?.stderr, err?.message || String(err));
 	}
 }
 
