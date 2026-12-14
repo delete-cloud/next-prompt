@@ -638,11 +638,39 @@ func TestM9_AGYHookPerEntryOwnershipAndUnknownShapeRefusal(t *testing.T) {
 		if _, err := editHostHook(a, agyHost, exe, t.TempDir(), false); err != nil {
 			t.Fatalf("install failed: %v", err)
 		}
+		collectCommands := func(data []byte) map[string]bool {
+			t.Helper()
+			cfg, err := decodeInstallConfig(agyHost.Path, data)
+			if err != nil {
+				t.Fatalf("decode %s: %v", agyHost.Path, err)
+			}
+			cmds := map[string]bool{}
+			var walk func(v any)
+			walk = func(v any) {
+				switch x := v.(type) {
+				case map[string]any:
+					if cmd, ok := x["command"].(string); ok {
+						cmds[cmd] = true
+					}
+					for _, child := range x {
+						walk(child)
+					}
+				case []any:
+					for _, child := range x {
+						walk(child)
+					}
+				}
+			}
+			walk(map[string]any(cfg))
+			return cmds
+		}
+
 		afterInstallBytes, err := os.ReadFile(agyHost.Path)
 		if err != nil {
 			t.Fatal(err)
 		}
 		afterInstall := string(afterInstallBytes)
+		installedCmds := collectCommands(afterInstallBytes)
 		for _, want := range []string{
 			"echo user-stop-in-next-prompt",
 			"echo user-pretool",
@@ -650,12 +678,12 @@ func TestM9_AGYHookPerEntryOwnershipAndUnknownShapeRefusal(t *testing.T) {
 			"echo user-in-hooks",
 			ownedNew,
 		} {
-			if !strings.Contains(afterInstall, want) {
+			if !installedCmds[want] {
 				t.Fatalf("install dropped expected entry %q:\n%s", want, afterInstall)
 			}
 		}
 		for _, forbid := range []string{ownedOld, "python np_shadow.py hook", "python next_prompt.py hook"} {
-			if strings.Contains(afterInstall, forbid) {
+			if installedCmds[forbid] {
 				t.Fatalf("install failed to strip owned entry %q:\n%s", forbid, afterInstall)
 			}
 		}
@@ -682,7 +710,8 @@ func TestM9_AGYHookPerEntryOwnershipAndUnknownShapeRefusal(t *testing.T) {
 			t.Fatal(err)
 		}
 		afterUninstall := string(afterUninstallBytes)
-		if strings.Contains(afterUninstall, ownedNew) {
+		uninstalledCmds := collectCommands(afterUninstallBytes)
+		if uninstalledCmds[ownedNew] {
 			t.Fatalf("uninstall left owned hook behind:\n%s", afterUninstall)
 		}
 		for _, want := range []string{
@@ -691,7 +720,7 @@ func TestM9_AGYHookPerEntryOwnershipAndUnknownShapeRefusal(t *testing.T) {
 			"echo user-in-np-shadow",
 			"echo user-in-hooks",
 		} {
-			if !strings.Contains(afterUninstall, want) {
+			if !uninstalledCmds[want] {
 				t.Fatalf("uninstall clobbered foreign entry %q:\n%s", want, afterUninstall)
 			}
 		}
