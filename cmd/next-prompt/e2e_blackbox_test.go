@@ -18,6 +18,11 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/delete-cloud/next-prompt/internal/install"
+	"github.com/delete-cloud/next-prompt/internal/platform"
+	"github.com/delete-cloud/next-prompt/internal/shim"
+	"github.com/delete-cloud/next-prompt/internal/store"
 )
 
 var (
@@ -148,6 +153,10 @@ func runE2EFakeClaudeAgent() int {
 	for _, arg := range os.Args[1:] {
 		if arg == "--version" {
 			fmt.Println("fake-claude 2.1.331")
+			return 0
+		}
+		if arg == "--help" || arg == "-h" {
+			fmt.Println("fake-claude " + strings.Join(os.Args[1:], " "))
 			return 0
 		}
 	}
@@ -400,10 +409,10 @@ func (s *e2eSandbox) runNP(stdin string, args ...string) (int, string, string) {
 	return s.runCommand(20*time.Second, stdin, s.binary, args)
 }
 
-func (s *e2eSandbox) events(match map[string]any) []record {
+func (s *e2eSandbox) events(match map[string]any) []store.Record {
 	s.t.Helper()
-	a := app{home: s.home, data: s.data}
-	f, err := a.openEvents(os.O_RDONLY, lockShared)
+	a := store.App{Home: s.home, Data: s.data}
+	f, err := a.OpenEvents(os.O_RDONLY, platform.LockShared)
 	if os.IsNotExist(err) {
 		return nil
 	}
@@ -418,13 +427,13 @@ func (s *e2eSandbox) events(match map[string]any) []record {
 	if closeErr != nil {
 		s.t.Fatalf("close events.jsonl: %v", closeErr)
 	}
-	var out []record
+	var out []store.Record
 	for _, line := range bytes.Split(raw, []byte{'\n'}) {
 		line = bytes.TrimSpace(line)
 		if len(line) == 0 {
 			continue
 		}
-		var rec record
+		var rec store.Record
 		if err := json.Unmarshal(line, &rec); err != nil {
 			s.t.Fatalf("parse event line %q: %v", string(line), err)
 		}
@@ -483,10 +492,10 @@ func (s *e2eSandbox) waitJobsDrainedQuiet(timeout time.Duration) bool {
 }
 
 func (s *e2eSandbox) waitEventsUnlocked(timeout time.Duration) bool {
-	a := app{home: s.home, data: s.data}
+	a := store.App{Home: s.home, Data: s.data}
 	done := make(chan bool, 1)
 	go func() {
-		f, err := a.openEvents(os.O_RDWR, lockExclusive)
+		f, err := a.OpenEvents(os.O_RDWR, platform.LockExclusive)
 		if os.IsNotExist(err) {
 			done <- true
 			return
@@ -514,14 +523,14 @@ func (s *e2eSandbox) waitJobsDrained() {
 	}
 }
 
-func (s *e2eSandbox) requireLastJSON(extraArgs ...string) record {
+func (s *e2eSandbox) requireLastJSON(extraArgs ...string) store.Record {
 	s.t.Helper()
 	args := append([]string{"last", "--json"}, extraArgs...)
 	code, out, stderr := s.runNP("", args...)
 	if code != 0 || stderr != "" {
 		s.t.Fatalf("expected fresh last suggestion for %v, got code=%d stdout=%q stderr=%q", args, code, out, stderr)
 	}
-	var rec record
+	var rec store.Record
 	if err := json.Unmarshal([]byte(out), &rec); err != nil {
 		s.t.Fatalf("parse last --json %q: %v", out, err)
 	}
@@ -562,7 +571,7 @@ type managedProc struct {
 	stdin    io.WriteCloser
 	stdout   io.ReadCloser
 	stderr   *syncBuffer
-	lines    <-chan record
+	lines    <-chan store.Record
 	readErrs <-chan error
 	waitOnce sync.Once
 	waitCh   chan error
@@ -635,7 +644,7 @@ func (p *managedProc) writeJSONLine(v any) {
 	}
 }
 
-func (p *managedProc) readNext(timeout time.Duration) record {
+func (p *managedProc) readNext(timeout time.Duration) store.Record {
 	p.t.Helper()
 	select {
 	case rec, ok := <-p.lines:
@@ -651,7 +660,7 @@ func (p *managedProc) readNext(timeout time.Duration) record {
 	return nil
 }
 
-func (p *managedProc) closeAndWait(timeout time.Duration, inspectTail func(record)) {
+func (p *managedProc) closeAndWait(timeout time.Duration, inspectTail func(store.Record)) {
 	p.t.Helper()
 	_ = p.stdin.Close()
 	deadline := time.After(timeout)
@@ -745,8 +754,8 @@ func mustMarshalJSON(t *testing.T, v any) string {
 	return string(data)
 }
 
-func startJSONLineReader(r io.Reader) (<-chan record, <-chan error) {
-	lines := make(chan record, 64)
+func startJSONLineReader(r io.Reader) (<-chan store.Record, <-chan error) {
+	lines := make(chan store.Record, 64)
 	errs := make(chan error, 1)
 	go func() {
 		defer close(lines)
@@ -757,7 +766,7 @@ func startJSONLineReader(r io.Reader) (<-chan record, <-chan error) {
 			if len(raw) == 0 {
 				continue
 			}
-			var rec record
+			var rec store.Record
 			if err := json.Unmarshal(raw, &rec); err != nil {
 				errs <- fmt.Errorf("invalid JSON line %q: %w", string(raw), err)
 				return
@@ -806,14 +815,14 @@ func TestBlackBoxE2EHookWorkerAndTurn(t *testing.T) {
 	})
 
 	preds := s.events(map[string]any{"kind": "prediction", "sid": "H1"})
-	if str(preds[0]["text"]) != "一起改掉" || preds[0]["filter"] != nil {
+	if store.Str(preds[0]["text"]) != "一起改掉" || preds[0]["filter"] != nil {
 		t.Fatalf("unexpected H1 prediction: %v", preds[0])
 	}
 	if s.llm.requestCount() < 1 {
 		t.Fatalf("expected fake LLM to receive at least 1 request")
 	}
 	last := s.requireLastJSON()
-	if str(last["text"]) != "一起改掉" {
+	if store.Str(last["text"]) != "一起改掉" {
 		t.Fatalf("expected last suggestion '一起改掉', got %v", last)
 	}
 
@@ -831,7 +840,7 @@ func TestBlackBoxE2EHookWorkerAndTurn(t *testing.T) {
 	}
 	s.waitJobsDrained()
 	stops := s.events(map[string]any{"kind": "stop", "sid": "H1"})
-	if len(stops) != 2 || str(stops[1]["outcome"]) != "cancelled" || str(stops[1]["skip"]) != "cancelled" {
+	if len(stops) != 2 || store.Str(stops[1]["outcome"]) != "cancelled" || store.Str(stops[1]["skip"]) != "cancelled" {
 		t.Fatalf("expected persisted cancelled stop for H1, got %v", stops)
 	}
 	s.assertNoLast()
@@ -877,14 +886,14 @@ func TestBlackBoxE2EHookWorkerAndTurn(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("turn failed: code=%d stdout=%q stderr=%q", code, out, stderr)
 	}
-	var turnResp record
+	var turnResp store.Record
 	if err := json.Unmarshal([]byte(out), &turnResp); err != nil {
 		t.Fatalf("parse turn output %q: %v", out, err)
 	}
-	if str(turnResp["type"]) != "suggestion" || str(turnResp["text"]) != "直接发布" {
+	if store.Str(turnResp["type"]) != "suggestion" || store.Str(turnResp["text"]) != "直接发布" {
 		t.Fatalf("unexpected turn response: %v", turnResp)
 	}
-	if got := s.requireLastJSON("--source", "paseo"); str(got["text"]) != "直接发布" {
+	if got := s.requireLastJSON("--source", "paseo"); store.Str(got["text"]) != "直接发布" {
 		t.Fatalf("expected paseo last suggestion '直接发布', got %v", got)
 	}
 	turnStartIn := mustMarshalJSON(t, map[string]any{
@@ -897,11 +906,11 @@ func TestBlackBoxE2EHookWorkerAndTurn(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("turn-start failed: code=%d stdout=%q stderr=%q", code, out, stderr)
 	}
-	var clearResp record
-	if err := json.Unmarshal([]byte(out), &clearResp); err != nil || str(clearResp["type"]) != "clear" {
+	var clearResp store.Record
+	if err := json.Unmarshal([]byte(out), &clearResp); err != nil || store.Str(clearResp["type"]) != "clear" {
 		t.Fatalf("unexpected turn-start output %q (err=%v)", out, err)
 	}
-	if got := s.events(map[string]any{"kind": "prompt", "sid": "P1"}); len(got) < 1 || str(got[len(got)-1]["prompt"]) != "直接发布" {
+	if got := s.events(map[string]any{"kind": "prompt", "sid": "P1"}); len(got) < 1 || store.Str(got[len(got)-1]["prompt"]) != "直接发布" {
 		t.Fatalf("expected persisted P1 turn-start prompt event, got %v", got)
 	}
 	s.assertNoLast("--source", "paseo")
@@ -938,7 +947,7 @@ func driveACPRoundtrip(t *testing.T, buildCmd func(ctx context.Context) *exec.Cm
 		"params":  map[string]any{"cwd": cwd},
 	})
 	newResp := p.readNext(10 * time.Second)
-	if str(object(newResp["result"])["sessionId"]) != "acp-s1" {
+	if store.Str(store.Object(newResp["result"])["sessionId"]) != "acp-s1" {
 		t.Fatalf("unexpected session/new response: %v", newResp)
 	}
 
@@ -954,18 +963,18 @@ func driveACPRoundtrip(t *testing.T, buildCmd func(ctx context.Context) *exec.Cm
 
 	sawPromptResult := false
 	sawSuggestion := false
-	inspectFrame := func(rec record) {
-		if rec["id"] != nil && object(rec["result"]) != nil && str(object(rec["result"])["stopReason"]) == "end_turn" {
+	inspectFrame := func(rec store.Record) {
+		if rec["id"] != nil && store.Object(rec["result"]) != nil && store.Str(store.Object(rec["result"])["stopReason"]) == "end_turn" {
 			sawPromptResult = true
 		}
-		if str(rec["method"]) == acpSuggestionMethod {
-			params := object(rec["params"])
-			result := object(params["result"])
-			text := str(result["text"])
+		if store.Str(rec["method"]) == shim.ACPSuggestionMethod {
+			params := store.Object(rec["params"])
+			result := store.Object(params["result"])
+			text := store.Str(result["text"])
 			if !expectSuggestion {
 				t.Fatalf("unexpected ACP suggestion frame in passthrough mode: %v", rec)
 			}
-			if str(params["sessionId"]) == "acp-s1" && text == wantSuggestion {
+			if store.Str(params["sessionId"]) == "acp-s1" && text == wantSuggestion {
 				sawSuggestion = true
 			} else if text != "" {
 				t.Fatalf("unexpected suggestion payload: %v", rec)
@@ -1023,7 +1032,7 @@ func TestBlackBoxE2EACPProxy(t *testing.T) {
 	}, s.data, "继续跑部署", true)
 
 	preds := s.events(map[string]any{"kind": "prediction", "sid": "acp-s1"})
-	if len(preds) != 1 || str(preds[0]["text"]) != "继续跑部署" || str(preds[0]["source"]) != "custom-acp" {
+	if len(preds) != 1 || store.Str(preds[0]["text"]) != "继续跑部署" || store.Str(preds[0]["source"]) != "custom-acp" {
 		t.Fatalf("unexpected ACP prediction events: %v", preds)
 	}
 
@@ -1046,7 +1055,7 @@ func TestBlackBoxE2EACPProxy(t *testing.T) {
 	spacedSandbox := *s
 	spacedSandbox.data = spacedData
 	launcherPreds := spacedSandbox.events(map[string]any{"kind": "prediction", "source": "launcher-acp"})
-	if len(launcherPreds) != 1 || str(launcherPreds[0]["text"]) != "走启动器预测" {
+	if len(launcherPreds) != 1 || store.Str(launcherPreds[0]["text"]) != "走启动器预测" {
 		t.Fatalf("unexpected runtime launcher prediction events: %v", launcherPreds)
 	}
 
@@ -1120,16 +1129,16 @@ func TestBlackBoxE2EClaudeShim(t *testing.T) {
 
 	sawResult := false
 	sawPredicted := false
-	inspectClaudeFrame := func(rec record) {
-		switch str(rec["type"]) {
+	inspectClaudeFrame := func(rec store.Record) {
+		switch store.Str(rec["type"]) {
 		case "result":
 			sawResult = true
 		case "prompt_suggestion":
-			suggestion := str(rec["suggestion"])
+			suggestion := store.Str(rec["suggestion"])
 			if suggestion == "Claude 原生建议" {
 				t.Fatalf("native Claude suggestion should have been suppressed, got %v", rec)
 			}
-			if suggestion == "提交并推送" && str(rec["session_id"]) == "CS1" {
+			if suggestion == "提交并推送" && store.Str(rec["session_id"]) == "CS1" {
 				sawPredicted = true
 			} else {
 				t.Fatalf("unexpected prompt_suggestion frame: %v", rec)
@@ -1155,11 +1164,11 @@ func TestBlackBoxE2EClaudeShim(t *testing.T) {
 	p.closeAndWait(10*time.Second, inspectClaudeFrame)
 
 	preds := s.events(map[string]any{"kind": "prediction", "sid": "CS1"})
-	if len(preds) != 1 || str(preds[0]["text"]) != "提交并推送" {
+	if len(preds) != 1 || store.Str(preds[0]["text"]) != "提交并推送" {
 		t.Fatalf("expected CS1 prediction event, got %v", preds)
 	}
 	alts := s.events(map[string]any{"kind": "prediction_alt", "sid": "CS1"})
-	if len(alts) != 1 || str(alts[0]["text"]) != "Claude 原生建议" || str(alts[0]["model_id"]) != nativeClaudeModel {
+	if len(alts) != 1 || store.Str(alts[0]["text"]) != "Claude 原生建议" || store.Str(alts[0]["model_id"]) != shim.NativeClaudeModel {
 		t.Fatalf("expected CS1 native prediction_alt event, got %v", alts)
 	}
 }
@@ -1199,11 +1208,11 @@ func TestBlackBoxE2ELodyWrappedAgentACP(t *testing.T) {
 	if code, out, stderr := s.runNP("", "install", "--only", "lody"); code != 0 {
 		t.Fatalf("install --only lody failed: code=%d out=%q stderr=%q", code, out, stderr)
 	}
-	if !isLodyWrapped(devinPath) {
+	if !install.IsLodyWrapped(devinPath) {
 		t.Fatalf("expected %s to be wrapped by install --only lody", devinPath)
 	}
 	if runtime.GOOS == "windows" {
-		if _, err := os.Stat(devinPath + lodyLauncherSuffix); err != nil {
+		if _, err := os.Stat(devinPath + install.LodyLauncherSuffix); err != nil {
 			t.Fatalf("expected Windows native sidecar JSON: %v", err)
 		}
 	}
@@ -1226,7 +1235,7 @@ func TestBlackBoxE2ELodyWrappedAgentACP(t *testing.T) {
 	}, s.data, "合并 PR", true)
 
 	preds := s.events(map[string]any{"kind": "prediction", "sid": "acp-s1"})
-	if len(preds) != 1 || str(preds[0]["text"]) != "合并 PR" || str(preds[0]["source"]) != "devin" {
+	if len(preds) != 1 || store.Str(preds[0]["text"]) != "合并 PR" || store.Str(preds[0]["source"]) != "devin" {
 		t.Fatalf("expected devin prediction event from wrapped launcher, got %v", preds)
 	}
 
@@ -1234,11 +1243,11 @@ func TestBlackBoxE2ELodyWrappedAgentACP(t *testing.T) {
 	if code, out, stderr := s.runNP("", "uninstall"); code != 0 {
 		t.Fatalf("uninstall failed: code=%d out=%q stderr=%q", code, out, stderr)
 	}
-	if isLodyWrapped(devinPath) {
+	if install.IsLodyWrapped(devinPath) {
 		t.Fatalf("expected %s to be unwrapped after uninstall", devinPath)
 	}
 	if runtime.GOOS == "windows" {
-		if _, err := os.Stat(devinPath + lodyLauncherSuffix); !os.IsNotExist(err) {
+		if _, err := os.Stat(devinPath + install.LodyLauncherSuffix); !os.IsNotExist(err) {
 			t.Fatalf("expected sidecar removed after uninstall, stat err=%v", err)
 		}
 	}
@@ -1327,11 +1336,11 @@ func TestBlackBoxE2ESetupCustomAndTurn(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("turn after setup failed: code=%d out=%q stderr=%q", code, turnOut, stderr)
 	}
-	var resp record
+	var resp store.Record
 	if err := json.Unmarshal([]byte(turnOut), &resp); err != nil {
 		t.Fatalf("parse turn output %q: %v", turnOut, err)
 	}
-	if str(resp["type"]) != "suggestion" || str(resp["text"]) != "已通过自定义网关预测" {
+	if store.Str(resp["type"]) != "suggestion" || store.Str(resp["text"]) != "已通过自定义网关预测" {
 		t.Fatalf("unexpected turn response after setup: %v", resp)
 	}
 

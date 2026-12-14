@@ -14,7 +14,10 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/delete-cloud/next-prompt/internal/engine"
 	"github.com/delete-cloud/next-prompt/internal/llm"
+	"github.com/delete-cloud/next-prompt/internal/platform"
+	"github.com/delete-cloud/next-prompt/internal/store"
 )
 
 type setupMockServer struct {
@@ -91,7 +94,7 @@ func (m *setupMockServer) requests() []setupMockReq {
 	return out
 }
 
-func newTestSetupApp(t *testing.T) app {
+func newTestSetupApp(t *testing.T) store.App {
 	t.Helper()
 	root := t.TempDir()
 	home := filepath.Join(root, "home")
@@ -101,11 +104,11 @@ func newTestSetupApp(t *testing.T) app {
 			t.Fatal(err)
 		}
 	}
-	return app{home: home, data: data}
+	return store.App{Home: home, Data: data}
 }
 
 func TestConfiguredTargetProvidersAndCustom(t *testing.T) {
-	cfg := configuration{
+	cfg := store.Configuration{
 		"custom": json.RawMessage(`{"base_url":"https://gw.example.com/v1","api_key":"k-custom","protocol":"chat","dual_auth":true}`),
 		"providers": json.RawMessage(`{
 			"magpie":{"base_url":"http://127.0.0.1:4444","api_key":"k-magpie"},
@@ -113,7 +116,7 @@ func TestConfiguredTargetProvidersAndCustom(t *testing.T) {
 		}`),
 	}
 
-	gotCustom, err := configuredTarget("custom:fast-model:nothink", cfg)
+	gotCustom, err := engine.ConfiguredTarget("custom:fast-model:nothink", cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +126,7 @@ func TestConfiguredTargetProvidersAndCustom(t *testing.T) {
 		t.Fatalf("unexpected custom target: %+v", gotCustom)
 	}
 
-	gotMagpie, err := configuredTarget("magpie:deepseek/deepseek-flash:nothink", cfg)
+	gotMagpie, err := engine.ConfiguredTarget("magpie:deepseek/deepseek-flash:nothink", cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +135,7 @@ func TestConfiguredTargetProvidersAndCustom(t *testing.T) {
 		t.Fatalf("unexpected magpie target: %+v", gotMagpie)
 	}
 
-	gotOpenAI, err := configuredTarget("openai:gpt-4.1-mini", cfg)
+	gotOpenAI, err := engine.ConfiguredTarget("openai:gpt-4.1-mini", cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,8 +143,8 @@ func TestConfiguredTargetProvidersAndCustom(t *testing.T) {
 		t.Fatalf("unexpected openai target: %+v", gotOpenAI)
 	}
 
-	badCfg := configuration{"providers": json.RawMessage(`"not-an-object"`)}
-	if _, err := configuredTarget("magpie:foo", badCfg); err == nil {
+	badCfg := store.Configuration{"providers": json.RawMessage(`"not-an-object"`)}
+	if _, err := engine.ConfiguredTarget("magpie:foo", badCfg); err == nil {
 		t.Fatalf("expected error on malformed providers JSON")
 	}
 }
@@ -149,14 +152,14 @@ func TestConfiguredTargetProvidersAndCustom(t *testing.T) {
 func TestSetupNonInteractiveCustomChatWithStdinKey(t *testing.T) {
 	a := newTestSetupApp(t)
 	// Seed a foreign key to ensure setup preserves unrelated config fields atomically.
-	if err := a.updateConfig("custom_note", "keep-me"); err != nil {
+	if err := a.UpdateConfig("custom_note", "keep-me"); err != nil {
 		t.Fatal(err)
 	}
 	mock := newOpenAICompatServer(t, []string{"fast-model", "backup-model"}, "一起改掉", http.StatusOK)
 	const secret = "sk-top-secret-12345"
 
 	var out bytes.Buffer
-	err := a.runSetup(setupOptions{
+	err := runSetup(a, setupOptions{
 		provider:    "custom",
 		protocol:    "chat",
 		baseURL:     mock.server.URL,
@@ -178,19 +181,19 @@ func TestSetupNonInteractiveCustomChatWithStdinKey(t *testing.T) {
 		t.Fatalf("unexpected probe requests: %+v", reqs)
 	}
 
-	cfg, err := a.loadConfig()
+	cfg, err := a.LoadConfig()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if string(cfg["custom_note"]) != `"keep-me"` {
 		t.Fatalf("foreign key lost: %s", cfg["custom_note"])
 	}
-	chain := modelChain(cfg)
+	chain := engine.ModelChain(cfg)
 	if len(chain) != 2 || chain[0] != "custom:fast-model:nothink" || chain[1] != "custom:backup-model" {
 		t.Fatalf("unexpected saved model chain: %v", chain)
 	}
 	if runtime.GOOS != "windows" {
-		info, err := os.Stat(a.path("config.json"))
+		info, err := os.Stat(a.Path("config.json"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -206,7 +209,7 @@ func TestSetupNonInteractiveMagpieAndEnvKey(t *testing.T) {
 	t.Setenv("TEST_MAGPIE_KEY", "magpie-secret-key")
 
 	var out bytes.Buffer
-	err := a.runSetup(setupOptions{
+	err := runSetup(a, setupOptions{
 		provider:  "magpie",
 		baseURL:   mock.server.URL,
 		apiKeyEnv: "TEST_MAGPIE_KEY",
@@ -219,18 +222,18 @@ func TestSetupNonInteractiveMagpieAndEnvKey(t *testing.T) {
 		t.Fatalf("magpie setup output leaked key: %s", out.String())
 	}
 
-	cfg, err := a.loadConfig()
+	cfg, err := a.LoadConfig()
 	if err != nil {
 		t.Fatal(err)
 	}
-	magpieCfg, ok, err := loadProviderEntry("magpie", cfg)
+	magpieCfg, ok, err := engine.LoadProviderEntry("magpie", cfg)
 	if err != nil || !ok {
 		t.Fatalf("loadProviderEntry(magpie): ok=%v err=%v", ok, err)
 	}
 	if magpieCfg.BaseURL != mock.server.URL || magpieCfg.APIKey != "magpie-secret-key" {
 		t.Fatalf("unexpected providers.magpie: %+v", magpieCfg)
 	}
-	chain := modelChain(cfg)
+	chain := engine.ModelChain(cfg)
 	if len(chain) != 1 || chain[0] != "magpie:deepseek/deepseek-flash:nothink" {
 		t.Fatalf("unexpected model chain (double prefix?): %v", chain)
 	}
@@ -242,7 +245,7 @@ func TestSetupProbeFailureAndFlags(t *testing.T) {
 
 	// 1. Failing probe blocks save by default.
 	var out bytes.Buffer
-	err := a.runSetup(setupOptions{
+	err := runSetup(a, setupOptions{
 		provider: "custom",
 		protocol: "chat",
 		baseURL:  mock.server.URL,
@@ -251,13 +254,13 @@ func TestSetupProbeFailureAndFlags(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "probe failed") {
 		t.Fatalf("expected probe failure error, got %v", err)
 	}
-	if exists(a.path("config.json")) {
+	if platform.Exists(a.Path("config.json")) {
 		t.Fatalf("failed probe should not have written config.json")
 	}
 
 	// 2. --force saves even when probe fails.
 	out.Reset()
-	err = a.runSetup(setupOptions{
+	err = runSetup(a, setupOptions{
 		provider: "custom",
 		protocol: "chat",
 		baseURL:  mock.server.URL,
@@ -267,14 +270,14 @@ func TestSetupProbeFailureAndFlags(t *testing.T) {
 	if err != nil {
 		t.Fatalf("--force should allow saving despite failed probe: %v", err)
 	}
-	if !exists(a.path("config.json")) {
+	if !platform.Exists(a.Path("config.json")) {
 		t.Fatalf("expected config.json written with --force")
 	}
 
 	// 3. --no-probe skips hitting the server completely.
 	beforeReqs := len(mock.requests())
 	out.Reset()
-	err = a.runSetup(setupOptions{
+	err = runSetup(a, setupOptions{
 		provider: "custom",
 		protocol: "chat",
 		baseURL:  mock.server.URL,
@@ -309,7 +312,7 @@ func TestSetupValidationErrors(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var out bytes.Buffer
-			err := a.runSetup(tc.opts, strings.NewReader(""), &out, false)
+			err := runSetup(a, tc.opts, strings.NewReader(""), &out, false)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("got err=%v, want substring %q", err, tc.want)
 			}
@@ -321,24 +324,24 @@ func TestSetupInteractiveWizardMagpieAndCustomFallback(t *testing.T) {
 	// 1. Interactive Magpie auto-detect flow (with explicitly configured local Magpie URL).
 	a1 := newTestSetupApp(t)
 	magpieMock := newOpenAICompatServer(t, []string{"zeta/large", "auto/fast", "deepseek/deepseek-flash"}, "继续", http.StatusOK)
-	if err := a1.updateConfig("providers", map[string]providerConfig{"magpie": {BaseURL: magpieMock.server.URL}}); err != nil {
+	if err := a1.UpdateConfig("providers", map[string]engine.ProviderConfig{"magpie": {BaseURL: magpieMock.server.URL}}); err != nil {
 		t.Fatal(err)
 	}
 
 	// Answers: provider=1 (magpie), baseURL=Enter (default), apiKey=Enter (default), model=1 (auto/fast prioritized), install=n
 	input1 := strings.Join([]string{"1", "", "", "1", "n"}, "\n") + "\n"
 	var out1 bytes.Buffer
-	if err := a1.runSetup(setupOptions{}, strings.NewReader(input1), &out1, true); err != nil {
+	if err := runSetup(a1, setupOptions{}, strings.NewReader(input1), &out1, true); err != nil {
 		t.Fatalf("interactive magpie setup failed: %v\nout=%s", err, out1.String())
 	}
 	if !strings.Contains(out1.String(), "detected: 3 models") {
 		t.Fatalf("expected Magpie auto-detection banner in output:\n%s", out1.String())
 	}
-	cfg1, err := a1.loadConfig()
+	cfg1, err := a1.LoadConfig()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if chain := modelChain(cfg1); len(chain) != 1 || chain[0] != "magpie:auto/fast" {
+	if chain := engine.ModelChain(cfg1); len(chain) != 1 || chain[0] != "magpie:auto/fast" {
 		t.Fatalf("expected prioritized model magpie:auto/fast, got %v", chain)
 	}
 
@@ -348,7 +351,7 @@ func TestSetupInteractiveWizardMagpieAndCustomFallback(t *testing.T) {
 	// Answers: provider=custom, baseURL, protocol=messages, apiKey, dual-auth=y, model=my-claude:nothink, install=n
 	input2 := strings.Join([]string{"custom", customMock.server.URL, "messages", "secret-msg-key", "y", "my-claude:nothink", "n"}, "\n") + "\n"
 	var out2 bytes.Buffer
-	if err := a2.runSetup(setupOptions{}, strings.NewReader(input2), &out2, true); err != nil {
+	if err := runSetup(a2, setupOptions{}, strings.NewReader(input2), &out2, true); err != nil {
 		t.Fatalf("interactive custom setup failed: %v\nout=%s", err, out2.String())
 	}
 	if !strings.Contains(out2.String(), "enter a model ID manually") {
@@ -370,7 +373,7 @@ func TestSetupInteractiveWizardMagpieAndCustomFallback(t *testing.T) {
 
 func TestDescribeProviderTargetNeverLeaksKey(t *testing.T) {
 	const secret = "sk-never-print-me"
-	cfg := configuration{
+	cfg := store.Configuration{
 		"custom": json.RawMessage(`{"base_url":"https://api.example.com/v1","api_key":"` + secret + `","protocol":"chat","dual_auth":true}`),
 	}
 	summary := describeProviderTarget("custom", cfg)
@@ -383,10 +386,10 @@ func TestDescribeProviderTargetNeverLeaksKey(t *testing.T) {
 }
 
 func TestResolveModelsTargetWithProviderFlag(t *testing.T) {
-	cfg := configuration{
+	cfg := store.Configuration{
 		"custom": json.RawMessage(`{"base_url":"https://api.example.com/v1","api_key":"k","protocol":"chat"}`),
 	}
-	target, err := resolveModelsTarget("custom", "", cfg)
+	target, err := engine.ResolveModelsTarget("custom", "", cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -398,7 +401,7 @@ func TestResolveModelsTargetWithProviderFlag(t *testing.T) {
 	t.Setenv("NEXT_PROMPT_BASE_URL", "")
 	t.Setenv("NEXT_PROMPT_TOKEN", "")
 	t.Setenv("MAGPIE_BASE_URL", "http://127.0.0.1:1")
-	if _, err := resolveModelsTarget("", "", configuration{}); err == nil || !strings.Contains(err.Error(), "next-prompt setup") {
+	if _, err := engine.ResolveModelsTarget("", "", store.Configuration{}); err == nil || !strings.Contains(err.Error(), "next-prompt setup") {
 		t.Fatalf("expected setup guidance error, got %v", err)
 	}
 }
@@ -410,7 +413,7 @@ func TestSetupOriginChangeDoesNotReuseSavedOrAmbientKey(t *testing.T) {
 
 	var out bytes.Buffer
 	// Initial custom setup on origin 1 with a secret key.
-	if err := a.runSetup(setupOptions{
+	if err := runSetup(a, setupOptions{
 		provider: "custom",
 		protocol: "chat",
 		baseURL:  srv1.server.URL,
@@ -422,7 +425,7 @@ func TestSetupOriginChangeDoesNotReuseSavedOrAmbientKey(t *testing.T) {
 
 	// Changing to origin 2 without explicit credential choice must fail and NOT contact srv2.
 	out.Reset()
-	err := a.runSetup(setupOptions{
+	err := runSetup(a, setupOptions{
 		provider: "custom",
 		protocol: "chat",
 		baseURL:  srv2.server.URL,
@@ -437,7 +440,7 @@ func TestSetupOriginChangeDoesNotReuseSavedOrAmbientKey(t *testing.T) {
 
 	// Passing --clear-api-key explicitly allows switching origin without sending origin1's key.
 	out.Reset()
-	if err := a.runSetup(setupOptions{
+	if err := runSetup(a, setupOptions{
 		provider:    "custom",
 		protocol:    "chat",
 		baseURL:     srv2.server.URL,
@@ -453,7 +456,7 @@ func TestSetupOriginChangeDoesNotReuseSavedOrAmbientKey(t *testing.T) {
 	// Built-in provider pointed at a foreign origin must NOT silently forward ambient env key.
 	t.Setenv("OPENAI_API_KEY", "ambient-openai-secret")
 	out.Reset()
-	err = a.runSetup(setupOptions{
+	err = runSetup(a, setupOptions{
 		provider:    "openai",
 		baseURL:     srv2.server.URL,
 		clearAPIKey: true,
@@ -466,7 +469,7 @@ func TestSetupOriginChangeDoesNotReuseSavedOrAmbientKey(t *testing.T) {
 	// Ollama is NOT exempted when OLLAMA_API_KEY is set and origin changes.
 	t.Setenv("OLLAMA_API_KEY", "ambient-ollama-secret")
 	out.Reset()
-	err = a.runSetup(setupOptions{
+	err = runSetup(a, setupOptions{
 		provider:    "ollama",
 		baseURL:     srv2.server.URL,
 		clearAPIKey: true,
@@ -480,7 +483,7 @@ func TestSetupOriginChangeDoesNotReuseSavedOrAmbientKey(t *testing.T) {
 	t.Setenv("MAGPIE_BASE_URL", srv2.server.URL)
 	t.Setenv("MAGPIE_API_KEY", "ambient-magpie-secret")
 	beforeSrv2 := len(srv2.requests())
-	_, quickItems := probeMagpieQuick(configuration{
+	_, quickItems := engine.ProbeMagpieQuick(store.Configuration{
 		"providers": json.RawMessage(`{"magpie":{"api_key":"saved-magpie-secret"}}`),
 	})
 	if quickItems != nil || len(srv2.requests()) != beforeSrv2 {
@@ -489,7 +492,7 @@ func TestSetupOriginChangeDoesNotReuseSavedOrAmbientKey(t *testing.T) {
 	}
 
 	// probeMagpieQuick must NOT auto-probe an explicitly configured foreign URL when MAGPIE_API_KEY is in env.
-	_, quickItems2 := probeMagpieQuick(configuration{
+	_, quickItems2 := engine.ProbeMagpieQuick(store.Configuration{
 		"providers": json.RawMessage(`{"magpie":{"base_url":"` + srv2.server.URL + `"}}`),
 	})
 	if quickItems2 != nil || len(srv2.requests()) != beforeSrv2 {
@@ -501,7 +504,7 @@ func TestSetupOriginChangeDoesNotReuseSavedOrAmbientKey(t *testing.T) {
 	t.Setenv("OPENAI_BASE_URL", srv2.server.URL)
 	t.Setenv("OPENAI_API_KEY", "ambient-openai-secret")
 	out.Reset()
-	err = a.runSetup(setupOptions{
+	err = runSetup(a, setupOptions{
 		provider: "custom",
 		protocol: "chat",
 		baseURL:  srv1.server.URL,
@@ -522,7 +525,7 @@ func TestSetupOriginChangeDoesNotReuseSavedOrAmbientKey(t *testing.T) {
 
 	// Interactive origin change rejects bare Enter (requires explicit key or 'none').
 	out.Reset()
-	err = a.runSetup(setupOptions{
+	err = runSetup(a, setupOptions{
 		provider: "custom",
 		protocol: "chat",
 		baseURL:  srv1.server.URL,
@@ -538,14 +541,14 @@ func TestSetupRedactsURLSecretsAndReadsBoundedStdinLine(t *testing.T) {
 	var out bytes.Buffer
 
 	// Error messages must never echo credentials or query tokens.
-	if err := validateBaseURL("https://user:topsecret@api.example.com/v1"); err == nil || strings.Contains(err.Error(), "topsecret") {
+	if err := engine.ValidateBaseURL("https://user:topsecret@api.example.com/v1"); err == nil || strings.Contains(err.Error(), "topsecret") {
 		t.Fatalf("validateBaseURL leaked credential or accepted bad URL: %v", err)
 	}
-	if err := validateBaseURL("https://api.example.com/v1?api_key=querysecret"); err == nil || strings.Contains(err.Error(), "querysecret") {
+	if err := engine.ValidateBaseURL("https://api.example.com/v1?api_key=querysecret"); err == nil || strings.Contains(err.Error(), "querysecret") {
 		t.Fatalf("validateBaseURL leaked query token or accepted query URL: %v", err)
 	}
 	// Summary strips credentials and query tokens even from legacy pre-existing config.
-	legacyCfg := configuration{
+	legacyCfg := store.Configuration{
 		"custom": json.RawMessage(`{"base_url":"https://user:pw@api.example.com/v1?token=qsecret","protocol":"chat"}`),
 	}
 	summary := describeProviderTarget("custom", legacyCfg)
@@ -560,7 +563,7 @@ func TestSetupRedactsURLSecretsAndReadsBoundedStdinLine(t *testing.T) {
 		_, _ = io.WriteString(pw, "line-key-no-eof\n")
 		// Intentionally keep pw open until test finishes.
 	}()
-	if err := a.runSetup(setupOptions{
+	if err := runSetup(a, setupOptions{
 		provider:    "custom",
 		protocol:    "chat",
 		baseURL:     "https://api.example.com/v1",
@@ -574,7 +577,7 @@ func TestSetupRedactsURLSecretsAndReadsBoundedStdinLine(t *testing.T) {
 	// Exact 8192-byte key + newline must succeed, while 8193 bytes is rejected.
 	exactLimit := strings.Repeat("k", maxSetupSecretBytes) + "\n"
 	out.Reset()
-	if err := a.runSetup(setupOptions{
+	if err := runSetup(a, setupOptions{
 		provider:    "custom",
 		protocol:    "chat",
 		baseURL:     "https://api.example.com/v1",
@@ -588,7 +591,7 @@ func TestSetupRedactsURLSecretsAndReadsBoundedStdinLine(t *testing.T) {
 	// Oversized --api-key-stdin is rejected instead of silently truncated.
 	oversized := strings.Repeat("a", maxSetupSecretBytes+1) + "\n"
 	out.Reset()
-	err := a.runSetup(setupOptions{
+	err := runSetup(a, setupOptions{
 		provider:    "custom",
 		protocol:    "chat",
 		baseURL:     "https://api.example.com/v1",
@@ -603,11 +606,11 @@ func TestSetupRedactsURLSecretsAndReadsBoundedStdinLine(t *testing.T) {
 
 func TestLegacyCustomIgnoresMalformedSiblingProviderAndConcurrentMerge(t *testing.T) {
 	// Legacy custom resolves even when an unrelated sibling providers entry is malformed.
-	cfg := configuration{
+	cfg := store.Configuration{
 		"custom":    json.RawMessage(`{"base_url":"https://custom.example.com","protocol":"chat","api_key":"k"}`),
 		"providers": json.RawMessage(`{"openai":"not-an-object"}`),
 	}
-	target, err := providerTarget("custom", cfg)
+	target, err := engine.ProviderTarget("custom", cfg)
 	if err != nil || target.BaseURL != "https://custom.example.com" {
 		t.Fatalf("legacy custom broken by sibling providers entry: target=%+v err=%v", target, err)
 	}
@@ -628,14 +631,14 @@ func TestLegacyCustomIgnoresMalformedSiblingProviderAndConcurrentMerge(t *testin
 
 	// Case A: concurrent edit to openai while magpie setup is probing -> both preserved.
 	concurrentHook = func() {
-		_ = a.mutateConfig(func(c configuration) error {
-			raw, _ := json.Marshal(map[string]providerConfig{"openai": {APIKey: "concurrent-openai-key"}})
+		_ = a.MutateConfig(func(c store.Configuration) error {
+			raw, _ := json.Marshal(map[string]engine.ProviderConfig{"openai": {APIKey: "concurrent-openai-key"}})
 			c["providers"] = raw
 			return nil
 		})
 	}
 	var out bytes.Buffer
-	if err := a.runSetup(setupOptions{
+	if err := runSetup(a, setupOptions{
 		provider: "magpie",
 		baseURL:  srv.URL,
 		apiKey:   "magpie-key",
@@ -643,27 +646,27 @@ func TestLegacyCustomIgnoresMalformedSiblingProviderAndConcurrentMerge(t *testin
 	}, strings.NewReader(""), &out, false); err != nil {
 		t.Fatalf("magpie setup with concurrent openai edit failed: %v", err)
 	}
-	saved, err := a.loadConfig()
+	saved, err := a.LoadConfig()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if o, ok, err := loadProviderEntry("openai", saved); err != nil || !ok || o.APIKey != "concurrent-openai-key" {
+	if o, ok, err := engine.LoadProviderEntry("openai", saved); err != nil || !ok || o.APIKey != "concurrent-openai-key" {
 		t.Fatalf("concurrent openai provider lost: %+v ok=%v err=%v", o, ok, err)
 	}
-	if m, ok, err := loadProviderEntry("magpie", saved); err != nil || !ok || m.APIKey != "magpie-key" {
+	if m, ok, err := engine.LoadProviderEntry("magpie", saved); err != nil || !ok || m.APIKey != "magpie-key" {
 		t.Fatalf("magpie provider not saved: %+v ok=%v err=%v", m, ok, err)
 	}
 
 	// Case B: concurrent edit to SAME provider (magpie) during probe -> rejected with conflict.
 	hitOnce = sync.Once{}
 	concurrentHook = func() {
-		_ = a.mutateConfig(func(c configuration) error {
-			raw, _ := json.Marshal(map[string]providerConfig{"magpie": {BaseURL: srv.URL, APIKey: "other-writer"}})
+		_ = a.MutateConfig(func(c store.Configuration) error {
+			raw, _ := json.Marshal(map[string]engine.ProviderConfig{"magpie": {BaseURL: srv.URL, APIKey: "other-writer"}})
 			c["providers"] = raw
 			return nil
 		})
 	}
-	err = a.runSetup(setupOptions{
+	err = runSetup(a, setupOptions{
 		provider: "magpie",
 		baseURL:  srv.URL,
 		apiKey:   "my-new-key",
@@ -694,7 +697,7 @@ func TestSetupProbeRejectsEmptyTruncatedAndErrorText(t *testing.T) {
 			mode = tc
 			a := newTestSetupApp(t)
 			var out bytes.Buffer
-			err := a.runSetup(setupOptions{
+			err := runSetup(a, setupOptions{
 				provider: "custom",
 				protocol: "chat",
 				baseURL:  srv.URL,
@@ -706,7 +709,7 @@ func TestSetupProbeRejectsEmptyTruncatedAndErrorText(t *testing.T) {
 			if strings.Contains(err.Error(), "secret-upstream-token") || strings.Contains(out.String(), "secret-upstream-token") {
 				t.Fatalf("mode=%s: leaked raw response text: err=%v out=%s", tc, err, out.String())
 			}
-			if exists(a.path("config.json")) {
+			if platform.Exists(a.Path("config.json")) {
 				t.Fatalf("mode=%s: failed probe must not write config.json", tc)
 			}
 		})
@@ -725,18 +728,18 @@ func TestSetupInteractiveBaseURLPreservesOfficialURLOverAmbientEnv(t *testing.T)
 	// 4) Install: n
 	input := strings.Join([]string{"https://api.openai.com", "none", "gpt-4.1-mini", "n"}, "\n") + "\n"
 	var out bytes.Buffer
-	err := a.runSetup(setupOptions{
+	err := runSetup(a, setupOptions{
 		provider: "openai",
 		noProbe:  true,
 	}, strings.NewReader(input), &out, true)
 	if err != nil {
 		t.Fatalf("interactive openai setup failed: %v\nout=%s", err, out.String())
 	}
-	cfg, err := a.loadConfig()
+	cfg, err := a.LoadConfig()
 	if err != nil {
 		t.Fatal(err)
 	}
-	entry, ok, err := loadProviderEntry("openai", cfg)
+	entry, ok, err := engine.LoadProviderEntry("openai", cfg)
 	if err != nil || !ok {
 		t.Fatalf("loadProviderEntry(openai): ok=%v err=%v", ok, err)
 	}
@@ -747,22 +750,22 @@ func TestSetupInteractiveBaseURLPreservesOfficialURLOverAmbientEnv(t *testing.T)
 	// Without OPENAI_BASE_URL set, resetting from custom URL back to official URL clears entry.BaseURL.
 	a2 := newTestSetupApp(t)
 	t.Setenv("OPENAI_BASE_URL", "")
-	if err := a2.updateConfig("providers", map[string]providerConfig{"openai": {BaseURL: "https://proxy.example.com"}}); err != nil {
+	if err := a2.UpdateConfig("providers", map[string]engine.ProviderConfig{"openai": {BaseURL: "https://proxy.example.com"}}); err != nil {
 		t.Fatal(err)
 	}
 	var out2 bytes.Buffer
-	err = a2.runSetup(setupOptions{
+	err = runSetup(a2, setupOptions{
 		provider: "openai",
 		noProbe:  true,
 	}, strings.NewReader(input), &out2, true)
 	if err != nil {
 		t.Fatalf("interactive openai reset failed: %v\nout=%s", err, out2.String())
 	}
-	cfg2, err := a2.loadConfig()
+	cfg2, err := a2.LoadConfig()
 	if err != nil {
 		t.Fatal(err)
 	}
-	entry2, _, err := loadProviderEntry("openai", cfg2)
+	entry2, _, err := engine.LoadProviderEntry("openai", cfg2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -774,7 +777,7 @@ func TestSetupInteractiveBaseURLPreservesOfficialURLOverAmbientEnv(t *testing.T)
 func TestDescribeProviderTargetNormalizesSchemelessOllamaHost(t *testing.T) {
 	t.Setenv("OLLAMA_HOST", "127.0.0.1:11434")
 	t.Setenv("OLLAMA_API_KEY", "")
-	summary := describeProviderTarget("ollama", configuration{})
+	summary := describeProviderTarget("ollama", store.Configuration{})
 	if strings.Contains(summary, "<invalid-url>") || !strings.Contains(summary, "http://127.0.0.1:11434") {
 		t.Fatalf("describeProviderTarget(ollama) = %q, want normalized http://127.0.0.1:11434", summary)
 	}

@@ -7,19 +7,24 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/delete-cloud/next-prompt/internal/engine"
+	"github.com/delete-cloud/next-prompt/internal/platform"
+	"github.com/delete-cloud/next-prompt/internal/store"
+	"github.com/delete-cloud/next-prompt/internal/testutil"
 )
 
 func TestStatusDisableEnvCorruptConfigShimLabelTailErrorsAndT3Env(t *testing.T) {
-	clearModelEnv(t)
+	testutil.ClearModelEnv(t)
 	t.Setenv("NP_SHADOW_T3_STATE", "")
 
 	t.Run("NEXT_PROMPT_DISABLE reflected in status and on warns", func(t *testing.T) {
-		a := app{home: t.TempDir(), data: t.TempDir()}
-		t.Setenv("NEXT_PROMPT_HOME", a.data)
-		t.Setenv("HOME", a.home)
+		a := store.App{Home: t.TempDir(), Data: t.TempDir()}
+		t.Setenv("NEXT_PROMPT_HOME", a.Data)
+		t.Setenv("HOME", a.Home)
 		t.Setenv("NEXT_PROMPT_DISABLE", "1")
 
-		out, err := captureStdout(t, a.status)
+		out, err := testutil.CaptureStdout(t, func() error { return status(a) })
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -29,7 +34,7 @@ func TestStatusDisableEnvCorruptConfigShimLabelTailErrorsAndT3Env(t *testing.T) 
 
 		// next-prompt on must warn that NEXT_PROMPT_DISABLE is still set.
 		var code int
-		onOut, err := captureStdout(t, func() error {
+		onOut, err := testutil.CaptureStdout(t, func() error {
 			code = run([]string{"on"})
 			return nil
 		})
@@ -42,32 +47,32 @@ func TestStatusDisableEnvCorruptConfigShimLabelTailErrorsAndT3Env(t *testing.T) 
 	})
 
 	t.Run("corrupt config fails loudly without writing errors.log", func(t *testing.T) {
-		a := app{home: t.TempDir(), data: t.TempDir()}
-		if err := os.WriteFile(a.path("config.json"), []byte("{corrupt"), 0600); err != nil {
+		a := store.App{Home: t.TempDir(), Data: t.TempDir()}
+		if err := os.WriteFile(a.Path("config.json"), []byte("{corrupt"), 0600); err != nil {
 			t.Fatal(err)
 		}
-		if err := a.status(); err == nil {
+		if err := status(a); err == nil {
 			t.Fatalf("status() unexpectedly succeeded on corrupt config.json")
 		}
-		if exists(a.path("errors.log")) {
+		if platform.Exists(a.Path("errors.log")) {
 			t.Fatalf("status() wrote errors.log on corrupt config.json")
 		}
 	})
 
 	t.Run("np-claude labeled Claude shim not ACP adapter", func(t *testing.T) {
-		a := app{home: t.TempDir(), data: t.TempDir()}
+		a := store.App{Home: t.TempDir(), Data: t.TempDir()}
 		launcherName := "np-claude"
 		if runtime.GOOS == "windows" {
 			launcherName = "np-claude.cmd"
 		}
-		launcherPath := a.path(filepath.Join("runtime", "launchers", launcherName))
+		launcherPath := a.Path(filepath.Join("runtime", "launchers", launcherName))
 		if err := os.MkdirAll(filepath.Dir(launcherPath), 0700); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(launcherPath, []byte("stub\n"), 0700); err != nil {
 			t.Fatal(err)
 		}
-		out, err := captureStdout(t, a.status)
+		out, err := testutil.CaptureStdout(t, func() error { return status(a) })
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -80,7 +85,7 @@ func TestStatusDisableEnvCorruptConfigShimLabelTailErrorsAndT3Env(t *testing.T) 
 	})
 
 	t.Run("errors.log read via tail and NP_SHADOW_T3_STATE honored", func(t *testing.T) {
-		a := app{home: t.TempDir(), data: t.TempDir()}
+		a := store.App{Home: t.TempDir(), Data: t.TempDir()}
 		var b strings.Builder
 		for i := 0; i < 2000; i++ {
 			fmt.Fprintf(&b, "2026-12-14T00:00:00 hook \"padding error line %04d %s\"\n", i, strings.Repeat("x", 60))
@@ -88,7 +93,7 @@ func TestStatusDisableEnvCorruptConfigShimLabelTailErrorsAndT3Env(t *testing.T) 
 		for i := 1; i <= 5; i++ {
 			fmt.Fprintf(&b, "2026-12-14T01:00:0%d final-err-%d\n", i, i)
 		}
-		if err := os.WriteFile(a.path("errors.log"), []byte(b.String()), 0600); err != nil {
+		if err := os.WriteFile(a.Path("errors.log"), []byte(b.String()), 0600); err != nil {
 			t.Fatal(err)
 		}
 		t3Dir := t.TempDir()
@@ -97,7 +102,7 @@ func TestStatusDisableEnvCorruptConfigShimLabelTailErrorsAndT3Env(t *testing.T) 
 		}
 		t.Setenv("NP_SHADOW_T3_STATE", t3Dir)
 
-		out, err := captureStdout(t, a.status)
+		out, err := testutil.CaptureStdout(t, func() error { return status(a) })
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -111,10 +116,10 @@ func TestStatusDisableEnvCorruptConfigShimLabelTailErrorsAndT3Env(t *testing.T) 
 }
 
 func TestMainFlagValidationHistoryAndHelpUsage(t *testing.T) {
-	clearModelEnv(t)
-	a := app{home: t.TempDir(), data: t.TempDir()}
-	t.Setenv("NEXT_PROMPT_HOME", a.data)
-	t.Setenv("HOME", a.home)
+	testutil.ClearModelEnv(t)
+	a := store.App{Home: t.TempDir(), Data: t.TempDir()}
+	t.Setenv("NEXT_PROMPT_HOME", a.Data)
+	t.Setenv("HOME", a.Home)
 
 	// 1. Positive-finite --days across prune, doctor, report, seed, replay.
 	for _, cmd := range []string{"prune", "doctor", "report", "seed", "replay"} {
@@ -138,24 +143,24 @@ func TestMainFlagValidationHistoryAndHelpUsage(t *testing.T) {
 	}
 
 	// 3. history dedupes and trims trailing empty comma, rejects bare comma, fails on corrupt config.
-	if err := a.history([]string{"recall,recall"}); err != nil {
+	if err := history(a, []string{"recall,recall"}); err != nil {
 		t.Fatalf("history recall,recall err = %v", err)
 	}
-	cfg, err := a.loadConfig()
+	cfg, err := a.LoadConfig()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := historyOrder(cfg); len(got) != 1 || got[0] != "recall" {
+	if got := engine.HistoryOrder(cfg); len(got) != 1 || got[0] != "recall" {
 		t.Fatalf("history recall,recall stored %v, want [recall]", got)
 	}
-	if err := a.history([]string{"recall,"}); err != nil {
+	if err := history(a, []string{"recall,"}); err != nil {
 		t.Fatalf("history recall, err = %v", err)
 	}
-	cfg, _ = a.loadConfig()
-	if got := historyOrder(cfg); len(got) != 1 || got[0] != "recall" {
+	cfg, _ = a.LoadConfig()
+	if got := engine.HistoryOrder(cfg); len(got) != 1 || got[0] != "recall" {
 		t.Fatalf("history recall, stored %v, want [recall]", got)
 	}
-	if err := a.history([]string{","}); err == nil {
+	if err := history(a, []string{","}); err == nil {
 		t.Fatalf("history ',' unexpectedly succeeded")
 	}
 
@@ -171,7 +176,7 @@ func TestMainFlagValidationHistoryAndHelpUsage(t *testing.T) {
 		"models":   "<filter>",
 		"probe":    "<id>",
 	} {
-		out, err := captureStdout(t, func() error {
+		out, err := testutil.CaptureStdout(t, func() error {
 			if code := run([]string{cmd, "--help"}); code != 0 {
 				return fmt.Errorf("%s --help exited %d", cmd, code)
 			}
@@ -197,14 +202,14 @@ func TestMainFlagValidationHistoryAndHelpUsage(t *testing.T) {
 	}
 
 	// 6. history inspect fails loudly on corrupt config.json without creating errors.log.
-	bad := app{home: t.TempDir(), data: t.TempDir()}
-	if err := os.WriteFile(bad.path("config.json"), []byte("{corrupt"), 0600); err != nil {
+	bad := store.App{Home: t.TempDir(), Data: t.TempDir()}
+	if err := os.WriteFile(bad.Path("config.json"), []byte("{corrupt"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := bad.history(nil); err == nil {
+	if err := history(bad, nil); err == nil {
 		t.Fatalf("history(nil) unexpectedly succeeded on corrupt config.json")
 	}
-	if exists(bad.path("errors.log")) {
+	if platform.Exists(bad.Path("errors.log")) {
 		t.Fatalf("history(nil) wrote errors.log on corrupt config.json")
 	}
 }

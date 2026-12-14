@@ -38,7 +38,16 @@ The first matching rule wins.
 
 ## Command reference
 
-Run `next-prompt --help` to list commands. The tables cover all 30 command names in v0.2.0, with `off` and `on` paired in one row. Numbers in optional flags show defaults.
+Run `next-prompt`, `next-prompt --help`, `next-prompt -h` or `next-prompt help` to list commands by workflow. Use `next-prompt help <command>`, `next-prompt <command> --help` or `next-prompt <command> -h` for usage, flags, defaults and examples.
+
+```sh
+next-prompt help setup
+next-prompt replay --help
+```
+
+Help exits with code 0. Unknown commands and invalid CLI flags exit with code 2. Proxy commands forward child arguments, so `next-prompt np-acp goose --help` requests Goose’s help and `next-prompt claude-shim --help` forwards to Claude Code (use `next-prompt help claude-shim` for shim help).
+
+The tables cover all 30 command names in v0.2.0, with `off` and `on` paired in one row. Numbers in optional flags show defaults.
 
 ### Setup and controls
 

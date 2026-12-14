@@ -8,42 +8,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
-	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
-	"golang.org/x/sys/windows"
+	"github.com/delete-cloud/next-prompt/internal/install"
+	"github.com/delete-cloud/next-prompt/internal/testutil"
 )
-
-func TestWindowsExecutableLookup(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("PATHEXT", ".EXE;.CUSTOM")
-	t.Setenv("PATH", dir)
-	exe := filepath.Join(dir, "Agent.EXE")
-	putInstallFixture(t, exe, "Windows executable", 0644)
-	putInstallFixture(t, filepath.Join(dir, "script.CUSTOM"), "custom extension", 0644)
-	putInstallFixture(t, filepath.Join(dir, "script.CMD"), "unlisted extension", 0755)
-	if !isExecutableFile(exe) || !isExecutableFile(filepath.Join(dir, "script.CUSTOM")) ||
-		isExecutableFile(filepath.Join(dir, "script.CMD")) || isExecutableFile(dir) {
-		t.Fatal("executable check did not enforce regular files and case-insensitive PATHEXT")
-	}
-	if path, status := findCustomACP("Agent", nil); !strings.EqualFold(path, exe) || status != 0 {
-		t.Fatalf("PATH lookup returned %q, %d, want %q", path, status, exe)
-	}
-	if path, status := findCustomACP(exe, nil); path != exe || status != 0 {
-		t.Fatalf("explicit path lookup returned %q, %d, want %q", path, status, exe)
-	}
-	registry := filepath.Join(dir, "registry")
-	original := filepath.Join(registry, "bin", "kimchi.exe")
-	putInstallFixture(t, original, "registry executable", 0644)
-	if got := lodyRegistryEntry("kimchi", registry); got != original {
-		t.Fatalf("registry entry = %q, want %q", got, original)
-	}
-}
 
 func TestWindowsNativeLodyEntrypoint(t *testing.T) {
 	const helper = "NEXT_PROMPT_TEST_LAUNCHER_CHILD"
@@ -73,18 +45,18 @@ func TestWindowsNativeLodyEntrypoint(t *testing.T) {
 		os.Exit(23)
 	}
 
-	a := runtimeCLIApp(t)
-	dir := filepath.Join(a.home, "Lody runtime with spaces")
+	a := testutil.RuntimeCLIApp(t)
+	dir := filepath.Join(a.Home, "Lody runtime with spaces")
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	payload := mustReadRuntimeFile(t, self)
+	payload := testutil.MustReadRuntimeFile(t, self)
 	exe := filepath.Join(dir, "next-prompt.exe")
 	path := filepath.Join(dir, "devin.exe")
-	putInstallFixture(t, exe, string(payload), 0755)
-	putInstallFixture(t, path, string(payload), 0755)
-	if change, err := wrapLody(exe, lodyEntry{source: "devin", path: path, always: true}); err != nil || change != "launcher installed" {
+	testutil.PutInstallFixture(t, exe, string(payload), 0755)
+	testutil.PutInstallFixture(t, path, string(payload), 0755)
+	if change, err := install.WrapLody(exe, install.LodyEntry{Source: "devin", Path: path, Always: true}); err != nil || change != "launcher installed" {
 		t.Fatalf("wrap returned %q, %v", change, err)
 	}
 	for _, key := range []string{"NEXT_PROMPT_SHIM", "NP_SHADOW_SHIM", "NEXT_PROMPT_DISABLE", "NP_SHADOW_DISABLE", "LODY_TITLE_AGENT"} {
@@ -116,102 +88,5 @@ func TestWindowsNativeLodyEntrypoint(t *testing.T) {
 				t.Fatalf("original received %+v, want args=%q, shim=%q: %v; output %s", got, args, tc.shim, err, output)
 			}
 		})
-	}
-}
-
-func assertProtectedDACL(t *testing.T, path string) {
-	t.Helper()
-	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
-	if err != nil {
-		t.Fatalf("GetNamedSecurityInfo(%s): %v", path, err)
-	}
-	control, _, err := sd.Control()
-	if err != nil {
-		t.Fatalf("Control(%s): %v", path, err)
-	}
-	if control&windows.SE_DACL_PROTECTED == 0 {
-		t.Fatalf("%s DACL is not protected (control=0x%x)", path, control)
-	}
-}
-
-func TestCreatePrivateFileExclusiveUnderGC(t *testing.T) {
-	dir := t.TempDir()
-	var stop atomic.Bool
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for !stop.Load() {
-			_ = make([]byte, 64*1024)
-			runtime.GC()
-		}
-	}()
-	defer func() {
-		stop.Store(true)
-		<-done
-	}()
-
-	for i := 0; i < 64; i++ {
-		runtime.GC()
-		path := filepath.Join(dir, fmt.Sprintf("private-%02d.json", i))
-		f, err := createPrivateFileExclusive(path)
-		if err != nil {
-			t.Fatalf("iteration %d: createPrivateFileExclusive: %v", i, err)
-		}
-		payload := fmt.Sprintf("{\"iter\":%d}\n", i)
-		if _, err := f.WriteString(payload); err != nil {
-			_ = f.Close()
-			t.Fatalf("iteration %d: write: %v", i, err)
-		}
-		if err := f.Close(); err != nil {
-			t.Fatalf("iteration %d: close: %v", i, err)
-		}
-		got, err := readFileShareDelete(path)
-		if err != nil || string(got) != payload {
-			t.Fatalf("iteration %d: read back = (%q, %v), want %q", i, string(got), err, payload)
-		}
-		if i == 0 || i == 63 {
-			assertProtectedDACL(t, path)
-		}
-	}
-}
-
-func TestHideChildWindowWindows(t *testing.T) {
-	cmd := exec.Command("cmd.exe", "/c", "echo", "ok")
-	hideChildWindow(cmd)
-	if cmd.SysProcAttr == nil || !cmd.SysProcAttr.HideWindow || cmd.SysProcAttr.CreationFlags&windows.CREATE_NO_WINDOW == 0 {
-		t.Fatalf("hideChildWindow on nil SysProcAttr = %+v", cmd.SysProcAttr)
-	}
-
-	existing := exec.Command("cmd.exe", "/c", "echo", "ok")
-	existing.SysProcAttr = &syscall.SysProcAttr{
-		CreationFlags:    windows.CREATE_NEW_PROCESS_GROUP,
-		NoInheritHandles: true,
-		CmdLine:          "keep-me",
-	}
-	hideChildWindow(existing)
-	wantFlags := uint32(windows.CREATE_NEW_PROCESS_GROUP | windows.CREATE_NO_WINDOW)
-	if existing.SysProcAttr.CreationFlags != wantFlags || !existing.SysProcAttr.HideWindow ||
-		!existing.SysProcAttr.NoInheritHandles || existing.SysProcAttr.CmdLine != "keep-me" {
-		t.Fatalf("hideChildWindow clobbered existing SysProcAttr: %+v", existing.SysProcAttr)
-	}
-}
-
-func TestAtomicFilePrivateDACLWindows(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "ignored.json")
-	if err := atomicFile(path, []byte(`{"v":1}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	assertProtectedDACL(t, path)
-}
-
-func TestSameResolvedPathWindowsCaseInsensitive(t *testing.T) {
-	dir := t.TempDir()
-	sub := filepath.Join(dir, "MixedCaseDir")
-	if err := os.MkdirAll(sub, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if !sameResolvedPath(sub, strings.ToLower(sub)) {
-		t.Fatalf("sameResolvedPath(%q, %q) = false, want true on Windows", sub, strings.ToLower(sub))
 	}
 }

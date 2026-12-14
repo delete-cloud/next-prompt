@@ -1,0 +1,437 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/delete-cloud/next-prompt/internal/install"
+	"github.com/delete-cloud/next-prompt/internal/platform"
+	"github.com/delete-cloud/next-prompt/internal/store"
+)
+
+var (
+	cancelReason = regexp.MustCompile(`(?i)cancel|abort|interrupt`)
+	notEventName = regexp.MustCompile(`[^a-z]`)
+)
+
+func normEvent(s string) string {
+	switch event := notEventName.ReplaceAllString(strings.ToLower(s), ""); event {
+	case "stop", "afteragent":
+		return "stop"
+	case "userpromptsubmit", "beforeagent":
+		return "prompt"
+	default:
+		return event
+	}
+}
+
+func shrinkSample(v any) any {
+	switch x := v.(type) {
+	case string:
+		if n := utf8.RuneCountInString(x); n > 300 {
+			return fmt.Sprintf("%s…[%d]", store.RunePrefix(x, 300), n)
+		}
+	case map[string]any:
+		rec := make(store.Record, len(x))
+		for k, v := range x {
+			rec[k] = shrinkSample(v)
+		}
+		return rec
+	case []any:
+		items := make([]any, min(5, len(x)))
+		for i := range items {
+			items[i] = shrinkSample(x[i])
+		}
+		return items
+	}
+	return v
+}
+
+func saveSample(a store.App, source, event string, payload store.Record) {
+	if filepath.Base(source) != source {
+		return
+	}
+	dir := a.Path("samples")
+	prefix := source + "-" + event + "-"
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	count := 0
+	for _, file := range files {
+		if strings.HasPrefix(file.Name(), prefix) && strings.HasSuffix(file.Name(), ".json") {
+			count++
+		}
+	}
+	if count >= 3 {
+		return
+	}
+	dest := filepath.Join(dir, fmt.Sprintf("%s%d.json", prefix, time.Now().UnixMilli()))
+	f, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	encoder := json.NewEncoder(f)
+	encoder.SetIndent("", " ")
+	encoder.SetEscapeHTML(false)
+	_ = encoder.Encode(shrinkSample(payload))
+}
+
+func duplicate(a store.App, sid, event, content string) bool {
+	key := store.SHA1Hex(sid + "|" + event + "|" + store.SHA1Hex(content))
+	path := a.Path(filepath.Join("dedupe", key))
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err == nil {
+		f.Close()
+		return false
+	}
+	if !errors.Is(err, os.ErrExist) {
+		return false
+	}
+	f, err = os.OpenFile(path, os.O_RDWR, 0600)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if platform.Flock(f, platform.LockExclusive) != nil {
+		return false
+	}
+	info, err := f.Stat()
+	now := time.Now()
+	if err != nil {
+		return false
+	}
+	if now.Sub(info.ModTime()) < 20*time.Second {
+		return true
+	}
+	_ = os.Chtimes(path, now, now)
+	return false
+}
+
+func BlockText(blocks []any, skipToolResult bool) string {
+	var lines []string
+	for _, value := range blocks {
+		block := store.Object(value)
+		if block["type"] == "tool_result" && skipToolResult {
+			return ""
+		}
+		if block["type"] == "text" {
+			lines = append(lines, store.Str(block["text"]))
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+type TranscriptPrompt struct {
+	UUID string
+	Text string
+}
+
+func TranscriptEntries(path, source string) (entries []TranscriptPrompt, assistant string, err error) {
+	if path == "" || !slices.Contains([]string{"agy", "claude"}, source) {
+		return nil, "", nil
+	}
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, "", nil
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	defer f.Close()
+	rows, err := store.ReadRecords(f, 600_000)
+	if err != nil {
+		return nil, "", err
+	}
+	for _, row := range rows {
+		if source == "agy" {
+			text := store.Str(row["content"])
+			if store.Trim(text) == "" {
+				continue
+			}
+			if row["type"] == "USER_INPUT" {
+				entries = append(entries, TranscriptPrompt{Text: text})
+			} else if row["source"] == "MODEL" && row["type"] == "PLANNER_RESPONSE" {
+				assistant = text
+			}
+			continue
+		}
+		if store.Truthy(row["isSidechain"]) || store.Truthy(row["isMeta"]) {
+			continue
+		}
+		content := store.Object(row["message"])["content"]
+		switch row["type"] {
+		case "user":
+			text, ok := content.(string)
+			if !ok {
+				text = BlockText(store.List(content), true)
+			}
+			if store.Trim(text) != "" {
+				entries = append(entries, TranscriptPrompt{UUID: store.Str(row["uuid"]), Text: text})
+			}
+		case "assistant":
+			if text := BlockText(store.List(content), false); store.Trim(text) != "" {
+				assistant = text
+			}
+		}
+	}
+	return entries, assistant, nil
+}
+
+func transcriptHistory(path, source string) (prompts []string, assistant string, err error) {
+	entries, assistant, err := TranscriptEntries(path, source)
+	if err != nil || len(entries) == 0 {
+		return nil, assistant, err
+	}
+	prompts = make([]string, len(entries))
+	for i, e := range entries {
+		prompts[i] = e.Text
+	}
+	return prompts, assistant, nil
+}
+
+func Hook(a store.App, source, requestedEvent string, input *os.File, output io.Writer) {
+	if source == "agy" {
+		defer fmt.Fprintln(output, "{}")
+	}
+	if err := handleHook(a, source, requestedEvent, input); err != nil {
+		a.LogError("hook", err)
+	}
+}
+
+func handleHook(a store.App, source, requestedEvent string, input *os.File) error {
+	if a.Paused() || platform.IsTerminal(input) || store.Env("SHIM") != "" || os.Getenv("LODY_TITLE_AGENT") != "" {
+		return nil
+	}
+	// Check orchestration before ensureDirs/lodySync/readObject so Confer seats make no
+	// filesystem writes or launcher syncs. Skipping stdin matches paused()/LODY_TITLE_AGENT
+	// above (callers writing >64 KB without ignoring SIGPIPE may observe EPIPE).
+	source, host := store.HostInfo(source)
+	if store.IsOrchestrated(host) {
+		return nil
+	}
+	// hostInfo has already rewritten claude to grok/devin/codex for compat harnesses, so their own
+	// policy applies. Respect makes no writes; draining stdin keeps large payloads from hitting EPIPE.
+	cfg, _ := a.LoadConfig()
+	policy, _ := store.ResolveNativePolicy(cfg, store.EntryHook, source, host)
+	if policy == store.NativeRespect {
+		_, _ = io.Copy(io.Discard, input)
+		return nil
+	}
+	if err := a.EnsureDirs(); err != nil {
+		return err
+	}
+	if install.LodyEnabled(a.Config()) {
+		_, err := install.SyncLody(a, "", nil)
+		a.LogError("hook.lody_sync", err)
+	}
+	payload, err := store.ReadObject(input, true)
+	if err != nil || payload == nil {
+		return err
+	}
+	event := normEvent(store.StringOr(store.Pick(payload, "hook_event_name", "hookEventName"), requestedEvent))
+	if !slices.Contains([]string{"prompt", "stop"}, event) {
+		return nil
+	}
+	saveSample(a, source, event, payload)
+	sid := store.StringOr(store.Pick(payload, "session_id", "sessionId", "conversationId", "thread_id"),
+		store.StringOr(os.Getenv("GROK_SESSION_ID"), store.StringOr(os.Getenv("CLAUDE_CODE_SESSION_ID"), "unknown")))
+	cwd := store.Pick(payload, "cwd", "workspaceRoot")
+	if wp := store.List(payload["workspacePaths"]); !store.Truthy(cwd) && len(wp) > 0 {
+		cwd = wp[0]
+	}
+	if !store.Truthy(cwd) {
+		cwd, err = os.Getwd()
+		if err != nil {
+			return err
+		}
+	}
+	now := store.Timestamp(time.Now())
+	turn := store.Record{"source": source, "sid": sid, "cwd": cwd, "host": host, "ts": now}
+
+	if event == "prompt" {
+		prompt := store.Str(store.Pick(payload, "prompt", "user_prompt", "userPrompt"))
+		if store.Trim(prompt) == "" || duplicate(a, sid, "prompt", prompt) {
+			return nil
+		}
+		turn["prompt"] = prompt
+		_, err := TurnStarted(a, turn)
+		return err
+	}
+
+	prompts, fallback, err := transcriptHistory(store.Str(store.Pick(payload, "transcript_path", "transcriptPath")), source)
+	if err != nil {
+		a.LogError("transcript", err)
+	}
+	assistant := store.StringOr(store.Str(store.Pick(payload, "last_assistant_message", "lastAssistantMessage", "prompt_response")), fallback)
+	reason := store.Pick(payload, "reason", "terminationReason")
+	late := store.Str(payload["lastUserInput"])
+	if strings.EqualFold(store.Str(reason), "shutdown") && store.Trim(assistant) == "" {
+		if store.Trim(late) != "" && !duplicate(a, sid, "prompt", late) {
+			turn["prompt"] = late
+			_, err := TurnStarted(a, turn)
+			return err
+		}
+		return nil
+	}
+	if duplicate(a, sid, "stop", assistant+store.StringOr(store.Pick(payload, "promptId", "turn_id", "executionNum"), "")) {
+		return nil
+	}
+	if store.Truthy(store.Pick(payload, "stop_hook_active", "stopHookActive", "continuationActive")) {
+		stop := turnBase(turn)
+		stop["kind"], stop["ts"], stop["stop_id"] = "stop", now, stopID(source, sid, now)
+		stop["skip"], stop["reason"] = "continuation", reason
+		stop["assistant"], stop["assistant_len"] = Clip(assistant, 400, 2200), utf8.RuneCountInString(assistant)
+		return a.Append(stop)
+	}
+	outcome := "completed"
+	if value, ok := reason.(string); ok && value != "end_turn" && value != "NO_TOOL_CALL" {
+		outcome = "failed"
+		if cancelReason.MatchString(value) {
+			outcome = "cancelled"
+		}
+	}
+	if late != "" && !duplicate(a, sid, "prompt", late) {
+		turn["prompt"] = late
+	}
+	turn["assistant"], turn["reason"], turn["outcome"] = assistant, reason, outcome
+	stop, err := RecordTurnEnd(a, turn, a.Config())
+	if err != nil || store.Truthy(stop["skip"]) {
+		return err
+	}
+	return startWorker(a, Job{Stop: stop, Transcript: prompts, Shadow: policy == store.NativeShadow})
+}
+
+// Job is a detached worker's input. Shadow is frozen when the Job is enqueued.
+type Job struct {
+	Stop       store.Record   `json:"stop"`
+	Transcript []string       `json:"transcript_prompts,omitempty"`
+	History    []store.Record `json:"history,omitempty"`
+	Shadow     bool           `json:"shadow,omitempty"`
+}
+
+func startWorker(a store.App, j Job) error {
+	prompts := j.Transcript[max(0, len(j.Transcript)-4):]
+	j.Transcript = make([]string, len(prompts))
+	for i, prompt := range prompts {
+		j.Transcript[i] = Clip(prompt, 500, 300)
+	}
+	if len(j.History) > 0 {
+		history := j.History[max(0, len(j.History)-8):]
+		j.History = make([]store.Record, len(history))
+		for i, message := range history {
+			message = store.CopyRecord(message)
+			if content, ok := message["content"].(string); ok {
+				message["content"] = Clip(content, 400, 2200)
+			}
+			j.History[i] = message
+		}
+	}
+	path := a.Path(filepath.Join("jobs", store.Str(j.Stop["stop_id"])+".json"))
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	err = store.WriteJSON(f, j)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = spawnWorkerFn(a, path)
+	}
+	if err != nil {
+		_ = os.Remove(path)
+	}
+	return err
+}
+
+// spawnWorkerFn is a test seam over app.spawnWorker (a test binary must not spawn itself).
+var spawnWorkerFn = spawnWorker
+
+func spawnWorker(a store.App, path string) error {
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	log, err := a.OpenWorkerLog()
+	if err != nil {
+		return err
+	}
+	defer log.Close()
+	cmd := exec.Command(self, "worker", path)
+	cmd.Dir, cmd.Stdout, cmd.Stderr = a.Data, log, log
+	cmd.Env = append(os.Environ(), "NEXT_PROMPT_HOME="+a.Data)
+	platform.DetachProcess(cmd)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	return cmd.Process.Release()
+}
+
+func Worker(a store.App, path string) {
+	if err := RunJob(a, path); err != nil {
+		a.LogError("worker", err)
+	}
+	cutoff := time.Now().Add(-time.Hour)
+	for _, dir := range []string{"dedupe", "jobs"} {
+		files, _ := os.ReadDir(a.Path(dir))
+		for _, file := range files {
+			if dir == "jobs" && !strings.HasSuffix(file.Name(), ".json") {
+				continue
+			}
+			if info, err := file.Info(); err == nil && info.Mode().IsRegular() && info.ModTime().Before(cutoff) {
+				_ = os.Remove(a.Path(filepath.Join(dir, file.Name())))
+			}
+		}
+	}
+}
+
+func RunJob(a store.App, path string) error {
+	absolute, err := filepath.Abs(path)
+	if err != nil || filepath.Dir(absolute) != a.Path("jobs") || filepath.Ext(absolute) != ".json" {
+		return fmt.Errorf("worker job must be a .json file in the jobs directory")
+	}
+	info, err := os.Lstat(absolute)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("worker job must be a regular file")
+	}
+	defer os.Remove(absolute)
+	if a.Paused() {
+		return nil
+	}
+	data, err := os.ReadFile(absolute)
+	if err != nil {
+		return err
+	}
+	var j Job
+	if err := json.Unmarshal(data, &j); err != nil {
+		return err
+	}
+	if store.Str(j.Stop["stop_id"]) == "" || store.Str(j.Stop["sid"]) == "" {
+		return errors.New("invalid worker stop")
+	}
+	mode := DeliveryHook
+	if j.Shadow {
+		mode = DeliveryShadow
+	}
+	err = Suggest(a, context.Background(), j.Stop, a.Config(), j.Transcript, j.History, mode, nil, a.Paused)
+	if errors.Is(err, store.ErrPolicySuppressed) {
+		return nil
+	}
+	return err
+}

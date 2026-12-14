@@ -11,11 +11,16 @@ import (
 	"strings"
 	"time"
 
+	"github.com/delete-cloud/next-prompt/internal/engine"
+	"github.com/delete-cloud/next-prompt/internal/eval"
+	"github.com/delete-cloud/next-prompt/internal/install"
 	"github.com/delete-cloud/next-prompt/internal/llm"
+	"github.com/delete-cloud/next-prompt/internal/platform"
+	"github.com/delete-cloud/next-prompt/internal/store"
 )
 
-func t3PatchState(a app) string {
-	stateDir := stringOr(env("T3_STATE"), a.path("t3"))
+func t3PatchState(a store.App) string {
+	stateDir := store.StringOr(store.Env("T3_STATE"), a.Path("t3"))
 	data, err := os.ReadFile(filepath.Join(stateDir, "hook.log"))
 	if err != nil {
 		return ""
@@ -37,11 +42,11 @@ func t3PatchState(a app) string {
 		return fmt.Sprintf("NOT APPLIED since %s: %s. T3 Code shows no suggestions until t3-adapter/patch.mjs matches this build",
 			when, strings.TrimPrefix(what, "NOT patched "))
 	}
-	return fmt.Sprintf("ERROR at %s: %s", when, runePrefix(what, 200))
+	return fmt.Sprintf("ERROR at %s: %s", when, store.RunePrefix(what, 200))
 }
 
-func (a app) pauseDetail() (paused, viaFile bool, envVar string) {
-	viaFile = exists(a.path("disabled"))
+func pauseDetail(a store.App) (paused, viaFile bool, envVar string) {
+	viaFile = platform.Exists(a.Path("disabled"))
 	switch {
 	case os.Getenv("NEXT_PROMPT_DISABLE") != "":
 		envVar = "NEXT_PROMPT_DISABLE"
@@ -60,8 +65,8 @@ type paseoState struct {
 	legacyManaged bool
 }
 
-func (a app) paseoPluginState() (paseoState, error) {
-	paseoPath := a.paseoConfigPath()
+func paseoPluginState(a store.App) (paseoState, error) {
+	paseoPath := install.PaseoConfigPath(a)
 	data, err := os.ReadFile(paseoPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return paseoState{}, nil
@@ -69,7 +74,7 @@ func (a app) paseoPluginState() (paseoState, error) {
 	if err != nil {
 		return paseoState{}, err
 	}
-	paseoCfg, plugins, err := decodePaseoConfig(paseoPath, data)
+	paseoCfg, plugins, err := install.DecodePaseoConfig(paseoPath, data)
 	if err != nil {
 		return paseoState{}, err
 	}
@@ -77,9 +82,9 @@ func (a app) paseoPluginState() (paseoState, error) {
 	if !ok {
 		return paseoState{present: true, label: "MISSING", display: paseoPath}, nil
 	}
-	entry := object(raw)
-	pluginDir := str(entry["path"])
-	display := stringOr(pluginDir, paseoPath)
+	entry := store.Object(raw)
+	pluginDir := store.Str(entry["path"])
+	display := store.StringOr(pluginDir, paseoPath)
 	globalEnabled, _ := paseoCfg["pluginsEnabled"].(bool)
 	entryEnabled, hasEnabled := entry["enabled"].(bool)
 	switch {
@@ -87,13 +92,13 @@ func (a app) paseoPluginState() (paseoState, error) {
 		return paseoState{present: true, label: "disabled (pluginsEnabled=false)", display: display}, nil
 	case hasEnabled && !entryEnabled:
 		return paseoState{present: true, label: "disabled", display: display}, nil
-	case str(entry["source"]) == "directory" && pluginDir != "" && !exists(pluginDir):
+	case store.Str(entry["source"]) == "directory" && pluginDir != "" && !platform.Exists(pluginDir):
 		return paseoState{present: true, label: "BROKEN (missing path)", display: display, broken: true}, nil
 	default:
 		st := paseoState{present: true, label: "configured", display: display}
-		if str(entry["source"]) == "directory" && pluginDir != "" && exists(pluginDir) && !sameResolvedPath(pluginDir, a.paseoManagedPluginPath()) {
+		if store.Str(entry["source"]) == "directory" && pluginDir != "" && platform.Exists(pluginDir) && !platform.SameResolvedPath(pluginDir, install.PaseoManagedPluginPath(a)) {
 			st.legacyPath = pluginDir
-			st.legacyManaged = a.isOwnedPaseoEntry(entry)
+			st.legacyManaged = install.IsOwnedPaseoEntry(a, entry)
 		}
 		return st, nil
 	}
@@ -101,16 +106,16 @@ func (a app) paseoPluginState() (paseoState, error) {
 
 // predictionDeliveryOutcome classifies a prediction event for status and doctor.
 // Live report's shadow column equals status's shadow + undelivered.
-func predictionDeliveryOutcome(e record) string {
-	outcome := str(e["filter"])
-	if outcome == "" && truthy(e["stale"]) {
+func predictionDeliveryOutcome(e store.Record) string {
+	outcome := store.Str(e["filter"])
+	if outcome == "" && store.Truthy(e["stale"]) {
 		outcome = "stale"
 	}
 	if outcome == "" {
 		switch {
-		case predictionHanded(e):
+		case eval.PredictionHanded(e):
 			return "handed"
-		case hasDeliveryChannel(e):
+		case eval.HasDeliveryChannel(e):
 			return "undelivered"
 		default:
 			return "shadow"
@@ -119,13 +124,13 @@ func predictionDeliveryOutcome(e record) string {
 	return outcome
 }
 
-func (a app) status() error {
-	cfg, err := a.loadConfig()
+func status(a store.App) error {
+	cfg, err := a.LoadConfig()
 	if err != nil {
 		return err
 	}
 	state := "enabled"
-	if paused, viaFile, envVar := a.pauseDetail(); paused {
+	if paused, viaFile, envVar := pauseDetail(a); paused {
 		switch {
 		case viaFile && envVar != "":
 			state = "DISABLED (file + " + envVar + ")"
@@ -135,22 +140,22 @@ func (a app) status() error {
 			state = "DISABLED"
 		}
 	}
-	fmt.Printf("data dir: %s   %s\n", a.data, state)
-	for _, target := range a.hostHooks() {
-		policy, _ := resolveNativePolicy(cfg, entryInspect, target.source, nil)
-		fmt.Printf("  hook %-7s %s  (%s)\n", target.source, hookStatusLabel(hasOwnedHook(target.path), target.source, policy), target.path)
+	fmt.Printf("data dir: %s   %s\n", a.Data, state)
+	for _, target := range install.HostHooks(a) {
+		policy, _ := store.ResolveNativePolicy(cfg, store.EntryInspect, target.Source, nil)
+		fmt.Printf("  hook %-7s %s  (%s)\n", target.Source, hookStatusLabel(install.HasOwnedHook(target.Path), target.Source, policy), target.Path)
 	}
 	fmt.Println(nativePolicySummary(cfg))
 	if state := t3PatchState(a); state != "" {
 		fmt.Printf("  T3 Code patch  %s\n", state)
 	}
-	for _, spec := range statusLaunchersForOS(runtime.GOOS) {
-		path := a.path(filepath.Join("runtime", filepath.FromSlash(spec.rel)))
-		if exists(path) {
-			fmt.Printf("  %-11s %-13s %s  (the agent's command path in %s)\n", spec.role, spec.label, path, spec.host)
+	for _, spec := range install.StatusLaunchersForOS(runtime.GOOS) {
+		path := a.Path(filepath.Join("runtime", filepath.FromSlash(spec.Rel)))
+		if platform.Exists(path) {
+			fmt.Printf("  %-11s %-13s %s  (the agent's command path in %s)\n", spec.Role, spec.Label, path, spec.Host)
 		}
 	}
-	exe, err := installExecutablePath()
+	exe, err := install.InstallExecutablePath()
 	if err != nil {
 		exe, err = os.Executable()
 	}
@@ -158,34 +163,34 @@ func (a app) status() error {
 		fmt.Printf("  ACP adapter %-13s %s np-acp  (any agent: Custom ACP command)\n", "np-acp", exe)
 		fmt.Printf("  Claude Code %s claude-shim  (Lody executable override via np-claude)\n", exe)
 	}
-	paseo, err := a.paseoPluginState()
+	paseo, err := paseoPluginState(a)
 	if err != nil {
 		return err
 	}
 	if paseo.present {
 		fmt.Printf("  paseo plugin   %s  (%s)\n", paseo.label, paseo.display)
 	}
-	if lodyEnabled(cfg) {
-		rt, reg := a.lodyRoots()
-		for _, entry := range lodyEntries(rt, reg) {
+	if install.LodyEnabled(cfg) {
+		rt, reg := install.LodyRoots(a)
+		for _, entry := range install.LodyEntries(rt, reg) {
 			label := "NOT WRAPPED"
-			if isLodyWrapped(entry.path) {
+			if install.IsLodyWrapped(entry.Path) {
 				label = "launcher"
 			}
-			fmt.Printf("  Lody %-6s %-14s %s  (%s)\n", entry.source, entry.version, entry.path, label)
+			fmt.Printf("  Lody %-6s %-14s %s  (%s)\n", entry.Source, entry.Version, entry.Path, label)
 		}
 	}
 	history := ""
 	_, recallErr := exec.LookPath("recall")
-	for _, provider := range historyOrder(cfg) {
+	for _, provider := range engine.HistoryOrder(cfg) {
 		history += provider
-		if recallErr != nil && !exists(filepath.Join(a.home, ".local", "bin", "recall")) {
+		if recallErr != nil && !platform.Exists(filepath.Join(a.Home, ".local", "bin", "recall")) {
 			history += " [not installed]"
 		}
 		history += ", then "
 	}
 	fmt.Println("session history: " + history + "the hooks' own log of this session")
-	models := modelChain(cfg)
+	models := engine.ModelChain(cfg)
 	if len(models) == 0 {
 		fmt.Println("model: none  (run 'next-prompt setup' to configure)")
 	} else {
@@ -201,7 +206,7 @@ func (a app) status() error {
 		}
 	}
 
-	_, events, err := a.eventsWithEval()
+	_, events, err := a.EventsWithEval()
 	if err != nil {
 		return err
 	}
@@ -209,24 +214,24 @@ func (a app) status() error {
 	counts := make(map[key][2]int)
 	filters := make(map[string]int)
 	var in, out int
-	var allCache, dayCache cacheTotals
-	day := timestamp(time.Now().Add(-24 * time.Hour))
+	var allCache, dayCache eval.CacheTotals
+	day := store.Timestamp(time.Now().Add(-24 * time.Hour))
 	for _, e := range events {
-		k := key{str(e["kind"]), stringOr(e["source"], "-")}
+		k := key{store.Str(e["kind"]), store.StringOr(e["source"], "-")}
 		count := counts[k]
 		count[0]++
-		if number(e["ts"], 0) >= day {
+		if store.Number(e["ts"], 0) >= day {
 			count[1]++
 		}
 		counts[k] = count
 		if k.kind == "prediction" {
 			filters[predictionDeliveryOutcome(e)]++
-			usage := recordUsage(e["usage"])
+			usage := eval.RecordUsage(e["usage"])
 			in += usage.InputTokens
 			out += usage.OutputTokens
-			allCache.add(usage)
-			if number(e["ts"], 0) >= day {
-				dayCache.add(usage)
+			allCache.Add(usage)
+			if store.Number(e["ts"], 0) >= day {
+				dayCache.Add(usage)
 			}
 		}
 	}
@@ -261,23 +266,23 @@ func (a app) status() error {
 			outcomes = append(outcomes, fmt.Sprintf("%s=%d", name, filters[name]))
 		}
 		fmt.Println("predictions by outcome: " + strings.Join(outcomes, ", "))
-		if rate, ok := allCache.hitRate(); ok && (allCache.cacheRead > 0 || allCache.cacheWrite > 0) {
+		if rate, ok := allCache.HitRate(); ok && (allCache.CacheRead > 0 || allCache.CacheWrite > 0) {
 			extra := ""
-			if allCache.cacheWrite > 0 {
-				extra = fmt.Sprintf(", write %d", allCache.cacheWrite)
+			if allCache.CacheWrite > 0 {
+				extra = fmt.Sprintf(", write %d", allCache.CacheWrite)
 			}
 			fmt.Printf("tokens spent on predictions: %d uncached in / %d out (cached %d%s, %.1f%% hit)\n",
-				in, out, allCache.cacheRead, extra, rate)
+				in, out, allCache.CacheRead, extra, rate)
 		} else {
 			fmt.Printf("tokens spent on predictions: %d in / %d out\n", in, out)
 		}
-		if dayCache.totalInput() > 0 {
-			fmt.Printf("prompt cache (last 24h): %s\n", dayCache.summary("pred"))
+		if dayCache.TotalInput() > 0 {
+			fmt.Printf("prompt cache (last 24h): %s\n", dayCache.Summary("pred"))
 		}
 	}
 	// Best-effort read of recent errors; on Windows a transient exclusive write lock from logError may skip this block.
-	if f, err := os.Open(a.path("errors.log")); err == nil {
-		data, readErr := readTail(f, 64*1024)
+	if f, err := os.Open(a.Path("errors.log")); err == nil {
+		data, readErr := store.ReadTail(f, 64*1024)
 		_ = f.Close()
 		if readErr == nil {
 			trimmed := strings.TrimRight(string(data), "\r\n")
@@ -290,15 +295,15 @@ func (a app) status() error {
 	return nil
 }
 
-func hookStatusLabel(owned bool, source string, policy nativePolicy) string {
+func hookStatusLabel(owned bool, source string, policy store.NativePolicy) string {
 	switch {
-	case owned && policy == nativeRespect:
+	case owned && policy == store.NativeRespect:
 		return "installed (native=respect; idle for " + source + ")"
-	case owned && policy == nativeShadow:
+	case owned && policy == store.NativeShadow:
 		return "installed (native=shadow)"
 	case owned:
 		return "installed"
-	case policy == nativeRespect:
+	case policy == store.NativeRespect:
 		return "native (respect)"
 	default:
 		return "MISSING"
@@ -306,13 +311,13 @@ func hookStatusLabel(owned bool, source string, policy nativePolicy) string {
 }
 
 // nativePolicySummary is status's one-line view of the native suggestion policy per source.
-func nativePolicySummary(cfg configuration) string {
+func nativePolicySummary(cfg store.Configuration) string {
 	var parts []string
-	for _, source := range nativePolicySources(cfg) {
-		policy, origin := resolveNativePolicy(cfg, entryInspect, source, nil)
+	for _, source := range store.NativePolicySources(cfg) {
+		policy, origin := store.ResolveNativePolicy(cfg, store.EntryInspect, source, nil)
 		parts = append(parts, fmt.Sprintf("%s=%s (%s)", source, policy, origin))
 		if source == "claude" {
-			policy, origin = resolveNativePolicy(cfg, entryClaudeShim, source, nil)
+			policy, origin = store.ResolveNativePolicy(cfg, store.EntryClaudeShim, source, nil)
 			parts = append(parts, fmt.Sprintf("claude-np=%s (%s)", policy, origin))
 		}
 	}

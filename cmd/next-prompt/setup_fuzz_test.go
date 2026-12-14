@@ -5,6 +5,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/delete-cloud/next-prompt/internal/engine"
 )
 
 func fuzzToken(raw, fallback string) string {
@@ -41,7 +43,7 @@ func FuzzSanitizeBaseURLDropsSecrets(f *testing.F) {
 			}
 		}
 		raw := "https://" + user + ":" + pass + "@" + host + ".example/" + path + "?key=" + query + "#" + frag
-		got := sanitizeBaseURL(raw)
+		got := engine.SanitizeBaseURL(raw)
 		for _, s := range []string{pass, query, frag} {
 			if strings.Contains(got, s) {
 				t.Fatalf("sanitizeBaseURL(%q) = %q leaks %q", raw, got, s)
@@ -62,12 +64,12 @@ func FuzzSanitizeBaseURLIdempotent(f *testing.F) {
 	f.Add("not a url")
 	f.Add("//user:pw@host/path")
 	f.Fuzz(func(t *testing.T, raw string) {
-		once := sanitizeBaseURL(raw)
-		if twice := sanitizeBaseURL(once); once != "<invalid-url>" && twice != once {
+		once := engine.SanitizeBaseURL(raw)
+		if twice := engine.SanitizeBaseURL(once); once != "<invalid-url>" && twice != once {
 			t.Fatalf("not idempotent: %q -> %q -> %q", raw, once, twice)
 		}
 		if u, err := url.Parse(raw); err == nil && u.Host != "" && (u.Scheme == "http" || u.Scheme == "https") {
-			if err := validateBaseURL(once); err != nil {
+			if err := engine.ValidateBaseURL(once); err != nil {
 				t.Fatalf("sanitizeBaseURL(%q) = %q still invalid: %v", raw, once, err)
 			}
 		}

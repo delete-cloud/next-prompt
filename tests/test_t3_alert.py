@@ -99,7 +99,7 @@ else:
 # status reads the last line of $NEXT_PROMPT_HOME/t3/hook.log (or $NEXT_PROMPT_T3_STATE/hook.log), with no
 # repository in sight: no NEXT_PROMPT_REPO, and the binary runs from outside the source tree.
 if not GO_BINARY:
-    check(False, "NP_TEST_GO_BINARY is set (status is the Go CLI's; next_prompt.py only execs bin/next-prompt)")
+    check(False, "NP_TEST_GO_BINARY points to the Go binary used to run status outside the repository")
 else:
     data = os.path.join(WORK, "data")
     hl = os.path.join(data, "t3", "hook.log")

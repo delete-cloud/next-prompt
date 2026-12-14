@@ -7,29 +7,16 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/delete-cloud/next-prompt/internal/engine"
+	"github.com/delete-cloud/next-prompt/internal/eval"
+	"github.com/delete-cloud/next-prompt/internal/install"
+	"github.com/delete-cloud/next-prompt/internal/platform"
+	"github.com/delete-cloud/next-prompt/internal/store"
 )
 
 type doctorDelivery struct {
 	handed, shadow, undelivered int
-}
-
-func validateConfiguredModel(id string, cfg configuration) error {
-	target, err := configuredTarget(id, cfg)
-	if err != nil {
-		return err
-	}
-	if strings.TrimSuffix(target.Model, ":nothink") == "" {
-		return fmt.Errorf("missing model name in %q", id)
-	}
-	if target.Protocol != "" && !validProtocol(target.Protocol) {
-		return fmt.Errorf("invalid protocol %q", target.Protocol)
-	}
-	if baseURL := effectiveTargetBaseURL(target.Provider, target.BaseURL); baseURL != "" {
-		if err := validateBaseURL(baseURL); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func stringSlice(v any) []string {
@@ -39,7 +26,7 @@ func stringSlice(v any) []string {
 	case []any:
 		out := make([]string, 0, len(xs))
 		for _, item := range xs {
-			if s := str(item); s != "" {
+			if s := store.Str(item); s != "" {
 				out = append(out, s)
 			}
 		}
@@ -53,13 +40,13 @@ func stringSlice(v any) []string {
 // delivery telemetry. Exit code contract: 0 = healthy or advisory warnings only; 1 = actionable
 // hard errors (invalid config.json, no model configured, invalid model config, broken Paseo path,
 // or failed --probe).
-func (a app) doctor(days float64, runProbe bool) (int, error) {
-	if err := validatePositiveDays(days); err != nil {
+func doctor(a store.App, days float64, runProbe bool) (int, error) {
+	if err := eval.ValidatePositiveDays(days); err != nil {
 		return 1, err
 	}
 	var hardErrors, warnings []string
 
-	if paused, viaFile, envVar := a.pauseDetail(); paused {
+	if paused, viaFile, envVar := pauseDetail(a); paused {
 		switch {
 		case viaFile && envVar != "":
 			warnings = append(warnings, fmt.Sprintf("next-prompt is disabled (run 'next-prompt on' and unset %s to resume)", envVar))
@@ -70,12 +57,12 @@ func (a app) doctor(days float64, runProbe bool) (int, error) {
 		}
 	}
 
-	cfg, cfgErr := a.loadConfig()
+	cfg, cfgErr := a.LoadConfig()
 	if cfgErr != nil {
 		hardErrors = append(hardErrors, cfgErr.Error())
-		cfg = make(configuration)
+		cfg = make(store.Configuration)
 	}
-	models := modelChain(cfg)
+	models := engine.ModelChain(cfg)
 	modelsValid := true
 	if cfgErr == nil {
 		if len(models) == 0 {
@@ -83,19 +70,19 @@ func (a app) doctor(days float64, runProbe bool) (int, error) {
 			modelsValid = false
 		} else {
 			for _, id := range models {
-				if err := validateConfiguredModel(id, cfg); err != nil {
+				if err := engine.ValidateConfiguredModel(id, cfg); err != nil {
 					hardErrors = append(hardErrors, fmt.Sprintf("invalid model %q: %v", id, err))
 					modelsValid = false
 				}
 			}
 		}
 	}
-	if err := validateNativeSuggestions(cfg); err != nil {
+	if err := store.ValidateNativeSuggestions(cfg); err != nil {
 		hardErrors = append(hardErrors, err.Error())
 	}
-	claudePolicy, _ := resolveNativePolicy(cfg, entryInspect, "claude", nil)
+	claudePolicy, _ := store.ResolveNativePolicy(cfg, store.EntryInspect, "claude", nil)
 
-	paseo, paseoErr := a.paseoPluginState()
+	paseo, paseoErr := paseoPluginState(a)
 	if paseoErr != nil {
 		hardErrors = append(hardErrors, fmt.Sprintf("paseo config invalid: %v", paseoErr))
 	} else if paseo.present {
@@ -106,9 +93,9 @@ func (a app) doctor(days float64, runProbe bool) (int, error) {
 			warnings = append(warnings, fmt.Sprintf("paseo plugin %s (%s)", paseo.label, paseo.display))
 		case paseo.label == "configured" && paseo.legacyPath != "":
 			if paseo.legacyManaged {
-				warnings = append(warnings, fmt.Sprintf("paseo plugin points to legacy path %s instead of managed %s (run 'next-prompt install --only paseo')", paseo.legacyPath, a.paseoManagedPluginPath()))
+				warnings = append(warnings, fmt.Sprintf("paseo plugin points to legacy path %s instead of managed %s (run 'next-prompt install --only paseo')", paseo.legacyPath, install.PaseoManagedPluginPath(a)))
 			} else {
-				warnings = append(warnings, fmt.Sprintf("paseo plugin points to unmanaged path %s instead of managed %s (update %s manually if you want to migrate)", paseo.legacyPath, a.paseoManagedPluginPath(), a.paseoConfigPath()))
+				warnings = append(warnings, fmt.Sprintf("paseo plugin points to unmanaged path %s instead of managed %s (update %s manually if you want to migrate)", paseo.legacyPath, install.PaseoManagedPluginPath(a), install.PaseoConfigPath(a)))
 			}
 		}
 	}
@@ -117,27 +104,27 @@ func (a app) doctor(days float64, runProbe bool) (int, error) {
 		warnings = append(warnings, "T3 Code patch "+state)
 	}
 
-	if lodyEnabled(cfg) {
-		rt, reg := a.lodyRoots()
-		for _, entry := range lodyEntries(rt, reg) {
-			if !isLodyWrapped(entry.path) {
-				warnings = append(warnings, fmt.Sprintf("Lody %s %s is NOT WRAPPED (%s; run 'next-prompt install --only lody')", entry.source, entry.version, entry.path))
+	if install.LodyEnabled(cfg) {
+		rt, reg := install.LodyRoots(a)
+		for _, entry := range install.LodyEntries(rt, reg) {
+			if !install.IsLodyWrapped(entry.Path) {
+				warnings = append(warnings, fmt.Sprintf("Lody %s %s is NOT WRAPPED (%s; run 'next-prompt install --only lody')", entry.Source, entry.Version, entry.Path))
 			}
 		}
 	}
 
-	events, err := a.events(0)
+	events, err := a.Events(0)
 	if err != nil {
 		return 1, err
 	}
-	since := timestamp(time.Now()) - days*86400
-	stops := make(map[string]record)
+	since := store.Timestamp(time.Now()) - days*86400
+	stops := make(map[string]store.Record)
 	for _, e := range events {
 		if e["kind"] == "stop" {
-			stops[str(e["stop_id"])] = e
+			stops[store.Str(e["stop_id"])] = e
 		}
 	}
-	ignored, err := a.readIgnoredReadOnly(events)
+	ignored, err := a.ReadIgnoredReadOnly(events)
 	if err != nil {
 		return 1, err
 	}
@@ -151,35 +138,35 @@ func (a app) doctor(days float64, runProbe bool) (int, error) {
 	compatSeen := make(map[string]bool)
 
 	for _, e := range events {
-		if number(e["ts"], 0) < since {
+		if store.Number(e["ts"], 0) < since {
 			continue
 		}
-		if src := str(e["source"]); includes([]string{"grok", "devin", "codex"}, src) {
-			if host := object(e["host"]); !truthy(host["shim"]) && !truthy(host["adapter"]) {
+		if src := store.Str(e["source"]); slices.Contains([]string{"grok", "devin", "codex"}, src) {
+			if host := store.Object(e["host"]); !store.Truthy(host["shim"]) && !store.Truthy(host["adapter"]) {
 				compatSeen[src] = true
 			}
 		}
 		switch e["kind"] {
 		case "accepted":
-			src := str(e["source"])
+			src := store.Str(e["source"])
 			if src == "" {
-				src = str(stops[str(e["stop_id"])]["source"])
+				src = store.Str(stops[store.Str(e["stop_id"])]["source"])
 			}
 			if src == "claude" {
 				claudeAccepted++
 			}
 		case "prediction":
-			if ignored[str(e["sid"])] {
+			if ignored[store.Str(e["sid"])] {
 				continue
 			}
-			st := stops[str(e["stop_id"])]
-			host := object(st["host"])
-			if st != nil && isOrchestrated(host) {
+			st := stops[store.Str(e["stop_id"])]
+			host := store.Object(st["host"])
+			if st != nil && store.IsOrchestrated(host) {
 				continue
 			}
 			totalPreds++
 			outcome := predictionDeliveryOutcome(e)
-			src := stringOr(e["source"], "?")
+			src := store.StringOr(e["source"], "?")
 			if src == "claude" {
 				if notified, _ := e["notified"].(bool); notified {
 					claudeNotified++
@@ -193,7 +180,7 @@ func (a app) doctor(days float64, runProbe bool) (int, error) {
 			case "shadow_cap":
 				shadowCapHits++
 			case "handed", "shadow", "undelivered":
-				bucket := src + "@" + stringOr(host["host"], "?")
+				bucket := src + "@" + store.StringOr(host["host"], "?")
 				row := byBucket[bucket]
 				if row == nil {
 					row = &doctorDelivery{}
@@ -208,19 +195,19 @@ func (a app) doctor(days float64, runProbe bool) (int, error) {
 				case "undelivered":
 					row.undelivered++
 				}
-				if outcome == "shadow" && src == "claude" && st != nil && !truthy(host["shim"]) &&
-					str(host["host"]) == "lody" &&
-					object(host["env"])["CLAUDE_CODE_ENTRYPOINT"] == "sdk-ts" {
+				if outcome == "shadow" && src == "claude" && st != nil && !store.Truthy(host["shim"]) &&
+					store.Str(host["host"]) == "lody" &&
+					store.Object(host["env"])["CLAUDE_CODE_ENTRYPOINT"] == "sdk-ts" {
 					claudeLodySDKShadow++
 				}
 			}
 		}
 	}
 
-	if claudePolicy == nativeOverride && claudeLodySDKShadow >= 3 && claudeNotified == 0 && !exists(a.path("notify")) && claudeAccepted == 0 {
+	if claudePolicy == store.NativeOverride && claudeLodySDKShadow >= 3 && claudeNotified == 0 && !platform.Exists(a.Path("notify")) && claudeAccepted == 0 {
 		warnings = append(warnings, fmt.Sprintf("claude@lody had %d shadow predictions via sdk-ts without claude-np shim (configure Lody Claude Code override to claude-np)", claudeLodySDKShadow))
 	}
-	if claudePolicy == nativeRespect && hasOwnedHook(filepath.Join(a.home, ".claude", "settings.json")) && !a.claudeHookCompat(compatSeen) {
+	if claudePolicy == store.NativeRespect && install.HasOwnedHook(filepath.Join(a.Home, ".claude", "settings.json")) && !claudeHookCompat(a, compatSeen) {
 		warnings = append(warnings, "claude hook is installed in ~/.claude/settings.json while native policy is 'respect' (adds a no-op spawn per Claude turn; if you do not use Grok/Devin/Codex compat via this file, run 'next-prompt uninstall --only claude')")
 	}
 	if apiErrors > 0 && (apiErrors >= 3 || apiErrors*10 >= totalPreds) {
@@ -235,14 +222,14 @@ func (a app) doctor(days float64, runProbe bool) (int, error) {
 
 	probeSummary := ""
 	if runProbe && cfgErr == nil && len(models) > 0 && modelsValid {
-		rec := predict(context.Background(), probePrompt, "", models, cfg, 45*time.Second, 2)
-		if reason := probeFailureReason(rec); reason != "" {
-			hardErrors = append(hardErrors, fmt.Sprintf("probe failed (%s): %s", strings.Join(models, ", "), runePrefix(reason, 160)))
+		rec := engine.Predict(context.Background(), engine.ProbePrompt, "", models, cfg, 45*time.Second, 2)
+		if reason := engine.ProbeFailureReason(rec); reason != "" {
+			hardErrors = append(hardErrors, fmt.Sprintf("probe failed (%s): %s", strings.Join(models, ", "), store.RunePrefix(reason, 160)))
 		} else {
-			served := stringOr(rec["model_id"], models[0])
+			served := store.StringOr(rec["model_id"], models[0])
 			probeSummary = fmt.Sprintf("probe: ok (%s, %vms)", served, rec["ms"])
 			if fallbacks := stringSlice(rec["fallback_from"]); len(fallbacks) > 0 {
-				warnings = append(warnings, fmt.Sprintf("probe fell back to %s (primary failed: %s)", served, runePrefix(strings.Join(fallbacks, "; "), 160)))
+				warnings = append(warnings, fmt.Sprintf("probe fell back to %s (primary failed: %s)", served, store.RunePrefix(strings.Join(fallbacks, "; "), 160)))
 			}
 		}
 	}
@@ -259,7 +246,7 @@ func (a app) doctor(days float64, runProbe bool) (int, error) {
 		fmt.Printf("\n  %-22s %7s %7s %11s\n", "bucket", "handed", "shadow", "undelivered")
 		for _, name := range bucketNames {
 			row := byBucket[name]
-			fmt.Printf("  %-22s %7d %7d %11d\n", runePrefix(name, 22), row.handed, row.shadow, row.undelivered)
+			fmt.Printf("  %-22s %7d %7d %11d\n", store.RunePrefix(name, 22), row.handed, row.shadow, row.undelivered)
 		}
 	}
 	if len(hardErrors) > 0 {
@@ -290,12 +277,12 @@ func (a app) doctor(days float64, runProbe bool) (int, error) {
 // claudeHookCompat reports signs that harnesses other than Claude rely on ~/.claude/settings.json:
 // a local Grok, recent Grok events, or recent Devin/Codex hook events while their own hook files
 // lack next-prompt.
-func (a app) claudeHookCompat(seen map[string]bool) bool {
-	if seen["grok"] || grokDetected(a.home) {
+func claudeHookCompat(a store.App, seen map[string]bool) bool {
+	if seen["grok"] || store.GrokDetected(a.Home) {
 		return true
 	}
-	for _, target := range a.hostHooks() {
-		if (target.source == "devin" || target.source == "codex") && seen[target.source] && !hasOwnedHook(target.path) {
+	for _, target := range install.HostHooks(a) {
+		if (target.Source == "devin" || target.Source == "codex") && seen[target.Source] && !install.HasOwnedHook(target.Path) {
 			return true
 		}
 	}

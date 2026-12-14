@@ -6,15 +6,30 @@
 
 ## 1. 单二进制与运行期资源解耦
 
-核心、CLI、hook 处理、ACP stdio 代理、Claude Code `stream-json` 代理及安装器均编译为单一静态 Go 二进制 `next-prompt`（`cmd/next-prompt/` + `internal/llm/`，支持 `CGO_ENABLED=0` 交叉编译 6 个目标：`darwin`/`linux`/`windows` × `amd64`/`arm64`）。
+`next-prompt` 是单一 Go 二进制，支持用 `CGO_ENABLED=0` 交叉编译到 `darwin`、`linux`、`windows` 的 `amd64` 和 `arm64`。生产包按下表单向依赖，表中省略标准库和外部依赖。
 
-- **内嵌资源（`assets.go` + `runtime_assets.go`）**：仓库 `bin/` 仅保留随二进制内嵌的 `bin/np-t3`（已移除冗余仓库脚本副本）；通过 `//go:embed` 将 `paseo-plugin/` 的 6 个运行期文件（`paseo-plugin.json`、`OVERVIEW.md`、`index.client.tsx`、`index.server.ts`、`server/turn.ts`、`shared/suggestions.ts`）、`t3-adapter/{hook.mjs,patch.mjs}` 与 `bin/np-t3` 打入二进制。
+| 包 | 职责 | 直接依赖的项目包 |
+| --- | --- | --- |
+| 根包 `nextprompt` | 通过 `assets.go` 嵌入 T3 和 Paseo 资源 | 无 |
+| `internal/platform` | 文件锁、私有文件、原子替换、路径、子进程、剪贴板和通知 | 无 |
+| `internal/llm` | 模型客户端、协议和提供商定义 | 无 |
+| `internal/store` | `App` 路径、配置更新、JSONL、日志、忽略记录、清理、宿主识别及原生建议策略 | platform |
+| `internal/install` | 释放资源、安装与卸载、校验 Lody 启动器及其 sidecar | nextprompt、platform、store |
+| `internal/engine` | 上下文、过滤、预测、回合、hook、worker 和风格样本提取 | llm、platform、store、install（hook 刷新 Lody 启动器） |
+| `internal/eval` | 配对、报告、历史回放和模型评分 | engine、llm、store |
+| `internal/shim` | ACP 与 Claude 代理、流式 JSON 扫描及 transcript 处理 | engine、install、platform、store |
+| `cmd/next-prompt` | 多入口分派、分组帮助、独立命令参数及 setup、status、doctor | 上述七个 internal 生产包 |
+
+`internal/testutil` 只供测试使用。各包就近测试自身逻辑，CLI 分派、跨包命令及真实二进制黑盒测试保留在 `cmd/next-prompt`。Windows 入口优先处理同名 sidecar，再按可执行文件名和命令分派。宿主程序的参数由代理透传。
+
+- **内嵌资源（`assets.go` + `internal/install/runtime_assets.go`）**：仓库 `bin/` 仅保留随二进制内嵌的 `bin/np-t3`（已移除冗余仓库脚本副本）；通过 `//go:embed` 将 `paseo-plugin/` 的 6 个运行期文件（`paseo-plugin.json`、`OVERVIEW.md`、`index.client.tsx`、`index.server.ts`、`server/turn.ts`、`shared/suggestions.ts`）、`t3-adapter/{hook.mjs,patch.mjs}` 与 `bin/np-t3` 打入二进制。
 - **运行期释放与清单校验**：`next-prompt install` 在数据目录 `$NEXT_PROMPT_HOME/runtime/` 下生成当前平台的规范路径并解出内置插件/适配器：
   - Unix：`runtime/launchers/np-acp`、`runtime/launchers/np-claude`、`runtime/launchers/lody/agy`、`runtime/launchers/lody/devin`、`runtime/launchers/t3/agy`、`runtime/launchers/t3/devin` 与 `runtime/bin/np-t3`。
   - Windows：`runtime\launchers\np-acp.cmd`、`runtime\launchers\np-claude.cmd`、`runtime\launchers\lody\agy.cmd` 与 `runtime\launchers\lody\devin.cmd`。
   - 同时生成薄层向后兼容别名（Unix 为 `launchers/claude-np`、`launchers/agy`、`launchers/devin`、`launchers/t3-devin`、`bin/t3-np`；Windows 为 `claude-np.cmd`、`agy.cmd`、`devin.cmd`），与规范文件一并记入带 SHA-256 校验值的 `runtime/.manifest.json`（全程受 `.next-prompt-runtime.lock` 排他锁保护，拒绝写入符号链接目录），确保已有 Lody / T3 / LaunchAgent 配置无需手动修改即可继续工作。
+  - **别名弃用计划** 这些兼容路径计划在 v0.3.0 / v1.0.0 移除。本版仍会生成并校验全部别名。更新 Lody 和 T3 配置时请使用上述规范路径，尤其要把 LaunchAgent 中的 `runtime/bin/t3-np` 迁移到 `runtime/bin/np-t3`。
 - **安全卸载**：`next-prompt uninstall` 仅删除哈希与 `.manifest.json` 匹配的托管文件，保留任何用户自建或手动修改过的文件，以及 `events.jsonl`、`config.json`、`backups/` 等用户数据；`next-prompt uninstall --only t3` 会明确提示 T3 共用 `runtime/`（不再需要时用 `--only runtime` 清理）且需手动卸载并删除用户级 LaunchAgent（`~/Library/LaunchAgents/local.next-prompt.t3.plist`）。
-- **代码目录与数据目录分离**：数据目录默认 `~/.local/share/next-prompt`（Windows 为 `%USERPROFILE%\.local\share\next-prompt`），可通过 `NEXT_PROMPT_HOME` 覆盖。`installExecutablePath()` 会保留 Homebrew 等稳定符号链接路径，避免升级后指向失效的版本化安装目录（如 Cellar / Caskroom）。
+- **代码目录与数据目录分离**：数据目录默认 `~/.local/share/next-prompt`（Windows 为 `%USERPROFILE%\.local\share\next-prompt`），可通过 `NEXT_PROMPT_HOME` 覆盖。`install.InstallExecutablePath()` 会保留 Homebrew 等稳定符号链接路径，避免升级后指向失效的版本化安装目录（如 Cellar / Caskroom）。
 
 ---
 
@@ -37,7 +52,7 @@
 3. **过期保护（stale check）**：模型返回前检查 `events.jsonl` 是否已出现该 `sid` 更新的 `prompt` / `start` / 非 `continuation` `stop`；若已推进则标记 `stale: true` 并改发 `clear`。
 4. **续跑不视为回合结束**：收到 `stop_hook_active` / `stopHookActive` / `continuationActive` 时只记 `skip: "continuation"`，不预测、不清旧建议、不参与配对。
 5. **原子每日上限与影子半额上限**：在 `.next-prompt-daily-cap.lock` 排他锁下原子预占当日配额；当日预测数达到 `NEXT_PROMPT_DAILY_CAP`（默认 `400`）后不再请求模型，记录 `text: null, filter: "daily_cap"` 并返回 `clear`。影子预测（`shadow`）仅可使用上限的前一半（`cap/2`），触达后记录 `filter: "shadow_cap"`，避免挤占实时来源。
-6. **跨进程协议命令**：外部插件（如 Paseo）直接调用 `next-prompt turn-start`、`next-prompt turn` 与 `next-prompt accepted <id> [--via <name>]`。所有 JSON stdin 读取（`readObject`）及配置解码都会剥离前导 UTF-8 BOM，以兼容 Windows PowerShell 5.1 管道。
+6. **跨进程协议命令**：外部插件（如 Paseo）直接调用 `next-prompt turn-start`、`next-prompt turn` 与 `next-prompt accepted <id> [--via <name>]`。所有 JSON stdin 读取（`store.ReadObject`）及配置解码都会剥离前导 UTF-8 BOM，以兼容 Windows PowerShell 5.1 管道。
 
 ---
 
@@ -51,7 +66,7 @@
   - **无回显与有界读取**：交互式输入密钥使用 `golang.org/x/term.ReadPassword` 关闭终端回显；`--api-key-stdin` 单行有界读取（上限 8192 字节，读到换行即停且拒绝超长截断）。
   - **防跨源密钥泄露**：`validateBaseURL` 拒绝内嵌 userinfo、query string 与 fragment 且错误消息不回显原始 URL；变更 `base_url` origin 时清除继承的旧密钥、要求显式选择凭据（或 `--clear-api-key`），并拒绝将内置 provider 的环境变量密钥静默发往外部源。
   - **受保护文件权限**：Unix 以 `0600` 创建配置与备份文件；Windows 在 `CreateFile` 时直接附加受保护的仅当前用户可读 DACL（`SE_DACL_PROTECTED` + 当前用户 SID `GENERIC_ALL`），消除共享数据目录的继承 ACL 窗口。
-  - **锁内合并与 CAS**：`mutateConfig` 在 `.next-prompt-config.lock` 排他锁下重读最新 `config.json`，校验目标 provider 的快照未被并发修改（冲突即报错退出），并仅合并当前 provider，保留其他 provider 的并发变更。
+  - **锁内合并与 CAS**：`store.App.MutateConfig` 在 `.next-prompt-config.lock` 排他锁下重读最新 `config.json`，校验目标 provider 的快照未被并发修改（冲突即报错退出），并仅合并当前 provider，保留其他 provider 的并发变更。
 
 ---
 
@@ -62,7 +77,7 @@
 按前缀稳定度从静到动分两段拼装，以最大化 LLM KV Cache 命中率：
 - **稳定前缀（`CacheBlocks` / `CachePrefix`；仅当 `provider == "anthropic"`（Anthropic 官方 `messages` 协议）时按块独立发送并在末块附加 `cache_control: {"type": "ephemeral"}`，利用 20-block lookback 实现增量命中；通用的 `custom` + `protocol: "messages"` 网关不会附加 `cache_control`）**：
   - `<style_samples>`：最多 25 条去重短消息（不足时由 `style_seed.json` 补齐）；在存在至少 5 条当日零点前的样本时按本地自然日冻结，使同一天内跨会话共享全局前缀；处于热锚点跑道内的活跃会话通过 `prefix_style_day` 跨午夜延续同一份快照，避免深夜打穿 KV 缓存。
-  - `<turn>`：统一格式的会话轮次列表（**含本轮刚结束的对话**；`USER` 经 `cleanPrompt` 剥离宿主标签后头尾截断 300/200，`AGENT` 头尾截断 200/1000），使第 `t` 轮落缓存后在第 `t+1` 轮最大化复用前缀 KV 缓存。历史轮次按优先级合并宿主主动传入的 `history`（`turn.go`）、可选外部 `recall`（由 `next-prompt history [recall|none]` 控制）、transcript 补全（`hook.go` / `claude_wire.go`）以及 hooks 自身日志 `events.jsonl`。每次有效预测把首块 `<turn>` 的回合身份与渲染哈希记入 `events.jsonl` 的 `prefix_anchor`，后续轮次钉住同一首块单调追加至最多 16 轮（免疫 4 MB `eventTail` 头部丢弃及重复回合内容误锚定）；`np-claude`（`claude-shim`）对恢复会话按会话缓存一次初始 transcript 前缀，避免 Turn 2+ 重复扫盘或丢锚。冷启动、超出 16 轮或同会话空闲超过 45 分钟（上游 KV 已冷）时重置为最近 4 轮，开启新一轮长跑道。
+  - `<turn>`：统一格式的会话轮次列表（**含本轮刚结束的对话**；`USER` 经 `engine.CleanPrompt` 剥离宿主标签后头尾截断 300/200，`AGENT` 头尾截断 200/1000），使第 `t` 轮落缓存后在第 `t+1` 轮最大化复用前缀 KV 缓存。历史轮次按优先级合并宿主主动传入的 `history`（`turn.go`）、可选外部 `recall`（由 `next-prompt history [recall|none]` 控制）、transcript 补全（`hook.go` / `claude_wire.go`）以及 hooks 自身日志 `events.jsonl`。每次有效预测把首块 `<turn>` 的回合身份与渲染哈希记入 `events.jsonl` 的 `prefix_anchor`，后续轮次钉住同一首块单调追加至最多 16 轮（免疫 4 MB `store.EventTail` 头部丢弃及重复回合内容误锚定）；`np-claude`（`claude-shim`）对恢复会话按会话缓存一次初始 transcript 前缀，避免 Turn 2+ 重复扫盘或丢锚。冷启动、超出 16 轮或同会话空闲超过 45 分钟（上游 KV 已冷）时重置为最近 4 轮，开启新一轮长跑道。
 - **动态尾段（`Dynamic`）**：
   - `<git_status>`：回合 `cwd` 下的 `git status --short --branch`（最多 25 行，3 秒超时）。
   - 末尾单行输出约束 `Reply with <next>…</next> only.`。
