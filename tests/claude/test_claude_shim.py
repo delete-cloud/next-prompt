@@ -240,6 +240,8 @@ class ClaudeShimTests(unittest.TestCase):
 
     def test_mid_session_switch_to_respect_stops_writes_and_injection(self):
         (MODEL / "delay.txt").write_text("1.5")
+        request_path = MODEL / "requests.log"
+        before = request_path.stat().st_size if request_path.exists() else 0
         proc, lines = self.spawn()
         self.receive(lines, "probe")
         self.send_user(proc, "late-native", self.sid)
@@ -247,8 +249,10 @@ class ClaudeShimTests(unittest.TestCase):
         self.receive(lines, "assistant")
         self.receive(lines, "result")
         self.receive(lines, "probe")
-        # The override prediction is in flight when the policy changes.
+        # Wait until the override prediction is genuinely in flight when the policy changes.
         self.wait_for(lambda: self.events("stop"))
+        self.wait_for(lambda: request_path.exists() and request_path.stat().st_size > before)
+        in_flight_at = time.monotonic()
         self.write_config({"native_suggestions": {"claude": "respect"}})
         self.send(proc, {"type": "control_request", "request_id": "release-native",
                          "request": {"subtype": "release_fixture_native"}})
@@ -261,7 +265,12 @@ class ClaudeShimTests(unittest.TestCase):
         self.receive(lines, "result")
         self.assertEqual(self.receive(lines, "prompt_suggestion")["uuid"], "native-id")
         self.receive(lines, "probe")
-        time.sleep(2)
+        # Wait comfortably past the 1.5s fake model delay (1.0s margin) while failing early on any leak.
+        settle_until = in_flight_at + 2.5
+        while time.monotonic() < settle_until:
+            self.assertTrue(lines.empty(), "unexpected output during respect settle window")
+            self.assertEqual((self.events("prediction"), self.events("prediction_alt")), ([], []))
+            time.sleep(0.05)
         self.assertEqual(self.finish(proc, lines), [])
         self.assertEqual((len(self.events("prompt")), len(self.events("stop"))), (1, 1))
         self.assertEqual((self.events("prediction"), self.events("prediction_alt")), ([], []))
@@ -362,7 +371,7 @@ class ClaudeShimTests(unittest.TestCase):
         self.assertEqual([event["outcome"] for event in self.events("stop")], ["cancelled"])
 
     def test_stale_suggestion(self):
-        (MODEL / "delay.txt").write_text("1")
+        (MODEL / "delay.txt").write_text("1.5")
         request_path = MODEL / "requests.log"
         before = request_path.stat().st_size if request_path.exists() else 0
         proc, lines = self.spawn()

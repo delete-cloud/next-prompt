@@ -206,7 +206,7 @@ async function probe(bundles, dataDir) {
     cliType: "custom",
     agentType: "my-custom",
     customAcp: {
-      command: "~/.local/share/next-prompt/bin/np-acp",
+      command: "~/.local/share/next-prompt/runtime/launchers/np-acp",
       args: ["--source", "my-custom", "--", "~/bin/my-agent", "--stdio"],
     },
   });

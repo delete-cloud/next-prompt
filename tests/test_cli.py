@@ -2,8 +2,7 @@
 import json, os, subprocess, sys, time
 
 SRC, DATA, FAKE = sys.argv[1], sys.argv[2], sys.argv[3]
-go_binary = os.environ.get("NP_TEST_GO_BINARY")
-NP = [go_binary] if go_binary else [sys.executable, "-I", os.path.join(SRC, "next_prompt.py")]
+NP = [os.environ["NP_TEST_GO_BINARY"]]
 env = {k: v for k, v in os.environ.items() if not k.startswith(("NEXT_PROMPT", "NP_SHADOW", "LODY_TITLE"))}
 env.update(NEXT_PROMPT_HOME=DATA, NEXT_PROMPT_BASE_URL="http://127.0.0.1:" + open(os.path.join(FAKE, "port")).read(),
            NEXT_PROMPT_TOKEN="x", NEXT_PROMPT_MODEL="stub")
@@ -17,7 +16,7 @@ def reply(text, delay=0):
 def np(*args, **kw):
     stdin = kw.get("stdin")
     r = subprocess.run(NP + list(args), input=json.dumps(stdin, ensure_ascii=False) if stdin is not None else None,
-                       capture_output=True, text=True, env=env, cwd=DATA)
+                       capture_output=True, text=True, env=env, cwd=DATA, timeout=30)
     return r.returncode, r.stdout.strip(), r.stderr.strip()
 
 
@@ -194,7 +193,7 @@ proc.stdin.close()
 wait_for(lambda: events(kind="stop", sid="P4"), "P4 stop")
 np("turn-start", stdin={"source": "codex", "sid": "P4", "prompt": "先不做了"})
 m = json.loads(proc.stdout.readline())
-proc.wait()
+proc.wait(timeout=30)
 p = events(kind="prediction", sid="P4")
 check("turn: overtaken by the next turn -> clear, logged as stale", m["type"] == "clear" and m["reason"] == "stale"
       and p[0].get("stale") is True and p[0]["delivered"] is False, (m, p))
@@ -208,8 +207,7 @@ np("turn-start", stdin={"source": "codex", "sid": "P5"})
 check("paused: turn answers clear and logs nothing", json.loads(out)["reason"] == "disabled"
       and len(open(os.path.join(DATA, "events.jsonl")).read().splitlines()) == n, out)
 os.remove(os.path.join(DATA, "disabled"))
-code, out, _ = subprocess.run(NP + ["turn"], input="not json", capture_output=True, text=True, env=env, cwd=DATA).returncode, None, None
-r = subprocess.run(NP + ["turn"], input="not json", capture_output=True, text=True, env=env, cwd=DATA)
+r = subprocess.run(NP + ["turn"], input="not json", capture_output=True, text=True, env=env, cwd=DATA, timeout=30)
 check("turn: bad input still answers one line", json.loads(r.stdout)["type"] == "clear" and json.loads(r.stdout)["reason"] == "error", r.stdout)
 
 # ------------------------------------------------------------------ report: taken and sent are counted separately
@@ -274,7 +272,7 @@ try:
 except BrokenPipeError:
     piped = False
 check("native respect: claude hook drains a >64 KB payload and writes nothing",
-      proc.wait() == 0 and piped and len(big) > 65536 and not os.path.exists(respect_home))
+      proc.wait(timeout=30) == 0 and piped and len(big) > 65536 and not os.path.exists(respect_home))
 n = len(events())
 np("hook", "--source", "claude", stdin={"hook_event_name": "UserPromptSubmit", "session_id": "R2", "prompt": "hi", "cwd": DATA})
 check("native respect: default claude hook logs nothing", len(events()) == n)
@@ -290,12 +288,13 @@ check("native policy: host native_suggestions=true is respected without writes o
       and not events(sid="C2") and len(request_paths()) == before, (out, out2))
 
 write_config({"native_suggestions": {"claude": "shadow"}})
-reply("继续", delay=1.5)
-started = time.time()
+reply("继续", delay=3.0)
+started = time.monotonic()
 code, out, _ = np("turn", stdin={"source": "claude", "sid": "C3", "host": {"host": "paseo"}, "assistant": "做完了，下一步？",
                                  "history": [{"role": "user", "content": "跑测试"}, {"role": "assistant", "content": "做完了，下一步？"}]})
+elapsed = time.monotonic() - started
 check("native shadow: turn answers clear at once", json.loads(out) == {"type": "clear", "session": "C3", "reason": "native_shadow"}
-      and time.time() - started < 1.4, (out, time.time() - started))
+      and elapsed < 2.0, (out, elapsed))
 p = wait_for(lambda: events(kind="prediction", sid="C3"), "the shadow worker's prediction")
 check("native shadow: detached worker predicts with host history, marked shadow",
       p[0]["text"] == "继续" and p[0].get("shadow") is True and "delivered" not in p[0] and "notified" not in p[0]
@@ -318,6 +317,6 @@ os.remove(os.path.join(DATA, "config.json"))
 
 errlog = os.path.join(DATA, "errors.log")
 errs = open(errlog).read().strip().splitlines() if os.path.exists(errlog) else []
-check("only the deliberate bad-input error in errors.log", len(errs) == 2 and all(" turn " in e for e in errs), errs)
+check("only the deliberate bad-input error in errors.log", len(errs) == 1 and all(" turn " in e for e in errs), errs)
 print("\n%s" % ("ALL PASSED" if not check.failed else "%d FAILED" % check.failed))
 sys.exit(1 if check.failed else 0)

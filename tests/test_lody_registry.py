@@ -16,7 +16,7 @@ from threading import Thread
 import time
 
 PYTHON = sys.executable
-GO_BINARY = os.environ.get("NP_TEST_GO_BINARY")
+GO_BINARY = os.environ["NP_TEST_GO_BINARY"]
 SUGGESTION = "_lody/session/prompt_suggestion"
 CAPS = {"_meta": {"lody": {"promptSuggestions": {"version": 1}}}}
 NATIVE_CAPS = {"_meta": {"lody": {"promptSuggestions": {"version": 1, "fixture": "native"}}}}
@@ -193,8 +193,7 @@ def run(command, sandbox, env=None):
 
 
 def next_prompt(repo, sandbox, *args):
-    entry = [GO_BINARY] if GO_BINARY else [PYTHON, "-I", "-B", repo / "next_prompt.py"]
-    result = run([*entry, *args], sandbox)
+    result = run([GO_BINARY, *args], sandbox)
     assert result.returncode == 0, f"{args}: {result.returncode}: {result.stdout}{result.stderr}"
 
 
@@ -417,8 +416,10 @@ def verify_binary(agent, sandbox):
         assert client.suggestions() == [] and sandbox.events(sid=sid) == [], client.messages
 
 
-def np_acp_entry(repo):
-    return [GO_BINARY, "np-acp"] if GO_BINARY else [repo / "bin/np-acp"]
+def np_acp_entry(sandbox):
+    launcher = sandbox.data / "runtime" / "launchers" / "np-acp"
+    assert launcher.is_file() and os.access(launcher, os.X_OK), launcher
+    return [launcher]
 
 
 def verify_package(agent, repo, sandbox):
@@ -429,7 +430,7 @@ def verify_package(agent, repo, sandbox):
     env = dict(env, FAKE_AGENT_LOG=str(log), FAKE_AGENT_LOG_ENV=" ".join(registry_env))
     for key in CACHE_KEYS:
         env.pop(key, None)
-    assert_suggestion([*np_acp_entry(repo), "--", command, *args], sandbox, env, agent_id)
+    assert_suggestion([*np_acp_entry(sandbox), "--", command, *args], sandbox, env, agent_id)
     receipt = json.loads(log.read_text())
     cache = str(sandbox.cache) if agent["kind"] == "npx" else None
     assert receipt["argv"] == args, receipt
@@ -504,7 +505,7 @@ def run_matrix(repo, sandbox, probe, checks):
     with checks.case(f"{EXEC} {AGENT}", "np-acp fills both cache keys when only uppercase is inherited"):
         log = sandbox.work / "cache-uppercase-only.json"
         env = dict(sandbox.env, FAKE_AGENT_LOG=str(log), NPM_CONFIG_CACHE=str(sandbox.work / "other-cache"))
-        result = run([*np_acp_entry(repo), sandbox.path / "npx", "--version"], sandbox, env)
+        result = run([*np_acp_entry(sandbox), sandbox.path / "npx", "--version"], sandbox, env)
         assert result.returncode == 0, result
         actual = json.loads(log.read_text())["env"]
         for key in CACHE_KEYS:

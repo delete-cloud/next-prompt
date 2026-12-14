@@ -16,9 +16,24 @@ cleanup() {
         kill "$server" 2>/dev/null || :
         wait "$server" 2>/dev/null || :
     fi
-    "$PYTHON" -I -c 'import shutil, sys; shutil.rmtree(sys.argv[1])' "$tmp"
+    "$PYTHON" -I -c 'import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)' "$tmp" || :
 }
 trap cleanup EXIT
+
+unset NEXT_PROMPT_BIN NEXT_PROMPT_REPO NEXT_PROMPT_DISABLE NP_SHADOW_DISABLE \
+    NEXT_PROMPT_SHIM NP_SHADOW_SHIM NEXT_PROMPT_SCRIPT NP_SHADOW_SCRIPT \
+    NEXT_PROMPT_PYTHON NP_SHADOW_PYTHON NEXT_PROMPT_MODEL NP_SHADOW_MODEL \
+    NEXT_PROMPT_JUDGE NP_SHADOW_JUDGE NEXT_PROMPT_BASE_URL NP_SHADOW_BASE_URL \
+    NEXT_PROMPT_TOKEN NP_SHADOW_TOKEN NEXT_PROMPT_DAILY_CAP NP_SHADOW_DAILY_CAP \
+    NEXT_PROMPT_NOTIFIER NEXT_PROMPT_T3_STATE NP_SHADOW_T3_STATE \
+    NEXT_PROMPT_CLAUDE_REAL NP_SHADOW_CLAUDE_REAL NEXT_PROMPT_HOME NP_SHADOW_HOME \
+    NEXT_PROMPT_LODY_RUNTIMES NP_SHADOW_LODY_RUNTIMES \
+    NEXT_PROMPT_LODY_ACP_BIN NP_SHADOW_LODY_ACP_BIN \
+    NEXT_PROMPT_LODY_REGISTRY NEXT_PROMPT_CORPUS \
+    PASEO_HOME LODY_TITLE_AGENT NP_LIVE_MAGPIE NP_GOLDEN_FILE NP_TEST_BINARY
+for _np_var in $("$PYTHON" -I -c 'import os; print(" ".join(k for k in os.environ if k.startswith(("NEXT_PROMPT_", "NP_SHADOW_")) and k.isidentifier()))'); do
+    unset "$_np_var"
+done
 
 export GOCACHE="$(go env GOCACHE)"
 export GOPATH="$(go env GOPATH)"
@@ -28,10 +43,12 @@ mkdir -p "$TMPDIR"
 (cd "$repo" && go build -o "$tmp/next-prompt.new" ./cmd/next-prompt)
 mv "$tmp/next-prompt.new" "$tmp/next-prompt"
 export HOME="$tmp/home" LODY_DATA_DIR="$tmp/lody" NEXT_PROMPT_HOME="$tmp/data"
-unset PASEO_HOME NEXT_PROMPT_T3_STATE NEXT_PROMPT_LODY_RUNTIMES NEXT_PROMPT_LODY_ACP_BIN NP_SHADOW_LODY_RUNTIMES NP_SHADOW_LODY_ACP_BIN NP_LIVE_MAGPIE NP_GOLDEN_FILE
 mkdir "$HOME" "$LODY_DATA_DIR" "$NEXT_PROMPT_HOME" "$tmp/fake"
-printf '继续' > "$tmp/fake/reply.txt"
-printf '0' > "$tmp/fake/delay.txt"
+reset_fake() {
+    printf '继续' > "$tmp/fake/reply.txt"
+    printf '0' > "$tmp/fake/delay.txt"
+}
+reset_fake
 "$PYTHON" -I "$here/fake_model.py" "$tmp/fake" &
 server=$!
 attempt=0
@@ -50,17 +67,20 @@ status=0
 printf '%s\n' '== go vet =='
 (cd "$repo" && go vet ./...) || status=1
 printf '%s\n' '== go test -race =='
-(cd "$repo" && go test -race ./...) || status=1
+(cd "$repo" && go test -race -count=1 ./...) || status=1
+reset_fake
 printf '%s\n' '== test_cli.py =='
 "$PYTHON" -I "$here/test_cli.py" "$repo" "$NEXT_PROMPT_HOME" "$tmp/fake" || status=1
+reset_fake
 printf '%s\n' '== test_shim.py =='
 "$PYTHON" -I "$here/test_shim.py" "$repo" "$tmp/shim" "$tmp/fake" || status=1
-printf '继续' > "$tmp/fake/reply.txt"
-printf '0' > "$tmp/fake/delay.txt"
+reset_fake
 printf '%s\n' '== test_lody_registry.py =='
 "$PYTHON" -I "$here/test_lody_registry.py" "$repo" "$tmp/registry" "$tmp/fake" || status=1
+reset_fake
 printf '%s\n' '== test_custom_acp.py =='
 "$PYTHON" -I "$here/test_custom_acp.py" "$repo" "$tmp/custom" "$tmp/fake" || status=1
+reset_fake
 printf '%s\n' '== test_lody.py =='
 "$PYTHON" -I "$here/test_lody.py" "$repo" "$tmp/managed" "$tmp/fake" || status=1
 printf '%s\n' '== test_t3_alert.py =='
@@ -81,6 +101,7 @@ else
     echo 'FAIL [paseo] node is required to run test_paseo_turn.mjs' >&2
     status=1
 fi
+reset_fake
 printf '%s\n' '== test_claude_shim.py =='
-"$PYTHON" -I "$here/go-claude/test_claude_shim.py" "$tmp/claude" "$tmp/fake" || status=1
+"$PYTHON" -I "$here/claude/test_claude_shim.py" "$tmp/claude" "$tmp/fake" || status=1
 exit "$status"

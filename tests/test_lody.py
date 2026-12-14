@@ -1,11 +1,18 @@
 """The launcher in Lody's managed runtime directory, against a fake ~/.lody/agent-binaries."""
-import fcntl, json, os, platform, shutil, subprocess, sys
-from concurrent.futures import ThreadPoolExecutor, TimeoutError
-from threading import Event
-from unittest.mock import patch
+import fcntl
+import json
+import os
+import platform
+from concurrent.futures import ThreadPoolExecutor
+from queue import Empty, Queue
+import shutil
+import subprocess
+import sys
+from threading import Thread
+import time
 
 SRC, WORK = sys.argv[1], sys.argv[2]
-GO_BINARY = os.environ.get("NP_TEST_GO_BINARY")
+GO_BINARY = os.environ["NP_TEST_GO_BINARY"]
 # Lody names its platform directories after Node (agent-binaries: darwin-arm64, linux-x64) and after
 # uname (acp-bin: darwin-aarch64, linux-x86_64). Fixtures use this host's names; next-prompt globs over them.
 MACHINE = platform.machine().lower()
@@ -15,9 +22,8 @@ ROOT = os.path.join(WORK, "agent-binaries")
 HOMEDIR = os.path.join(WORK, "home")
 os.makedirs(HOMEDIR, exist_ok=True)
 env = {k: v for k, v in os.environ.items() if not k.startswith(("NEXT_PROMPT", "NP_SHADOW", "LODY_"))}
-env.update(HOME=HOMEDIR, NEXT_PROMPT_HOME=os.path.join(WORK, "data"), NEXT_PROMPT_LODY_RUNTIMES=ROOT)
-if GO_BINARY:
-    env["LODY_DATA_DIR"] = os.path.join(WORK, "lody")
+env.update(HOME=HOMEDIR, NEXT_PROMPT_HOME=os.path.join(WORK, "data"),
+           NEXT_PROMPT_LODY_RUNTIMES=ROOT, LODY_DATA_DIR=os.path.join(WORK, "lody"))
 failures = []
 
 
@@ -28,42 +34,43 @@ def check(ok, what):
 
 
 def np(src, *args, stdin=None, run_env=env):
-    if GO_BINARY and src != SRC:
+    if src != SRC:
         binary = os.path.join(src, "next-prompt")
         shutil.copy2(GO_BINARY, binary)
         try:
             return subprocess_result([binary], args, stdin, run_env)
         finally:
             os.unlink(binary)
-    prefix = [GO_BINARY] if GO_BINARY else [sys.executable, "-I", os.path.join(src, "next_prompt.py")]
-    return subprocess_result(prefix, args, stdin, run_env)
+    return subprocess_result([GO_BINARY], args, stdin, run_env)
 
 
 def subprocess_result(prefix, args, stdin, run_env):
     r = subprocess.run(prefix + list(args),
-                       input=stdin, capture_output=True, text=True, env=run_env)
+                       input=stdin, capture_output=True, text=True, env=run_env, timeout=30)
     return r.returncode, r.stdout + r.stderr
 
 
 def fake_runtime(version, body="echo real-devin-$1"):
     d = os.path.join(ROOT, "devin", version, LODY_PLATFORM)
     os.makedirs(os.path.join(d, "bin"), exist_ok=True)
-    json.dump({"schemaVersion": 1, "runtimeName": "devin", "runtimeVersion": version, "command": "bin/devin"},
-              open(os.path.join(d, "metadata.json"), "w"))
+    with open(os.path.join(d, "metadata.json"), "w", encoding="utf-8") as f:
+        json.dump({"schemaVersion": 1, "runtimeName": "devin", "runtimeVersion": version, "command": "bin/devin"}, f)
     open(os.path.join(d, ".lody-complete"), "w").close()
     path = os.path.join(d, "bin", "devin")
-    open(path, "w").write("#!/bin/sh\n%s\n" % body)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("#!/bin/sh\n%s\n" % body)
     os.chmod(path, 0o755)
     return path
 
 
 def run(path, *args, **extra):
-    r = subprocess.run([path] + list(args), capture_output=True, text=True, env=dict(env, **extra))
+    r = subprocess.run([path] + list(args), capture_output=True, text=True, env=dict(env, **extra), timeout=30)
     return r.returncode, r.stdout.strip()
 
 
 def is_launcher(path):
-    return "next-prompt: launcher" in open(path, errors="replace").read(400)
+    with open(path, errors="replace") as f:
+        return "next-prompt: launcher" in f.read(400)
 
 
 p1 = fake_runtime("1.0")
@@ -82,17 +89,10 @@ check(not os.listdir(HOMEDIR), "no hook file under HOME was touched by --only lo
 check(run(p1, "--version") == (0, "real-devin---version"), "a non-ACP call goes straight to the original")
 check(run(p1, "acp", NEXT_PROMPT_DISABLE="1") == (0, "real-devin-acp"), "switched off, the launcher runs the original")
 
-if GO_BINARY:
-    result = subprocess.run([GO_BINARY, "acp-shim", "--real", os.path.join(ROOT, "devin", "*", "*", "bin", "devin"),
-                             "--", "--version"], env=env, capture_output=True, text=True, timeout=5)
-    check(result.returncode == 0 and result.stdout.strip() == "real-devin---version",
-          "the Go ACP command resolves the wrapped runtime to its original")
-else:
-    sys.path.insert(0, SRC)
-    import np_acp_shim
-    import next_prompt as core
-    check(np_acp_shim.resolve_real(os.path.join(ROOT, "devin", "*", "*", "bin", "devin")) == p1 + ".next-prompt-orig",
-          "the adapter's own wrapper resolves to the original, not to the launcher")
+result = subprocess.run([GO_BINARY, "acp-shim", "--real", os.path.join(ROOT, "devin", "*", "*", "bin", "devin"),
+                         "--", "--version"], env=env, capture_output=True, text=True, timeout=30)
+check(result.returncode == 0 and result.stdout.strip() == "real-devin---version",
+      "the Go ACP command resolves the wrapped runtime to its original")
 
 code, out = np(SRC, "install", "--only", "lody")
 check("already wrapped" in out and is_launcher(p1), "installing again changes nothing")
@@ -102,107 +102,93 @@ p2 = fake_runtime("2.0")
 np(SRC, "hook", "--source", "codex", stdin="{}")
 check(is_launcher(p2), "a version installed later is wrapped by the next hook run")
 
-# Pause a hook after it reads the unwrapped entry. An install from another data directory shares the runtime.
+# Two concurrent syncs with separate data directories wait on the shared runtime lock and preserve the original inode.
 concurrent_path = fake_runtime("4.0")
 concurrent_orig = concurrent_path + ".next-prompt-orig"
 with open(concurrent_path) as f:
     concurrent_contents = f.read()
 concurrent_inode = os.stat(concurrent_path).st_ino
-if GO_BINARY:
-    lock = open(os.path.join(WORK, ".next-prompt-lody-sync.lock"), "a")
-    with lock, ThreadPoolExecutor(max_workers=2) as pool:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        first = pool.submit(np, SRC, "hook", "--source", "codex", stdin="{}")
-        second = pool.submit(np, SRC, "install", "--only", "lody",
-                             run_env=dict(env, NEXT_PROMPT_HOME=os.path.join(WORK, "other-data")))
-        try:
-            first.result(timeout=0.25)
-            serialized = False
-        except TimeoutError:
-            serialized = not second.done()
-        finally:
-            fcntl.flock(lock, fcntl.LOCK_UN)
-        started, _ = first.result(timeout=5)
-        installed, _ = second.result(timeout=5)
-    check(serialized and started == installed == 0 and is_launcher(concurrent_path)
-          and os.stat(concurrent_orig).st_ino == concurrent_inode and open(concurrent_orig).read() == concurrent_contents,
-          "two Go syncs sharing the runtime wait on the common fcntl lock and preserve the original inode")
-    with open(concurrent_path, "a") as old:
-        old.write("# legacy fixture\n")
-    code, output = np(SRC, "install", "--only", "lody")
-    check(code == 0 and "launcher updated" in output and "# legacy fixture" not in open(concurrent_path).read()
-          and os.stat(concurrent_orig).st_ino == concurrent_inode,
-          "Go atomically updates an existing launcher and preserves its original")
-else:
-    read_entry, resume = Event(), Event()
-    read_launcher = core._is_launcher
+hook_data = os.path.join(WORK, "hook-lock-data")
+os.makedirs(hook_data)
+with open(os.path.join(hook_data, "config.json"), "w", encoding="utf-8") as f:
+    json.dump({"lody_launchers": True}, f)
+other_data = os.path.join(WORK, "other-data")
+hook_sentinel = os.path.join(hook_data, "backups")
+install_sentinel = os.path.join(other_data, "runtime", ".manifest.json")
 
 
-    def pause_first_check(path):
-        launcher = read_launcher(path)
-        if path == concurrent_path and not read_entry.is_set():
-            read_entry.set()
-            if not resume.wait(timeout=5):
-                raise TimeoutError("timed out waiting to resume the first hook")
-        return launcher
+def timed_np(*args, **kw):
+    rc, output = np(*args, **kw)
+    return rc, output, time.monotonic()
 
 
-    def sync_runtime():
-        return list(core.lody_sync())
-
-
-    data = env["NEXT_PROMPT_HOME"]
-    with patch.multiple(core, DATA=data, CONFIG=os.path.join(data, "config.json"),
-                        _is_launcher=pause_first_check, lody_runtime_root=lambda: ROOT,
-                        lody_acp_bin_root=lambda: os.path.join(WORK, "acp-bin")):
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            first = pool.submit(sync_runtime)
-            try:
-                if not read_entry.wait(timeout=5):
-                    raise TimeoutError("first hook did not inspect the runtime")
-                second = pool.submit(np, SRC, "install", "--only", "lody",
-                                     run_env=dict(env, NEXT_PROMPT_HOME=os.path.join(WORK, "other-data")))
-                try:
-                    second.result(timeout=1)
-                    serialized = False
-                except TimeoutError:
-                    serialized = True
-            finally:
-                resume.set()
-            changes = first.result(timeout=5)
-            installed, install_output = second.result(timeout=5)
-
-    check(serialized and len(changes) == 1 and "launcher installed" in changes[0]
-          and installed == 0 and "already wrapped" in install_output
-          and is_launcher(concurrent_path) and os.stat(concurrent_orig).st_ino == concurrent_inode
-          and open(concurrent_orig).read() == concurrent_contents,
-          "concurrent syncs with separate configs keep one launcher and the original runtime")
-
-    with patch.object(core, "_is_launcher", side_effect=[False, True]):
-        check(core.lody_wrap("devin", concurrent_path) is None and os.stat(concurrent_orig).st_ino == concurrent_inode,
-              "a launcher detected before linking leaves the original backup intact")
+lock = open(os.path.join(WORK, ".next-prompt-lody-sync.lock"), "a")
+with lock, ThreadPoolExecutor(max_workers=2) as pool:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    unlocked_at = None
+    try:
+        first = pool.submit(timed_np, SRC, "hook", "--source", "codex", stdin="{}",
+                            run_env=dict(env, NEXT_PROMPT_HOME=hook_data))
+        second = pool.submit(timed_np, SRC, "install", "--only", "lody",
+                             run_env=dict(env, NEXT_PROMPT_HOME=other_data))
+        # Wait until both Go processes finish pre-lock setup and block on the shared lock.
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not (os.path.isdir(hook_sentinel) and os.path.isfile(install_sentinel)):
+            time.sleep(0.02)
+        reached_lock = os.path.isdir(hook_sentinel) and os.path.isfile(install_sentinel)
+        # Keep the lock held after both reached it: neither may finish or wrap concurrent_path yet.
+        time.sleep(0.4)
+        blocked_before_unlock = (
+            reached_lock
+            and not first.done()
+            and not second.done()
+            and not is_launcher(concurrent_path)
+            and not os.path.exists(concurrent_orig)
+        )
+    finally:
+        unlocked_at = time.monotonic()
+        fcntl.flock(lock, fcntl.LOCK_UN)
+    started, _, done1 = first.result(timeout=15)
+    installed, _, done2 = second.result(timeout=15)
+check(blocked_before_unlock and done1 >= unlocked_at and done2 >= unlocked_at
+      and started == installed == 0 and is_launcher(concurrent_path)
+      and os.stat(concurrent_orig).st_ino == concurrent_inode and open(concurrent_orig).read() == concurrent_contents,
+      "two Go syncs sharing the runtime wait on the common fcntl lock and preserve the original inode")
+with open(concurrent_path, "a") as old:
+    old.write("# legacy fixture\n")
+code, output = np(SRC, "install", "--only", "lody")
+check(code == 0 and "launcher updated" in output and "# legacy fixture" not in open(concurrent_path).read()
+      and os.stat(concurrent_orig).st_ino == concurrent_inode,
+      "Go atomically updates an existing launcher and preserves its original")
 
 # Lody repairs 1.0 by extracting a fresh copy over the launcher
 os.unlink(p1)
-open(p1, "w").write("#!/bin/sh\necho repaired-$1\n"); os.chmod(p1, 0o755)
+open(p1, "w").write("#!/bin/sh\necho repaired-$1\n")
+os.chmod(p1, 0o755)
 np(SRC, "hook", "--source", "codex", stdin="{}")
-check(is_launcher(p1) and run(p1, "--version") == (0, "repaired---version"), "a repaired copy is wrapped again, the stale original replaced")
+check(is_launcher(p1) and run(p1, "--version") == (0, "repaired---version"),
+      "a repaired copy is wrapped again, the stale original replaced")
 
 code, out = np(SRC, "status")
 check("Lody devin" in out and "NOT WRAPPED" not in out, "status lists the launchers")
 
 # without next-prompt the launcher still starts the agent
-lonely = os.path.join(WORK, "lonely"); os.makedirs(lonely)
-shutil.copy(os.path.join(SRC, "next_prompt.py"), lonely)
+lonely = os.path.join(WORK, "lonely")
+os.makedirs(lonely)
+lonely_data = os.path.join(WORK, "lonely-data")
 p3 = fake_runtime("3.0")
-np(lonely, "install", "--only", "lody")
+np(lonely, "install", "--only", "lody", run_env=dict(env, NEXT_PROMPT_HOME=lonely_data))
 check(is_launcher(p3) and run(p3, "acp") == (0, "real-devin-acp"), "with the adapter gone, the launcher runs the original")
 
 # Antigravity: command "agy" at the top of the version directory
-ad = os.path.join(ROOT, "antigravity", "1.5", LODY_PLATFORM); os.makedirs(ad)
-json.dump({"schemaVersion": 1, "runtimeName": "antigravity", "runtimeVersion": "1.5", "command": "agy"}, open(os.path.join(ad, "metadata.json"), "w"))
+ad = os.path.join(ROOT, "antigravity", "1.5", LODY_PLATFORM)
+os.makedirs(ad)
+json.dump({"schemaVersion": 1, "runtimeName": "antigravity", "runtimeVersion": "1.5", "command": "agy"},
+          open(os.path.join(ad, "metadata.json"), "w"))
 open(os.path.join(ad, ".lody-complete"), "w").close()
-pa = os.path.join(ad, "agy"); open(pa, "w").write('#!/bin/sh\necho "${NEXT_PROMPT_SHIM:-0}:real-agy-$*"\n'); os.chmod(pa, 0o755)
+pa = os.path.join(ad, "agy")
+open(pa, "w").write('#!/bin/sh\necho "${NEXT_PROMPT_SHIM:-0}:real-agy-$*"\n')
+os.chmod(pa, 0o755)
 np(SRC, "install", "--only", "lody")
 check(is_launcher(pa) and "--source agy" in open(pa).read() and run(pa, "--version") == (0, "0:real-agy---version"),
       "Lody's Antigravity gets a launcher that reports as agy")
@@ -243,20 +229,41 @@ for await (const line of rl) {
     def acp_roundtrip(cmd_argv, sid):
         p = subprocess.Popen(cmd_argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              text=True, env=acp_env)
+        lines = Queue()
+
+        def read_stdout():
+            for line in p.stdout:
+                lines.put(line)
+            lines.put(None)
+
+        reader = Thread(target=read_stdout, daemon=True)
+        reader.start()
+
+        def next_line(deadline):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("timed out reading ACP stdout")
+            try:
+                return lines.get(timeout=remaining)
+            except Empty:
+                raise TimeoutError("timed out reading ACP stdout") from None
+
         msgs = []
+        rc = None
         try:
+            deadline = time.monotonic() + 15
             p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize",
                                       "params": {"clientCapabilities": {"_meta": {"lody": {"promptSuggestions": {"version": 1}}}}}}) + "\n")
             p.stdin.flush()
-            init_line = p.stdout.readline()
-            if init_line.strip():
+            init_line = next_line(deadline)
+            if init_line and init_line.strip():
                 msgs.append(json.loads(init_line))
             p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "session/prompt",
                                       "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "修一下这里"}]}}) + "\n")
             p.stdin.flush()
             while len(msgs) < 5:
-                line = p.stdout.readline()
-                if not line:
+                line = next_line(deadline)
+                if line is None:
                     break
                 if line.strip().startswith("{"):
                     m = json.loads(line)
@@ -264,10 +271,23 @@ for await (const line of rl) {
                     if m.get("method") == "_lody/session/prompt_suggestion" and (m.get("params", {}).get("result") or {}).get("text"):
                         break
             p.stdin.close()
-            rc = p.wait(timeout=5)
+            rc = p.wait(timeout=15)
+        except (TimeoutError, BrokenPipeError) as exc:
+            if p.poll() is None:
+                p.kill()
+            p.wait(timeout=5)
+            stderr = p.stderr.read().strip()
+            raise AssertionError(f"acp_roundtrip({sid}) failed ({type(exc).__name__}); msgs={msgs!r}; stderr={stderr!r}") from exc
         finally:
             if p.poll() is None:
                 p.kill()
+                p.wait(timeout=5)
+            reader.join(timeout=5)
+            for stream in (p.stdin, p.stdout, p.stderr):
+                try:
+                    stream.close()
+                except Exception:
+                    pass
         return rc, msgs
 
     # Kimi Code: platformArch "node", ESM .mjs entry, Lody runs `node main.mjs acp`
@@ -279,7 +299,8 @@ for await (const line of rl) {
     open(os.path.join(kd, ".lody-complete"), "w").close()
     open(os.path.join(kd, "package", "dist", "helper.js"), "w").write('export const tag = "real-kimi";\n')
     pk = os.path.join(kd, "package", "dist", "main.mjs")
-    open(pk, "w").write(ACP_AGENT_JS); os.chmod(pk, 0o755)
+    open(pk, "w").write(ACP_AGENT_JS)
+    os.chmod(pk, 0o755)
     kino = os.stat(pk).st_ino
 
     # Pi: platformArch "node", ESM .js entry (mode 0644, not +x), Lody runs `node index.js [-e ...]` with no `acp` subcommand
@@ -291,7 +312,8 @@ for await (const line of rl) {
     open(os.path.join(pd, ".lody-complete"), "w").close()
     open(os.path.join(pd, "package", "dist", "helper.js"), "w").write('export const tag = "real-pi";\n')
     pp = os.path.join(pd, "package", "dist", "index.js")
-    open(pp, "w").write(ACP_AGENT_JS); os.chmod(pp, 0o644)
+    open(pp, "w").write(ACP_AGENT_JS)
+    os.chmod(pp, 0o644)
     pino = os.stat(pp).st_ino
 
     # Binary ACP Registry (`~/.lody/acp-bin/<id>/<ver>/<platform>/`): no metadata.json, varied CLI args
@@ -301,21 +323,25 @@ if [ "$1" = "--version" ]; then echo "real-%s"; exit 0; fi
 exec "%s" "%s" "$@"
 """
     # Runner script for shell-based fake ACP binary
-    helper_dir = os.path.join(WORK, "bin-agent"); os.makedirs(helper_dir, exist_ok=True)
+    helper_dir = os.path.join(WORK, "bin-agent")
+    os.makedirs(helper_dir, exist_ok=True)
     json.dump({"type": "module"}, open(os.path.join(helper_dir, "package.json"), "w"))
     open(os.path.join(helper_dir, "helper.js"), "w").write('export const tag = "bin";\n')
-    agent_js = os.path.join(helper_dir, "agent.mjs"); open(agent_js, "w").write(ACP_AGENT_JS)
+    agent_js = os.path.join(helper_dir, "agent.mjs")
+    open(agent_js, "w").write(ACP_AGENT_JS)
 
     def fake_acp_bin(agent_id, rel_cmd, extra_files=()):
         d = os.path.join(ACP_BIN, agent_id, "1.0.0", ACP_PLATFORM)
         p = os.path.join(d, rel_cmd)
         os.makedirs(os.path.dirname(p), exist_ok=True)
         open(os.path.join(d, ".lody-complete"), "w").close()
-        open(p, "w").write(ACP_SH % (agent_id, NODE, agent_js)); os.chmod(p, 0o755)
+        open(p, "w").write(ACP_SH % (agent_id, NODE, agent_js))
+        os.chmod(p, 0o755)
         for rel, mode in extra_files:
             ep = os.path.join(d, rel)
             os.makedirs(os.path.dirname(ep), exist_ok=True)
-            open(ep, "w").write("#!/bin/sh\necho helper\n"); os.chmod(ep, mode)
+            open(ep, "w").write("#!/bin/sh\necho helper\n")
+            os.chmod(ep, mode)
         return p
 
     pr_amp = fake_acp_bin("amp-acp", "amp-acp")  # launched with zero args
@@ -356,13 +382,13 @@ exec "%s" "%s" "$@"
           "binary ACP Registry agent with `--acp` (`autohand`) delivers ghost text")
 
     # Non-ACP invocations pass straight through without touching ACP stdio
-    r_login = subprocess.run([NODE, pk, "acp", "--login"], capture_output=True, text=True, env=acp_env)
+    r_login = subprocess.run([NODE, pk, "acp", "--login"], capture_output=True, text=True, env=acp_env, timeout=30)
     check(r_login.returncode == 0 and r_login.stdout.strip() == "real-kimi:acp --login",
           "Kimi `acp --login` bypasses the shim")
-    r_ext = subprocess.run([NODE, pp, "--list-extensions"], capture_output=True, text=True, env=acp_env)
+    r_ext = subprocess.run([NODE, pp, "--list-extensions"], capture_output=True, text=True, env=acp_env, timeout=30)
     check(r_ext.returncode == 0 and r_ext.stdout.strip() == "real-pi:--list-extensions",
           "Pi `--list-extensions` bypasses the shim")
-    r_ver = subprocess.run([pr_amp, "--version"], capture_output=True, text=True, env=acp_env)
+    r_ver = subprocess.run([pr_amp, "--version"], capture_output=True, text=True, env=acp_env, timeout=30)
     check(r_ver.returncode == 0 and r_ver.stdout.strip() == "real-amp-acp",
           "acp-bin `--version` bypasses the shim")
 
@@ -377,8 +403,8 @@ exec "%s" "%s" "$@"
     pk_l = os.path.join(pk_lonely, "package", "dist", "main.mjs")
     open(pk_l, "w").write(ACP_AGENT_JS)
     np(lonely, "install", "--only", "lody",
-       run_env=dict(env, NEXT_PROMPT_LODY_RUNTIMES=os.path.join(WORK, "lonely-js")))
-    r_lonely = subprocess.run([NODE, pk_l, "--version"], capture_output=True, text=True, env=acp_env)
+       run_env=dict(env, NEXT_PROMPT_HOME=lonely_data, NEXT_PROMPT_LODY_RUNTIMES=os.path.join(WORK, "lonely-js")))
+    r_lonely = subprocess.run([NODE, pk_l, "--version"], capture_output=True, text=True, env=acp_env, timeout=30)
     check(is_launcher(pk_l) and r_lonely.returncode == 0 and r_lonely.stdout.strip() == "lonely-kimi:--version",
           "with the adapter gone, the JS launcher imports the original directly")
 
@@ -403,7 +429,7 @@ check(not [f for f in os.listdir(os.path.dirname(p1)) if "next-prompt" in f], "n
 np(SRC, "hook", "--source", "codex", stdin="{}")
 check(not is_launcher(p1), "after uninstall a hook run does not wrap again")
 
-# ---------------------------------------------------------------- acp-bin: the explicit command table, with decoys
+
 def bin_dir(root, agent_id, files):
     """acp-bin/<id>/<ver>/<platform>/ with `files` {relpath: mode}; returns the platform directory."""
     d = os.path.join(root, agent_id, "1.0.0", ACP_PLATFORM)
@@ -417,90 +443,31 @@ def bin_dir(root, agent_id, files):
     return d
 
 
-if not GO_BINARY:
-    TB = os.path.join(WORK, "table-acp-bin")
-    check(sorted(core.LODY_ACP_BIN_CMD) == sorted((
-        "amp-acp", "autohand", "cortex-code", "corust-agent", "crow-cli", "harn", "kimchi", "kiro", "muse-code",
-        "opencode-v2", "poolside", "vtcode")) and not set(core.LODY_ACP_BIN_CMD) & core.LODY_ACP_BIN_SKIP,
-          "the command table lists the 12 binary-only registry IDs, none of them excluded")
-    d = bin_dir(TB, "poolside", {"pool-darwin-arm64": 0o755, "helper": 0o755, "bin/pool": 0o755, "libpool.dylib": 0o755})
-    check(core._acp_bin_entry("poolside", d) == os.path.join(d, "pool-darwin-arm64"),
-          "poolside: `pool-darwin-arm64` is chosen among other executables (the old guess called this ambiguous)")
-    os.link(os.path.join(d, "pool-darwin-arm64"), os.path.join(d, "pool-darwin-arm64.next-prompt-orig"))
-    open(os.path.join(d, "pool-darwin-arm64.next-prompt.tmp"), "w").close()
-    os.symlink("pool-darwin-arm64", os.path.join(d, "pool-link"))
-    check(core._acp_bin_entry("poolside", d) == os.path.join(d, "pool-darwin-arm64"),
-          "poolside: our own originals, temp files and symlinks are not candidates")
-    bin_dir(TB, "poolside", {"pool-helper": 0o755})
-    check(core._acp_bin_entry("poolside", d) == os.path.join(d, "pool-darwin-arm64"),
-          "poolside: `pool-helper` does not match `pool-*-*`, so `pool-darwin-arm64` is still chosen")
-    bin_dir(TB, "poolside", {"pool-linux-x64": 0o755})
-    check(core._acp_bin_entry("poolside", d) is None, "poolside: two files matching `pool-*-*` is ambiguous: left alone")
-    d = bin_dir(TB, "cortex-code", {"coco-1.0.73+180523.e6179a031de9-darwin-arm64/cortex": 0o755,
-                                    "coco-1.0.73+180523.e6179a031de9-darwin-arm64/cortex-helper": 0o755,
-                                    "coco-1.0.73+180523.e6179a031de9-darwin-arm64/bin/cortex": 0o755, "cortex": 0o644})
-    check(core._acp_bin_entry("cortex-code", d) == os.path.join(d, "coco-1.0.73+180523.e6179a031de9-darwin-arm64", "cortex"),
-          "cortex-code: `cortex` inside the versioned coco-* directory, not its helper or a non-executable copy")
-    d = bin_dir(TB, "kiro", {"kirocli/bin/kiro-cli": 0o755, "kirocli/bin/kiro-cli-chat": 0o755, "kiro": 0o755})
-    check(core._acp_bin_entry("kiro", d) == os.path.join(d, "kirocli", "bin", "kiro-cli"),
-          "kiro: kirocli/bin/kiro-cli, not kiro-cli-chat or a top-level `kiro`")
-    d = bin_dir(TB, "kimchi", {"bin/kimchi": 0o755, "bin/kimchi-helper": 0o755, "kimchi": 0o755})
-    check(core._acp_bin_entry("kimchi", d) == os.path.join(d, "bin", "kimchi"), "kimchi: bin/kimchi")
-    d = bin_dir(TB, "vtcode", {"vtcode.real": 0o755})
-    check(core._acp_bin_entry("vtcode", d) is None, "a listed ID whose command is missing is left alone (no guessing)")
-    d = bin_dir(TB, "future-agent", {"future-agent": 0o755, "helper": 0o755})
-    check(core._acp_bin_entry("future-agent", d) == os.path.join(d, "future-agent"), "an unlisted ID still gets the guess")
-
-    # ---------------------------------------------------------------- LODY_DATA_DIR
-    saved = {k: os.environ.pop(k, None) for k in ("LODY_DATA_DIR", "NEXT_PROMPT_LODY_RUNTIMES", "NEXT_PROMPT_LODY_ACP_BIN",
-                                                   "NP_SHADOW_LODY_RUNTIMES", "NP_SHADOW_LODY_ACP_BIN")}
-    try:
-        roots = lambda: (core.lody_runtime_root(), core.lody_acp_bin_root())
-        check(roots() == (os.path.join(core.HOME, ".lody/agent-binaries"), os.path.join(core.HOME, ".lody/acp-bin")),
-              "default roots are under ~/.lody")
-        os.environ["LODY_DATA_DIR"] = "/x/lody-data"
-        check(roots() == ("/x/lody-data/agent-binaries", "/x/lody-data/acp-bin"), "LODY_DATA_DIR moves both roots")
-        os.environ["NEXT_PROMPT_LODY_RUNTIMES"] = "/t/rt"
-        check(roots() == ("/t/rt", "/t/acp-bin"), "NEXT_PROMPT_LODY_RUNTIMES still wins, acp-bin next to it")
-        os.environ["NEXT_PROMPT_LODY_ACP_BIN"] = "/t/ab"
-        check(roots() == ("/t/rt", "/t/ab"), "NEXT_PROMPT_LODY_ACP_BIN wins over both")
-    finally:
-        for k, v in saved.items():
-            os.environ.pop(k, None)
-            if v is not None:
-                os.environ[k] = v
-
-else:
-    print("PORTED [Go unit tests] registry candidate table, runtime root precedence, and launcher recheck")
-
 LDD = os.path.join(WORK, "lody-data-dir")
 pdd = os.path.join(bin_dir(os.path.join(LDD, "acp-bin"), "harn", {"harn": 0o755}), "harn")
 dd_env = {k: v for k, v in env.items() if k != "NEXT_PROMPT_LODY_RUNTIMES"}
 dd_env.update(LODY_DATA_DIR=LDD, NEXT_PROMPT_HOME=os.path.join(WORK, "data-dd"))
-if GO_BINARY:
-    install_code, _ = np(SRC, "install", "--only", "lody", run_env=dd_env)
-else:
-    install_code = subprocess.run([sys.executable, "-I", os.path.join(SRC, "next_prompt.py"), "install", "--only", "lody"],
-                                  capture_output=True, text=True, env=dd_env).returncode
+install_code, _ = np(SRC, "install", "--only", "lody", run_env=dd_env)
 check(install_code == 0 and is_launcher(pdd) and not os.path.exists(os.path.join(HOMEDIR, ".lody")),
       "install wraps $LODY_DATA_DIR/acp-bin and never looks at ~/.lody")
 np(SRC, "uninstall", "--only", "lody", run_env=dd_env)
 check(not is_launcher(pdd) and not [f for f in os.listdir(os.path.dirname(pdd)) if "next-prompt" in f],
       "uninstall restores it")
 
-# ---------------------------------------------------------------- bin/np-acp (Custom ACP) end to end
+# ---------------------------------------------------------------- runtime/launchers/np-acp (Custom ACP) end to end
 if NODE and FAKE:
     code, out = np(SRC, "status")
-    check("np-acp" in out, "status mentions bin/np-acp")
-    np_acp = [GO_BINARY, "np-acp"] if GO_BINARY else [os.path.join(SRC, "bin", "np-acp")]
-    rc, msgs = acp_roundtrip([*np_acp, "--source", "custom-js", "--", NODE, agent_js], "S-npacp")
+    check("np-acp" in out, "status mentions np-acp")
+    np_acp = os.path.join(WORK, "data", "runtime", "launchers", "np-acp")
+    check(os.path.isfile(np_acp) and os.access(np_acp, os.X_OK), "runtime/launchers/np-acp is materialized and executable")
+    rc, msgs = acp_roundtrip([np_acp, "--source", "custom-js", "--", NODE, agent_js], "S-npacp")
     sugs = [m["params"]["result"]["text"] for m in msgs if m.get("method") == "_lody/session/prompt_suggestion"]
     check(rc == 0 and any("promptSuggestions" in json.dumps(m) for m in msgs if m.get("id") == 1) and sugs == [None, "继续"],
           "np-acp -- node agent.mjs: advertises promptSuggestions and delivers the ghost text")
     evs = [json.loads(l) for l in open(os.path.join(WORK, "data", "events.jsonl"), encoding="utf-8")]
     check(any(e.get("kind") == "prediction" and e.get("source") == "custom-js" and e.get("sid") == "S-npacp" for e in evs),
           "the turn is logged under the --source name")
-    rc, msgs = acp_roundtrip([*np_acp, NODE, agent_js], "S-npacp2")
+    rc, msgs = acp_roundtrip([np_acp, NODE, agent_js], "S-npacp2")
     evs = [json.loads(l) for l in open(os.path.join(WORK, "data", "events.jsonl"), encoding="utf-8")]
     check(any(e.get("kind") == "stop" and e.get("source") == "node" and e.get("sid") == "S-npacp2" for e in evs),
           "without --source the turn is logged as CMD's name")

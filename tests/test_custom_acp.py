@@ -1,4 +1,4 @@
-"""Non-registry ACP providers launched through the real bin/np-acp entry point."""
+"""Non-registry ACP providers launched through the materialized runtime/launchers/np-acp entry point."""
 import json
 import os
 from pathlib import Path
@@ -31,41 +31,40 @@ def main(repo, work, model):
     repo = repo.resolve()
     sandbox = Sandbox(work, model)
     checks = Checks()
-    wrapper = repo / "bin/np-acp"
-    if GO_BINARY:
-        # Exercise the real published shell launcher against the freshly built Go binary.
-        launcher_dir = sandbox.work / "go-bin"
-        launcher_dir.mkdir()
-        wrapper = launcher_dir / "np-acp"
-        shutil.copy2(repo / "bin/np-acp", wrapper)
-        # No NEXT_PROMPT_REPO: the launcher must find the binary without any repository.
-        sandbox.env["NEXT_PROMPT_BIN"] = str(GO_BINARY)
+    # Materialize runtime/launchers/np-acp without any source repository in reach.
+    next_prompt(repo, sandbox, "install", "--only", "runtime")
+    wrapper = sandbox.data / "runtime" / "launchers" / "np-acp"
+    assert wrapper.is_file() and os.access(wrapper, os.X_OK), wrapper
+    wrapper_text = wrapper.read_text(encoding="utf-8")
+    assert str(repo) not in wrapper_text and "NEXT_PROMPT_REPO" not in wrapper_text, wrapper_text
     env = dict(sandbox.env)
     provider = executable(sandbox.work / "providers" / "my-agent")
     bare = executable(sandbox.path / "my-custom-acp")
 
-    with checks.case(WIRE, "1. absolute path ACP provider"):
-        assert "NEXT_PROMPT_REPO" not in env, env
+    with checks.case(WIRE, "1. absolute path ACP provider via materialized runtime/launchers/np-acp"):
+        assert "NEXT_PROMPT_REPO" not in env and "NEXT_PROMPT_BIN" not in env, env
+        assert str(repo) not in env["PATH"], env["PATH"]
         assert_suggestion([wrapper, provider, "--stdio"], sandbox, env, "absolute")
 
-    if GO_BINARY:
-        bare_env = {k: v for k, v in env.items() if k not in ("NEXT_PROMPT_BIN", "NEXT_PROMPT_REPO")}
-        with checks.case(WIRE, "1b. bin/np-acp finds next-prompt on PATH without NEXT_PROMPT_BIN or NEXT_PROMPT_REPO"):
-            np_dir = sandbox.work / "np-on-path"
-            np_dir.mkdir()
-            (np_dir / "next-prompt").symlink_to(GO_BINARY)
-            assert not (wrapper.parent / "next-prompt").exists(), "the launcher copy must have no sibling binary"
-            path_env = dict(bare_env, PATH=os.pathsep.join([str(np_dir), env["PATH"]]))
-            assert_suggestion([wrapper, provider, "--stdio"], sandbox, path_env, "via-path")
+    ephemeral_dir = sandbox.work / "ephemeral-install"
+    ephemeral_bin = ephemeral_dir / "bin" / "next-prompt"
+    ephemeral_data = ephemeral_dir / "data"
+    ephemeral_bin.parent.mkdir(parents=True)
+    shutil.copy2(GO_BINARY, ephemeral_bin)
+    ephemeral_install = run([ephemeral_bin, "install", "--only", "runtime"], sandbox,
+                            dict(env, NEXT_PROMPT_HOME=str(ephemeral_data)))
+    assert ephemeral_install.returncode == 0, ephemeral_install
+    ephemeral_wrapper = ephemeral_data / "runtime" / "launchers" / "np-acp"
+    ephemeral_bin.unlink()
 
-        system = [p for p in ("/opt/homebrew/bin/next-prompt", "/usr/local/bin/next-prompt") if os.path.exists(p)]
-        if system:
-            print(f"SKIP {EXEC} 1c. no next-prompt anywhere: installed system-wide at {system[0]}", flush=True)
-        else:
-            with checks.case(EXEC, "1c. bin/np-acp with no next-prompt anywhere exits 127 with a clear error"):
-                result = run([wrapper, provider], sandbox, bare_env)
-                assert result.returncode == 127 and result.stdout == "", result
-                assert "next-prompt binary not found" in result.stderr and "NEXT_PROMPT_BIN" in result.stderr, result
+    with checks.case(WIRE, "1b. materialized np-acp honors NEXT_PROMPT_BIN when its baked-in binary is moved"):
+        override_env = dict(env, NEXT_PROMPT_BIN=str(GO_BINARY))
+        assert_suggestion([ephemeral_wrapper, provider, "--stdio"], sandbox, override_env, "via-env-override")
+
+    with checks.case(EXEC, "1c. materialized np-acp with missing binary exits cleanly with non-zero exec error"):
+        result = run([ephemeral_wrapper, provider], sandbox, env)
+        assert result.returncode in (126, 127) and result.stdout == "", result
+        assert str(ephemeral_bin) in result.stderr, result
 
     probe = None
     with checks.case(LODY, "probe Lody's custom launch resolution"):
@@ -76,14 +75,11 @@ def main(repo, work, model):
         with checks.case(f"{LODY} {WIRE}", "2. Lody expands ~/ command, preserves ~/ in args, and the resolved launch delivers a suggestion"):
             custom = probe["customProbe"]
             install_dir = sandbox.home / ".local/share/next-prompt"
-            install_dir.parent.mkdir(parents=True, exist_ok=True)
-            if GO_BINARY:
-                (install_dir / "bin").mkdir(parents=True)
-                (install_dir / "bin/np-acp").symlink_to(wrapper)
-            else:
-                install_dir.symlink_to(repo, target_is_directory=True)
+            res = run([GO_BINARY, "install", "--only", "runtime"], sandbox,
+                      dict(env, NEXT_PROMPT_HOME=str(install_dir)))
+            assert res.returncode == 0, res
             executable(sandbox.home / "bin/my-agent")
-            assert custom["command"] == str(install_dir / "bin/np-acp"), custom
+            assert custom["command"] == str(install_dir / "runtime/launchers/np-acp"), custom
             assert custom["args"] == ["--source", "my-custom", "--", "~/bin/my-agent", "--stdio"], custom
             assert_suggestion([custom["command"], *custom["args"]], sandbox, env, "home-expansion")
             assert sandbox.events(kind="prompt", sid="home-expansion")[0]["source"] == "my-custom"

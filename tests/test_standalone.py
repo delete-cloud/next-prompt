@@ -116,7 +116,7 @@ for name, claude_file in (("grok-compat", True), ("grok-none", False)):
               "default install explains how to enable Grok when neither hook file exists", r.stdout + r.stderr)
 
 runtime = data / "runtime"
-LAUNCHERS = ("agy", "devin", "claude-np", "np-acp", "t3-devin", "t3/agy")
+LAUNCHERS = ("lody/agy", "lody/devin", "np-claude", "np-acp", "t3/devin", "t3/agy")
 for name in LAUNCHERS:
     launcher = runtime / "launchers" / name
     if not launcher.is_file():
@@ -133,8 +133,27 @@ for name in ASSETS:
     asset = runtime / name
     check(asset.is_file() and mode(asset) == 0o644, f"{name} is materialized 0644",
           oct(mode(asset)) if asset.exists() else "missing")
+npt3 = runtime / "bin" / "np-t3"
+check(npt3.is_file() and os.access(npt3, os.X_OK) and mode(npt3) == 0o755,
+      "bin/np-t3 is materialized 0755", oct(mode(npt3)) if npt3.exists() else "missing")
+
+COMPAT_ALIASES = (
+    ("launchers/agy", "lody/agy"),
+    ("launchers/devin", "lody/devin"),
+    ("launchers/claude-np", "np-claude"),
+    ("launchers/t3-devin", "t3/devin"),
+    ("bin/t3-np", "np-t3"),
+)
+for rel, target in COMPAT_ALIASES:
+    alias = runtime / rel
+    if not alias.is_file():
+        check(False, f"compat alias {rel} is materialized", str(alias))
+        continue
+    text = alias.read_text()
+    check(os.access(alias, os.X_OK) and mode(alias) == 0o755, f"compat alias {rel} is 0755", oct(mode(alias)))
+    check(f'exec "$dir/{target}" "$@"' in text, f"compat alias {rel} delegates to {target}", text)
+    check(str(REPO) not in text and "NEXT_PROMPT_REPO" not in text, f"compat alias {rel} names no source repository", text)
 t3np = runtime / "bin" / "t3-np"
-check(t3np.is_file() and os.access(t3np, os.X_OK), "bin/t3-np is materialized and executable")
 leaks = [str(p.relative_to(runtime)) for p in runtime.rglob("*") if p.is_file() and str(REPO) in p.read_text(errors="replace")]
 check(not leaks, "no materialized file names the source repository", leaks)
 
@@ -161,11 +180,14 @@ else:
     check(not (runtime / "t3-adapter" / "hook.log").exists(), "the hook writes no state into the runtime copy")
 
     if sys.platform == "darwin":
-        r = run([t3np, "status"], {"NP_T3_APP": str(WORK / "no-such.app"), "NP_T3_HOME": str(WORK / "t3-home")})
+        r = run([npt3, "status"], {"NP_T3_APP": str(WORK / "no-such.app"), "NP_T3_HOME": str(WORK / "t3-home")})
         check(r.returncode == 0 and "patch: " in r.stdout and "runtimeLayer-s.mjs" in r.stdout,
-              "the materialized t3-np status reads $NEXT_PROMPT_HOME/t3/hook.log", r.stdout + r.stderr)
+              "the materialized np-t3 status reads $NEXT_PROMPT_HOME/t3/hook.log", r.stdout + r.stderr)
+        r_alias = run([t3np, "status"], {"NP_T3_APP": str(WORK / "no-such.app"), "NP_T3_HOME": str(WORK / "t3-home")})
+        check(r_alias.returncode == 0 and "patch: " in r_alias.stdout and "runtimeLayer-s.mjs" in r_alias.stdout,
+              "compat alias t3-np delegates to np-t3 status", r_alias.stdout + r_alias.stderr)
 
-    # Exercise materialized t3-np from a data path containing '#' to verify file:// URL encoding.
+    # Exercise materialized np-t3 and compat alias t3-np from a data path containing '#' to verify file:// URL encoding.
     hash_data = WORK / "data#1"
     r = run([np, "install", "--only", "t3"], {"NEXT_PROMPT_HOME": str(hash_data)})
     check(r.returncode == 0, "install --only t3 works with '#' in NEXT_PROMPT_HOME", r.stdout + r.stderr)
@@ -178,17 +200,22 @@ else:
     fake_bin.chmod(0o755)
     (fake_dist / "runtimeLayer-h.mjs").write_text("// ../../packages/provider-acp/src/server/adapter.ts\nexport const x = 1;\n")
     (fake_dist / "bin.mjs").write_text('import "./runtimeLayer-h.mjs";\n')
-    r = run([hash_data / "runtime" / "bin" / "t3-np"], {"NEXT_PROMPT_HOME": str(hash_data), "NP_T3_APP": str(fake_app), "NP_T3_HOME": str(WORK / "t3-hash")})
+    r = run([hash_data / "runtime" / "bin" / "np-t3"], {"NEXT_PROMPT_HOME": str(hash_data), "NP_T3_APP": str(fake_app), "NP_T3_HOME": str(WORK / "t3-hash")})
     hash_log = hash_data / "t3" / "hook.log"
     check(r.returncode == 0 and hash_log.is_file() and "runtimeLayer-h.mjs" in hash_log.read_text(),
-          "materialized t3-np encodes '#' in file:// hook URL and writes $NEXT_PROMPT_HOME/t3/hook.log", r.stdout + r.stderr)
+          "materialized np-t3 encodes '#' in file:// hook URL and writes $NEXT_PROMPT_HOME/t3/hook.log", r.stdout + r.stderr)
+    hash_log.unlink()
+    r_alias = run([hash_data / "runtime" / "bin" / "t3-np"], {"NEXT_PROMPT_HOME": str(hash_data), "NP_T3_APP": str(fake_app), "NP_T3_HOME": str(WORK / "t3-hash")})
+    check(r_alias.returncode == 0 and hash_log.is_file() and "runtimeLayer-h.mjs" in hash_log.read_text(),
+          "compat alias t3-np delegates to np-t3 with '#' in NEXT_PROMPT_HOME", r_alias.stdout + r_alias.stderr)
 
 r = run([np, "status"])
 out = r.stdout + r.stderr
 check(r.returncode == 0, "status exits 0", out)
 check("T3 Code patch  NOT APPLIED" in out,
       "status reports the T3 Code patch from $NEXT_PROMPT_HOME/t3/hook.log", out)
-check(str(runtime / "launchers") in out, "status lists the materialized launchers", out)
+check(all(str(runtime / "launchers" / name) in out for name in LAUNCHERS),
+      "status lists all canonical materialized launchers", out)
 check(str(runtime / "paseo-plugin") in out, "status reports the Paseo plugin", out)
 
 # --- the materialized np-acp launcher runs a command with no repository in reach ------------------------------
