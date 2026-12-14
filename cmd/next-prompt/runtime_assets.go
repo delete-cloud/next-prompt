@@ -91,7 +91,8 @@ func unixCompatAliasScript(comment, target string) []byte {
 		"    *) _self=$_dir/$_link ;;\n" +
 		"  esac\n" +
 		"done\n" +
-		"dir=$(CDPATH= cd -- \"$(dirname -- \"$_self\")\" && pwd -P)\n" +
+		"dir=$(CDPATH= cd -- \"$(dirname -- \"$_self\")\" 2>/dev/null && pwd -P) || { echo \"next-prompt: failed to resolve launcher directory for $_self\" >&2; exit 127; }\n" +
+		"if [ ! -x \"$dir/" + target + "\" ]; then echo \"next-prompt: launcher target not executable: $dir/" + target + "\" >&2; exit 127; fi\n" +
 		"exec \"$dir/" + target + "\" \"$@\"\n"
 	return []byte(script)
 }
@@ -144,7 +145,7 @@ func statusLaunchersForOS(goos string) []statusLauncherSpec {
 func windowsLauncher(exe, command string) []byte {
 	body := []string{
 		"@echo off",
-		"rem next-prompt: runtime launcher",
+		"rem next-prompt: launcher (runtime)",
 		"setlocal DisableDelayedExpansion",
 		`set "np_bin=%NEXT_PROMPT_BIN%"`,
 		`if not defined np_bin set "np_bin=` + strings.ReplaceAll(exe, "%", "%%") + `"`,

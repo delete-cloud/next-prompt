@@ -83,20 +83,63 @@ func trimOpenLogFile(f *os.File, maxBytes, keepBytes int64) {
 	_ = f.Truncate(int64(n))
 }
 
+// openRegularLogLocked opens path for read-write without following symlinks, acquires an exclusive
+// lock, and re-verifies regular-file identity after locking to guard against TOCTOU swaps.
+func openRegularLogLocked(path string, create bool) (*os.File, error) {
+	linfo, lerr := os.Lstat(path)
+	if lerr == nil {
+		if !linfo.Mode().IsRegular() {
+			return nil, fmt.Errorf("log path %s is not a regular file", path)
+		}
+	} else if !errors.Is(lerr, os.ErrNotExist) {
+		return nil, lerr
+	} else if !create {
+		return nil, lerr
+	}
+	flags := os.O_RDWR
+	if create {
+		flags |= os.O_CREATE
+	}
+	f, err := os.OpenFile(path, flags, 0600)
+	if err != nil {
+		return nil, err
+	}
+	finfo, err := f.Stat()
+	if err != nil || !finfo.Mode().IsRegular() || (lerr == nil && !os.SameFile(linfo, finfo)) {
+		_ = f.Close()
+		if err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("log path %s is not a regular file", path)
+	}
+	if err := flock(f, lockExclusive); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	// Re-verify path under lock so a concurrent symlink swap cannot target an unrelated file.
+	linfo2, lerr2 := os.Lstat(path)
+	if lerr2 != nil || !linfo2.Mode().IsRegular() || !os.SameFile(linfo2, finfo) {
+		_ = f.Close()
+		if lerr2 != nil {
+			return nil, lerr2
+		}
+		return nil, fmt.Errorf("log path %s changed during open", path)
+	}
+	return f, nil
+}
+
 // trimLogFile trims path in place under an exclusive lock when its size exceeds maxBytes.
+// Symlinks and non-regular files are refused so log rotation cannot truncate an unrelated target.
 func trimLogFile(path string, maxBytes, keepBytes int64) {
-	info, err := os.Stat(path)
-	if err != nil || info.Size() <= maxBytes {
+	linfo, err := os.Lstat(path)
+	if err != nil || !linfo.Mode().IsRegular() || linfo.Size() <= maxBytes {
 		return
 	}
-	f, err := os.OpenFile(path, os.O_RDWR, 0600)
+	f, err := openRegularLogLocked(path, false)
 	if err != nil {
 		return
 	}
 	defer f.Close()
-	if flock(f, lockExclusive) != nil {
-		return
-	}
 	trimOpenLogFile(f, maxBytes, keepBytes)
 }
 
@@ -104,14 +147,11 @@ func (a app) logError(where string, err error) {
 	if err == nil || a.ensureDirs() != nil {
 		return
 	}
-	f, openErr := os.OpenFile(a.path("errors.log"), os.O_RDWR|os.O_CREATE, 0600)
+	f, openErr := openRegularLogLocked(a.path("errors.log"), true)
 	if openErr != nil {
 		return
 	}
 	defer f.Close()
-	if flock(f, lockExclusive) != nil {
-		return
-	}
 	trimOpenLogFile(f, logFileMaxBytes, logFileKeepBytes)
 	if _, seekErr := f.Seek(0, io.SeekEnd); seekErr != nil {
 		return

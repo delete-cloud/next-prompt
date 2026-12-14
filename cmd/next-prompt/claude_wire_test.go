@@ -939,3 +939,47 @@ func TestV019ClaudeShimOverlappingTurnDoesNotLeakFuturePrompt(t *testing.T) {
 		}
 	})
 }
+
+func TestClaudeShimShadowNativeWriteFailureMarksUndelivered(t *testing.T) {
+	f := newClaudeFixture(t)
+	newPolicyModel(t, "模型预测", false)
+	if err := f.app.updateConfig("native_suggestions", map[string]string{"claude": "shadow"}); err != nil {
+		t.Fatal(err)
+	}
+
+	f.shim.readInput(claudeLine(t, record{
+		"type": "user", "session_id": "S-fail", "uuid": "u1",
+		"message": record{"content": "跑测试"},
+	}))
+	if err := f.shim.writeOutput(claudeLine(t, record{
+		"type": "result", "subtype": "success", "session_id": "S-fail", "result": "完成了。",
+		"user_message_uuids": []string{"u1"},
+	})); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate broken stdout pipe right before Claude's native prompt_suggestion arrives.
+	f.shim.outMu.Lock()
+	f.shim.output = &failingClaudeWriter{failAfter: 0, err: errors.New("broken pipe")}
+	f.shim.outMu.Unlock()
+
+	err := f.shim.writeOutput(claudeLine(t, record{
+		"type": "prompt_suggestion", "session_id": "S-fail", "suggestion": "提交吧",
+	}))
+	if err == nil {
+		t.Fatalf("expected write error for broken pipe on shadow native suggestion")
+	}
+	f.shim.workers.Wait()
+
+	events, err := f.app.events(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alts := recordsOfKind(events, "prediction_alt")
+	if len(alts) != 1 {
+		t.Fatalf("expected 1 prediction_alt event, got %+v", alts)
+	}
+	if truthy(alts[0]["delivered"]) {
+		t.Fatalf("failed shadow native write wrongly recorded delivered=true: %+v", alts[0])
+	}
+}

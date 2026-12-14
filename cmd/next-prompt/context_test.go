@@ -84,6 +84,13 @@ func TestSameTurnPromptCRLFClippedVariants(t *testing.T) {
 	if sameTurnPrompt(diffLF, clip(midOnlyLF, 3000, 1000)) {
 		t.Error("sameTurnPrompt falsely matched LF prompt with different length")
 	}
+
+	// Single CRLF straddling the retained tail boundary (\r is the last omitted rune, \n is tail[0], nl == 0).
+	soleBoundaryCRLF := strings.Repeat("H", 3000) + strings.Repeat("M", 500) + "\r\n" + strings.Repeat("T", 999)
+	soleBoundaryLF := strings.ReplaceAll(soleBoundaryCRLF, "\r\n", "\n")
+	if !sameTurnPrompt(clip(soleBoundaryCRLF, 3000, 1000), soleBoundaryLF) {
+		t.Error("sameTurnPrompt failed when sole CRLF straddled retained tail boundary (nl == 0, boundaryCR == 1)")
+	}
 }
 
 func TestHistoryTranscripts(t *testing.T) {

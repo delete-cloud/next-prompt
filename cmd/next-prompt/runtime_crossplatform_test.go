@@ -48,6 +48,9 @@ func TestWindowsRuntimeAssetsAndUninstall(t *testing.T) {
 		if manifest.Files[rel] != sha256Hex(data) {
 			t.Errorf("manifest has wrong digest for %s", rel)
 		}
+		if ok, err := isACPLauncher(a.path("runtime/" + rel)); err != nil || !ok {
+			t.Errorf("isACPLauncher(%s) = (%v, %v), want (true, nil)", rel, ok, err)
+		}
 	}
 	for _, name := range []string{
 		"bin/np-t3", "bin/t3-np",

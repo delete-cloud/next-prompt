@@ -68,9 +68,9 @@ if (mode === "answer" || mode === "suggestion" || mode === "record") {
 	process.on("SIGTERM", () => {});
 	setTimeout(() => {}, 30000);
 	writePid();
-} else if (mode === "hang-group" || mode === "ignore-group") {
+} else if (mode === "hang-group" || mode === "ignore-group" || mode === "mixed-group") {
 	if (mode === "ignore-group") process.on("SIGTERM", () => {});
-	const childCode = (mode === "ignore-group" ? 'process.on("SIGTERM", () => {});' : "") +
+	const childCode = (mode === "ignore-group" || mode === "mixed-group" ? 'process.on("SIGTERM", () => {});' : "") +
 		'const fs = require("node:fs"); const p = require("node:path");' +
 		'const tmp = p.join(process.env.NP_STUB_DIR, "gpid.tmp");' +
 		'fs.writeFileSync(tmp, String(process.pid));' +
@@ -487,6 +487,12 @@ try {
 		check(r.error?.message === "prediction timed out" && killGcDead, `timeout SIGKILL escalation terminates entire Unix process group including grandchild (pid=${r.pid}, gc=${r.grandchildPid})`);
 		killBestEffort(r.grandchildPid);
 		killBestEffort(r.pid);
+
+		r = await run("mixed-group", 800, false);
+		const mixedGcDead = await waitFor(() => !alive(r.pid) && !alive(r.grandchildPid), 3000);
+		check(r.error?.message === "prediction timed out" && mixedGcDead, `cooperative leader exit on SIGTERM still escalates SIGKILL to resistant grandchild (pid=${r.pid}, gc=${r.grandchildPid})`);
+		killBestEffort(r.grandchildPid);
+		killBestEffort(r.pid);
 	}
 
 	const aborted = new AbortController();
@@ -698,13 +704,65 @@ try {
 				);
 			}
 
+			// Generation staleness across close -> reopen of the SAME agent ID (delayed first-gen refetch must not collide with new gen 1)
+			{
+				const agentD = { id: "reopen-same-id", workspaceId: "w1", cwd: "/tmp/reopen", provider: "codex/gpt-5", background: false };
+				writeFileSync(join(dir, "mode"), "suggestion");
+				let resolveDelayedRefetch;
+				const delayedPaseo = {
+					agents: {
+						ref: () => ({
+							timeline: {
+								refetch: () =>
+									new Promise((resolve) => {
+										resolveDelayedRefetch = () => resolve({ entries: turnEntries });
+									}),
+							},
+						}),
+					},
+				};
+				await hooks.get("agent.turn.before")({ agent: agentD, turnId: "turn-1" });
+				const oldAfter = hooks.get("agent.turn.after")(
+					{ agent: agentD, turnId: "turn-1", outcome: { kind: "completed" } },
+					{ paseo: delayedPaseo },
+				);
+				await waitFor(() => typeof resolveDelayedRefetch === "function", 1000);
+				// Close agent (deletes generation map entry), then reopen same agent ID and start a new turn.
+				await hooks.get("agent.close.after")({ agent: agentD });
+				rmSync(join(dir, "recorded.json"), { force: true });
+				await hooks.get("agent.turn.before")({ agent: agentD, turnId: "turn-1" });
+				await waitFor(() => existsSync(join(dir, "recorded.json")), 3000);
+				// Old refetch resolves while the reopened agent's new turn is active (before its turn.after):
+				// must NOT show the stale suggestion!
+				resolveDelayedRefetch();
+				await oldAfter;
+				const snapAfterReopen = [];
+				const snapCtrlReopen = new AbortController();
+				feedHandler({}, { push: async (ev) => { snapAfterReopen.push(ev); }, signal: snapCtrlReopen.signal });
+				snapCtrlReopen.abort();
+				check(
+					!snapAfterReopen[0]?.items?.some((it) => it.agentId === "reopen-same-id"),
+					"delayed refetch from closed agent does not collide with reopened same-id generation and show stale suggestion",
+				);
+			}
+
 			// suggestionAccepted RPC delegates to accepted()
 			{
 				writeFileSync(join(dir, "mode"), "record");
 				rmSync(join(dir, "recorded.json"), { force: true });
 				const rpcOut = await handlers.get("next-prompt.accepted")({ id: "rpc-sug-7" });
-				const got = await waitFor(() => existsSync(join(dir, "recorded.json")), 3000);
-				const rec = got ? JSON.parse(readFileSync(join(dir, "recorded.json"), "utf8")) : null;
+				let rec = null;
+				const got = await waitFor(() => {
+					if (!existsSync(join(dir, "recorded.json"))) return false;
+					try {
+						const parsed = JSON.parse(readFileSync(join(dir, "recorded.json"), "utf8"));
+						if (parsed?.args?.[0] === "accepted") {
+							rec = parsed;
+							return true;
+						}
+					} catch {}
+					return false;
+				}, 3000);
 				check(
 					rpcOut?.ok === true && got && JSON.stringify(rec.args) === JSON.stringify(["accepted", "rpc-sug-7", "--via", "paseo"]),
 					"suggestionAccepted RPC calls core accepted and returns { ok: true }",

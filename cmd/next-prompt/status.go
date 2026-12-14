@@ -275,6 +275,7 @@ func (a app) status() error {
 			fmt.Printf("prompt cache (last 24h): %s\n", dayCache.summary("pred"))
 		}
 	}
+	// Best-effort read of recent errors; on Windows a transient exclusive write lock from logError may skip this block.
 	if f, err := os.Open(a.path("errors.log")); err == nil {
 		data, readErr := readTail(f, 64*1024)
 		_ = f.Close()

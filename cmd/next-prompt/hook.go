@@ -386,8 +386,29 @@ var spawnWorkerFn = app.spawnWorker
 
 func (a app) openWorkerLog() (*os.File, error) {
 	path := a.path("worker.log")
-	trimLogFile(path, logFileMaxBytes, logFileKeepBytes)
-	return os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0600)
+	f, err := openRegularLogLocked(path, true)
+	if err != nil {
+		return nil, err
+	}
+	trimOpenLogFile(f, logFileMaxBytes, logFileKeepBytes)
+	finfo, statErr := f.Stat()
+	_ = f.Close()
+	if statErr != nil {
+		return nil, statErr
+	}
+	out, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		return nil, err
+	}
+	outInfo, err := out.Stat()
+	if err != nil || !outInfo.Mode().IsRegular() || !os.SameFile(finfo, outInfo) {
+		_ = out.Close()
+		if err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("worker log path %s changed during open", path)
+	}
+	return out, nil
 }
 
 func (a app) spawnWorker(path string) error {

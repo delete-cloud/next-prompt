@@ -1362,3 +1362,28 @@ func TestBlackBoxE2ESetupCustomAndTurn(t *testing.T) {
 		t.Fatalf("expected 1 authenticated GET /v1/models and 2 POST /v1/chat/completions (probe+turn), got %v", gotPaths)
 	}
 }
+
+func TestBlackBoxE2EMulticallClaudeSymlinkDispatch(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix symlink multicall test; Windows executable-name dispatch tested via copy in TestMulticallCommandDispatch")
+	}
+	s := newE2ESandbox(t, "")
+	fakeReal := filepath.Join(s.root, "fake-claude-real")
+	if err := os.WriteFile(fakeReal, []byte("#!/bin/sh\necho \"REAL_CLAUDE:$*\"\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, alias := range []string{"claude-np", "np-claude"} {
+		t.Run(alias, func(t *testing.T) {
+			link := filepath.Join(s.root, alias)
+			if err := os.Symlink(s.binary, link); err != nil {
+				t.Fatal(err)
+			}
+			code, out, stderr := s.runCommand(15*time.Second, "", link, []string{"--version"},
+				"NEXT_PROMPT_CLAUDE_REAL="+fakeReal,
+			)
+			if code != 0 || !strings.Contains(out, "REAL_CLAUDE:--version") {
+				t.Fatalf("multicall %s failed: code=%d out=%q stderr=%q", alias, code, out, stderr)
+			}
+		})
+	}
+}

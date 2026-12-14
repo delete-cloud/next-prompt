@@ -219,26 +219,35 @@ func (s *claudeShim) finishTurn(msg record, policy nativePolicy) (*claudeTurn, r
 	return turn, end
 }
 
-// Called with state held. It reports whether Claude's own suggestion is forwarded: always under
-// respect (unlogged), for the current turn under shadow, and never under override.
-func (s *claudeShim) recordNative(msg record, policy nativePolicy) bool {
+// Called with state held. It reports whether Claude's own suggestion is forwarded (always under
+// respect unlogged, for the current turn under shadow, and never under override) and returns a
+// prediction_alt record to persist only after the write outcome is known.
+func (s *claudeShim) prepareNative(msg record, policy nativePolicy) (bool, record) {
 	if policy == nativeRespect {
 		s.nativeStop, s.nativeTurn = nil, nil
-		return true
+		return true, nil
 	}
 	stop, turn := s.nativeStop, s.nativeTurn
 	text, ok := msg["suggestion"].(string)
 	if stop == nil || !ok || msg["session_id"] != stop["sid"] {
-		return false
+		return false, nil
 	}
 	s.nativeStop, s.nativeTurn = nil, nil
 	forwarded := policy == nativeShadow && s.latest == turn && !turn.cancelled
-	err := s.app.append(record{"v": 1, "kind": "prediction_alt", "source": "claude", "sid": stop["sid"],
+	rec := record{"v": 1, "kind": "prediction_alt", "source": "claude", "sid": stop["sid"],
 		"stop_id": stop["stop_id"], "ts": timestamp(time.Now()), "model_id": nativeClaudeModel,
 		"text": text, "filter": optional(filterReason(text, str(stop["assistant"]))),
-		"delivered": forwarded})
+		"delivered": false}
+	return forwarded, rec
+}
+
+func (s *claudeShim) persistNative(rec record, delivered bool) {
+	if rec == nil {
+		return
+	}
+	rec["delivered"] = delivered
+	err := s.app.append(rec)
 	s.app.logError("claude_shim.native", err)
-	return forwarded
 }
 
 func (s *claudeShim) writeOutput(line []byte) error {
@@ -285,6 +294,7 @@ func (s *claudeShim) writeOutput(line []byte) error {
 	s.state.Lock()
 	var turn *claudeTurn
 	var ended record
+	var nativeRec record
 	drop := false
 	switch msg["type"] {
 	case "system":
@@ -307,15 +317,20 @@ func (s *claudeShim) writeOutput(line []byte) error {
 	case "result":
 		turn, ended = s.finishTurn(msg, policy)
 	case "prompt_suggestion":
-		drop = !s.recordNative(msg, policy)
+		var forwarded bool
+		forwarded, nativeRec = s.prepareNative(msg, policy)
+		drop = !forwarded
 	}
 	s.state.Unlock()
 	if drop {
+		s.persistNative(nativeRec, false)
 		return nil
 	}
 	if err := s.write(line); err != nil {
+		s.persistNative(nativeRec, false)
 		return err
 	}
+	s.persistNative(nativeRec, true)
 	if ended == nil {
 		return nil
 	}

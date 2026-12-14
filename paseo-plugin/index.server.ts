@@ -11,6 +11,12 @@ type FeedEvent = { type: "show"; item: Suggestion } | { type: "clear"; agentId: 
 export default function contribute(server: PluginServerContext) {
   const current = new Map<string, Suggestion>();
   const generation = new Map<string, number>();
+  let nextGen = 0;
+  const bumpGeneration = (agentId: string) => {
+    const token = ++nextGen;
+    generation.set(agentId, token);
+    return token;
+  };
   const startedAt = new Map<string, number>();
   const inFlight = new Map<string, AbortController>();
   const listeners = new Set<(event: FeedEvent) => void>();
@@ -57,7 +63,7 @@ export default function contribute(server: PluginServerContext) {
     const now = Date.now() / 1000;
     inFlight.get(agent.id)?.abort();
     inFlight.delete(agent.id);
-    generation.set(agent.id, (generation.get(agent.id) ?? 0) + 1);
+    bumpGeneration(agent.id);
     startedAt.set(agent.id, now);
     clear(agent.id); // the core's answer to turn_started is always `clear`
     if (!agent.background) turnStarted({ ...turnOf(agent), ts: now });
@@ -69,8 +75,7 @@ export default function contribute(server: PluginServerContext) {
     if (agent.background) return;
     let gen = generation.get(agent.id);
     if (gen === undefined) {
-      gen = 1;
-      generation.set(agent.id, gen);
+      gen = bumpGeneration(agent.id);
     }
     const page = await paseo.agents
       .ref(agent.id)

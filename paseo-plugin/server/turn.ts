@@ -260,10 +260,30 @@ export function turnEnded(turn: TurnEnded, timeoutMs = 20000, signal?: AbortSign
       if (!signalChild(WINDOWS ? undefined : "SIGTERM")) return;
       if (WINDOWS) return;
       const killer = setTimeout(() => {
+        if (child.pid) {
+          try {
+            process.kill(-child.pid, "SIGKILL");
+            return;
+          } catch (error) {
+            const code = (error as NodeJS.ErrnoException | null)?.code;
+            if (code === "ESRCH") return;
+          }
+        }
         if (child.exitCode === null) signalChild("SIGKILL");
       }, 500);
       killer.unref();
-      child.once("exit", () => clearTimeout(killer));
+      child.once("exit", () => {
+        if (!child.pid) {
+          clearTimeout(killer);
+          return;
+        }
+        try {
+          // Only cancel SIGKILL escalation once the entire detached process group is gone.
+          process.kill(-child.pid, 0);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException | null)?.code === "ESRCH") clearTimeout(killer);
+        }
+      });
     };
     const onAbort = () => {
       terminate();

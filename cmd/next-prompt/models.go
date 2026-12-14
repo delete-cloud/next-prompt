@@ -121,6 +121,9 @@ func checkModelIDs(cfg configuration, ids []string) error {
 	known := make(map[llm.Target][]llm.Model)
 	var bad []string
 	for _, id := range ids {
+		if err := validateConfiguredModel(id, cfg); err != nil {
+			return err
+		}
 		target, model, err := modelEndpoint(id, cfg)
 		if err != nil {
 			return err
@@ -208,13 +211,29 @@ func (a app) models(options []string, provider string, all bool) error {
 			}
 		}
 	}
+	trimmedProvider := strings.ToLower(trim(provider))
+	bareEnv := trimmedProvider == "" && ((primary != "" && isBareEnvModel(primary)) ||
+		(primary == "" && env("BASE_URL") != "" && env("TOKEN") != ""))
+	displayPrefix := target.Provider
+	if bareEnv {
+		displayPrefix = ""
+	}
+	formatDisplayID := func(id string) string {
+		if displayPrefix != "" {
+			return displayPrefix + ":" + id
+		}
+		return id
+	}
 	hasFilter := len(options) > 0 && options[0] != ""
 	shown := items
 	if hasFilter {
 		shown = nil
 		search := strings.ToLower(options[0])
 		for _, item := range items {
-			if strings.Contains(strings.ToLower(item.ID), search) || strings.Contains(strings.ToLower(item.DisplayName), search) {
+			displayID := formatDisplayID(item.ID)
+			if strings.Contains(strings.ToLower(item.ID), search) ||
+				strings.Contains(strings.ToLower(displayID), search) ||
+				strings.Contains(strings.ToLower(item.DisplayName), search) {
 				shown = append(shown, item)
 			}
 		}
@@ -229,19 +248,8 @@ func (a app) models(options []string, provider string, all bool) error {
 			shown = groups
 		}
 	}
-	trimmedProvider := strings.ToLower(trim(provider))
-	bareEnv := trimmedProvider == "" && ((primary != "" && isBareEnvModel(primary)) ||
-		(primary == "" && env("BASE_URL") != "" && env("TOKEN") != ""))
-	displayPrefix := target.Provider
-	if bareEnv {
-		displayPrefix = ""
-	}
 	for _, item := range shown {
-		displayID := item.ID
-		if displayPrefix != "" {
-			displayID = displayPrefix + ":" + item.ID
-		}
-		fmt.Printf("%s %-58s %s\n", stringOr(marks[item.ID], " "), displayID, item.DisplayName)
+		fmt.Printf("%s %-58s %s\n", stringOr(marks[item.ID], " "), formatDisplayID(item.ID), item.DisplayName)
 	}
 	hint := ""
 	if !hasFilter && len(shown) < len(items) {

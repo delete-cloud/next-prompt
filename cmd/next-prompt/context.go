@@ -577,7 +577,7 @@ func matchesClippedUnclippedCRLF(rawA, rawB, normA, normB string) bool {
 	if strings.Contains(rawClipped, "\r\n") {
 		return omitted >= len(mid) && omitted <= len(mid)+nl+boundaryCR
 	}
-	return nl > 0 && (omitted == len(mid)+nl || (boundaryCR == 1 && omitted == len(mid)+nl+1))
+	return (nl > 0 && omitted == len(mid)+nl) || (boundaryCR == 1 && omitted == len(mid)+nl+1)
 }
 
 func sameTurnPrompt(a, b string) bool {

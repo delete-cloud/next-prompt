@@ -241,6 +241,45 @@ func TestProbeExitCodesOnUnconfiguredFailedAndFilteredResponses(t *testing.T) {
 	}
 }
 
+func TestCheckModelIDsRejectsInvalidProtocolAndMalformedURL(t *testing.T) {
+	clearModelEnv(t)
+	badProtoCfg := configuration{
+		"custom": json.RawMessage(`{"base_url":"http://127.0.0.1:1","api_key":"k","protocol":"bogus"}`),
+	}
+	if err := checkModelIDs(badProtoCfg, []string{"custom:m1"}); err == nil {
+		t.Fatalf("checkModelIDs soft-skipped invalid protocol instead of failing")
+	}
+	badURLCfg := configuration{
+		"custom": json.RawMessage(`{"base_url":"http://user:pass@127.0.0.1:1","api_key":"k","protocol":"chat"}`),
+	}
+	if err := checkModelIDs(badURLCfg, []string{"custom:m1"}); err == nil {
+		t.Fatalf("checkModelIDs soft-skipped malformed base_url instead of failing")
+	}
+}
+
+func TestModelsFilterMatchesQualifiedID(t *testing.T) {
+	clearModelEnv(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"data":[{"id":"deepseek/deepseek-flash","display_name":"DeepSeek Flash"},{"id":"openai/gpt-4o","display_name":"GPT-4o"}]}`)
+	}))
+	defer srv.Close()
+	a := app{home: t.TempDir(), data: t.TempDir()}
+	if err := a.updateConfig("providers", map[string]any{
+		"magpie": map[string]any{"base_url": srv.URL, "api_key": "k"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	out, err := captureStdout(t, func() error {
+		return a.models([]string{"magpie:deepseek"}, "magpie", false)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "magpie:deepseek/deepseek-flash") || strings.Contains(out, "openai/gpt-4o") {
+		t.Fatalf("models filter with qualified prefix did not match expected model:\n%s", out)
+	}
+}
+
 func TestPredictionFallbackUsageAndTruncation(t *testing.T) {
 	requests := make(chan string, 4)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

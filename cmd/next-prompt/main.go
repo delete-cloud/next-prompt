@@ -72,9 +72,8 @@ func main() {
 			fmt.Fprintln(os.Stderr, "next-prompt launcher:", err)
 			os.Exit(1)
 		}
-		name = multicallCommand(name)
 	}
-	switch name {
+	switch multicallCommand(name) {
 	case "claude-shim":
 		os.Exit(runClaude(os.Args[1:]))
 	case "np-acp":
