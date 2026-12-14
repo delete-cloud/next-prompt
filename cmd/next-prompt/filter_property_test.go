@@ -2,10 +2,15 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The intent filters drop predictions that only restate a wait or the user's
@@ -193,5 +198,228 @@ func TestQuestionFilterAllowsTentativeGuessesAndSoftDirectives(t *testing.T) {
 	}
 	if !isFilteredQuestion("Continue?", 0) {
 		t.Errorf("isFilteredQuestion(\"Continue?\", 0) = false, want true")
+	}
+}
+
+func TestPredictTruncatedUnclosedNextTag(t *testing.T) {
+	clearModelEnv(t)
+	for _, tc := range []struct {
+		name       string
+		bodyText   string
+		stopReason string
+		wantFilter any
+		wantText   string
+	}{
+		{
+			name:       "unclosed_next_truncated_is_marked_truncated",
+			bodyText:   "<next>run the integration tests and",
+			stopReason: "max_tokens",
+			wantFilter: "truncated",
+			wantText:   "run the integration tests and",
+		},
+		{
+			name:       "bare_truncated_without_next_tag_is_marked_truncated",
+			bodyText:   "run the integration tests and",
+			stopReason: "max_tokens",
+			wantFilter: "truncated",
+			wantText:   "run the integration tests and",
+		},
+		{
+			name:       "empty_truncated_is_marked_truncated",
+			bodyText:   "",
+			stopReason: "max_tokens",
+			wantFilter: "truncated",
+			wantText:   "",
+		},
+		{
+			name:       "closed_next_tag_truncated_after_close_passes",
+			bodyText:   "<next>run the integration tests</next> extra reasoning cut off",
+			stopReason: "max_tokens",
+			wantFilter: nil,
+			wantText:   "run the integration tests",
+		},
+		{
+			name:       "unclosed_next_not_truncated_still_passes",
+			bodyText:   "<next>run the integration tests",
+			stopReason: "end_turn",
+			wantFilter: nil,
+			wantText:   "run the integration tests",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `{"model":"stub","content":[{"type":"text","text":%q}],"stop_reason":%q}`, tc.bodyText, tc.stopReason)
+			}))
+			defer srv.Close()
+			t.Setenv("NEXT_PROMPT_BASE_URL", srv.URL)
+			t.Setenv("NEXT_PROMPT_TOKEN", "fixture")
+
+			rec := predict(context.Background(), "USER: fix tests", "Tests updated.", []string{"stub"}, configuration{}, 5*time.Second, 1)
+			if rec["filter"] != tc.wantFilter {
+				t.Errorf("filter = %#v, want %#v (rec=%+v)", rec["filter"], tc.wantFilter, rec)
+			}
+			if rec["text"] != tc.wantText {
+				t.Errorf("text = %#v, want %q", rec["text"], tc.wantText)
+			}
+		})
+	}
+}
+
+func TestHasMultipleSentencesCLIAndCodingPrompts(t *testing.T) {
+	single := []string{
+		"go test ./... -race",
+		"cd .. && npm test",
+		"git add . && git commit",
+		"check e.g. main.go",
+		"check i.e. filter.go",
+		"compare a vs. b",
+		"update docs, tests, etc. too",
+		"1. go ahead",
+		"A. go ahead",
+		"cp ./src/. ./dst",
+		"git diff main... && git status",
+	}
+	for _, s := range single {
+		if hasMultipleSentences(s) {
+			t.Errorf("hasMultipleSentences(%q) = true, want false", s)
+		}
+		if got := filterReason(s, ""); got == "multi_sentence" {
+			t.Errorf("filterReason(%q) = multi_sentence, want allowed", s)
+		}
+	}
+
+	multi := []string{
+		"Fix bug. Push it",
+		"Fix main.go. Run tests",
+		"Ok. Ship it",
+		"Done! Push it",
+		"Really? Check logs",
+		"修好了。继续",
+		"修完了！提交吧",
+		"1. first sentence. Second sentence",
+	}
+	for _, s := range multi {
+		if !hasMultipleSentences(s) {
+			t.Errorf("hasMultipleSentences(%q) = false, want true", s)
+		}
+	}
+}
+
+func TestCleanModelTextMatchingQuotePairs(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"<next>`npm` 改成 `pnpm`</next>", "`npm` 改成 `pnpm`"},
+		{`<next>"a" -> "b"</next>`, `"a" -> "b"`},
+		{"<next>「A」改成「B」</next>", "「A」改成「B」"},
+		{`<next>'foo"</next>`, `'foo"`},
+		{`<next>"run tests"</next>`, "run tests"},
+		{"<next>`go test ./...`</next>", "go test ./..."},
+		{"<next>「继续」</next>", "继续"},
+		{"<next>“提交吧”</next>", "提交吧"},
+		{"<next>‘go ahead’</next>", "go ahead"},
+		{`<next>'go ahead'</next>`, "go ahead"},
+		{`<next>"</next>`, `"`},
+	} {
+		if got := cleanModelText(tc.in); got != tc.want {
+			t.Errorf("cleanModelText(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestOptionReplyAndBoldOptionList(t *testing.T) {
+	for _, tc := range []struct {
+		text      string
+		assistant string
+		want      string
+	}{
+		{"①", "你想先做哪个？\n① 修 bug\n② 加测试", ""},
+		{"②", "选 ① 还是 ②？", ""},
+		{"(1)", "Which option?\n(1) Keep old\n(2) Switch", ""},
+		{"A", "What next?\n- **A.** Direct fix\n- **B.** Add flag", ""},
+		{"(A)", "What next?\n- **A.** Direct fix\n- **B.** Add flag", ""},
+		{"1", "下一步怎么做？\n**1.** 直接提交\n**2.** 先跑测试", ""},
+		{"A", "What next?\n- **A**: Fast path\n- **B**: Safe path", ""},
+		{"①", "已经完成了。", "too_few_words"},
+		{"(1)", "Already done.", "meta"},
+		{"(A)", "Tests passed.", "meta"},
+	} {
+		if got := filterReason(tc.text, tc.assistant); got != tc.want {
+			t.Errorf("filterReason(%q, %q) = %q, want %q", tc.text, tc.assistant, got, tc.want)
+		}
+	}
+}
+
+func TestAgentAsksURLAndOrAndTrailingWindow(t *testing.T) {
+	notAsking := []string{
+		"I'll notify when CI passes or fails.",
+		"No errors or warnings found.",
+		"See https://github.com/org/repo/actions/runs/1?w=1 for details.",
+		"Build passed at https://ci.example.com/job?id=42&view=log",
+	}
+	for _, a := range notAsking {
+		if agentAsks(a) {
+			t.Errorf("agentAsks(%q) = true, want false", a)
+		}
+	}
+	if got := filterReason("等 CI 过了再说", "I'll notify when CI passes or fails."); got != "empty_wait" {
+		t.Errorf("filterReason empty_wait after declarative 'or' = %q, want empty_wait", got)
+	}
+	if got := filterReason("我去看看日志", "See https://github.com/org/repo/actions/runs/1?w=1 for details."); got != "self_action" {
+		t.Errorf("filterReason self_action after URL with '?' = %q, want self_action", got)
+	}
+
+	asking := []string{
+		"Which option should I take?\n- Option 1: quick fix\n- Option 2: full refactor",
+		"你想让我跑还是你自己试？\n- 我来跑：自动运行全套测试\n- 你自己试：在界面点一下确认",
+		"Should we merge this now",
+		"Would you like me to commit or wait",
+		"Check https://example.com/?a=1 — should I push?",
+	}
+	for _, a := range asking {
+		if !agentAsks(a) {
+			t.Errorf("agentAsks(%q) = false, want true", a)
+		}
+	}
+	if got := filterReason("我自己去试一下", "你想让我跑还是你自己试？\n- 我来跑\n- 你自己试"); got != "" {
+		t.Errorf("self-action answering question above bullet list got %q, want allowed", got)
+	}
+}
+
+func TestApostropheAndUncontractedAgentVoice(t *testing.T) {
+	for _, s := range []string{
+		"I’ll check the logs",
+		"I’ve updated the file",
+		"I’m ready to push",
+		"Here’s the diff",
+		"That’s fixed now",
+		"I will fix the test",
+		"I have updated the config",
+		"I am checking now",
+	} {
+		if got := filterReason(s, ""); got != "agent_voice" {
+			t.Errorf("filterReason(%q) = %q, want agent_voice", s, got)
+		}
+	}
+	if got := filterReason("that’s all", ""); got != "evaluative" {
+		t.Errorf("filterReason(that’s all) = %q, want evaluative", got)
+	}
+	if !isSelfAction("ok, I’ll test it") {
+		t.Error("isSelfAction(curly apostrophe) = false, want true")
+	}
+	for _, s := range []string{"I’ll wait for CI", "let’s wait for the build", "we’ll just wait"} {
+		if !isEmptyWait(s) {
+			t.Errorf("isEmptyWait(%q) = false, want true", s)
+		}
+	}
+}
+
+func TestClipTailZero(t *testing.T) {
+	input := strings.Repeat("a", 100)
+	got := clip(input, 10, 0)
+	want := "aaaaaaaaaa\n…[+90 chars]…\n"
+	if got != want {
+		t.Errorf("clip(100*'a', 10, 0) = %q, want %q", got, want)
 	}
 }

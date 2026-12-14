@@ -271,7 +271,7 @@ func predictWithCacheAbort(parent context.Context, parts contextParts, cacheKey,
 		}
 		text := cleanModelText(result.Text)
 		reason := filterReason(text, assistant)
-		if text == "" && result.Truncated {
+		if result.Truncated && (text == "" || !nextTag.MatchString(result.Text)) {
 			reason = "truncated"
 		}
 		var raw any

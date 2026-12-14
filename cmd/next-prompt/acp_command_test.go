@@ -1,7 +1,10 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -19,9 +22,61 @@ func TestACPSourceDerivation(t *testing.T) {
 		{"uvx", []string{"--from", "fast-agent-mcp", "fast-agent-acp"}, "fast-agent-acp"},
 		{"/opt/agents/my-agent", []string{"--acp"}, "my-agent"},
 		{"goose", []string{"--acp=true"}, "goose"},
+		// Windows PATHEXT normalized paths
+		{`C:\Program Files\nodejs\npx.cmd`, []string{"-y", "@scope/agent-acp@latest"}, "agent-acp"},
+		{`C:\Program Files\nodejs\NPX.CMD`, []string{"-y"}, "npx"},
+		{`C:\Users\me\.local\bin\uvx.EXE`, []string{"fast-agent-acp==0.2.0"}, "fast-agent-acp"},
+		{`C:\Tools\gemini.cmd`, []string{"--acp"}, "gemini"},
+		{`C:\Tools\my-agent.BAT`, []string{"--acp"}, "my-agent"},
+		{`C:\Tools\legacy.com`, []string{"--acp"}, "legacy"},
 	} {
 		if got := defaultACPSource(tc.cmd, tc.args); got != tc.want {
 			t.Errorf("defaultACPSource(%q, %v) = %q, want %q", tc.cmd, tc.args, got, tc.want)
+		}
+	}
+}
+
+func TestNPXCachePathWindowsExtensions(t *testing.T) {
+	home := t.TempDir()
+	cacheDir := filepath.Join(home, ".lody", "npm-cache")
+	if err := os.MkdirAll(cacheDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range []string{
+		"/usr/local/bin/npx",
+		`C:\Program Files\nodejs\npx.cmd`,
+		`C:\Program Files\nodejs\NPX.EXE`,
+		`npx.bat`,
+	} {
+		if got := npxCachePath(cmd, home, "", ""); got != cacheDir {
+			t.Errorf("npxCachePath(%q) = %q, want %q", cmd, got, cacheDir)
+		}
+	}
+	if got := npxCachePath(`C:\Program Files\nodejs\node.exe`, home, "", ""); got != "" {
+		t.Errorf("npxCachePath(node.exe) = %q, want empty", got)
+	}
+	if got := npxCachePath(`C:\Program Files\nodejs\npx.cmd`, home, "", "/existing/cache"); got != "" {
+		t.Errorf("npxCachePath with inherited cache = %q, want empty", got)
+	}
+}
+
+func TestACPCommandHelpFlag(t *testing.T) {
+	for _, args := range [][]string{
+		{"--help"},
+		{"-h"},
+		{"--source", "custom", "--help"},
+		{"--source=custom", "-h"},
+	} {
+		var code int
+		out, err := captureStdout(t, func() error {
+			code = runACPCommand("np-acp", args)
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if code != 0 || !strings.Contains(out, acpUsage) {
+			t.Errorf("runACPCommand(np-acp, %v) = code %d, stdout %q; want code 0 containing %q", args, code, out, acpUsage)
 		}
 	}
 }
@@ -31,15 +86,21 @@ func TestACPArgumentParsers(t *testing.T) {
 		input        []string
 		source, name string
 		rest         []string
+		help         bool
 	}{
-		{[]string{"--source", "g", "--", "goose", "--acp=true"}, "g", "goose", []string{"--acp=true"}},
-		{[]string{"--source", "g", "goose", "--", "x"}, "g", "goose", []string{"--", "x"}},
-		{[]string{"--source=g", "goose"}, "g", "goose", []string{}},
-		{[]string{"--", "--source", "x"}, "", "--source", []string{"x"}},
-		{nil, "", "", nil},
+		{[]string{"--source", "g", "--", "goose", "--acp=true"}, "g", "goose", []string{"--acp=true"}, false},
+		{[]string{"--source", "g", "goose", "--", "x"}, "g", "goose", []string{"--", "x"}, false},
+		{[]string{"--source=g", "goose"}, "g", "goose", []string{}, false},
+		{[]string{"--", "--source", "x"}, "", "--source", []string{"x"}, false},
+		{[]string{"--help"}, "", "", nil, true},
+		{[]string{"-h"}, "", "", nil, true},
+		{[]string{"--source", "g", "--help"}, "g", "", nil, true},
+		{[]string{"--", "--help"}, "", "--help", []string{}, false},
+		{[]string{"goose", "--help"}, "", "goose", []string{"--help"}, false},
+		{nil, "", "", nil, false},
 	} {
-		if s, name, rest := parseCustomACP(tc.input); s != tc.source || name != tc.name || !reflect.DeepEqual(rest, tc.rest) {
-			t.Errorf("parseCustomACP(%v) = %q, %q, %v, want %q, %q, %v", tc.input, s, name, rest, tc.source, tc.name, tc.rest)
+		if s, name, rest, help := parseCustomACP(tc.input); s != tc.source || name != tc.name || !reflect.DeepEqual(rest, tc.rest) || help != tc.help {
+			t.Errorf("parseCustomACP(%v) = %q, %q, %v, %v; want %q, %q, %v, %v", tc.input, s, name, rest, help, tc.source, tc.name, tc.rest, tc.help)
 		}
 	}
 	got, err := parseManagedACP([]string{"--source", "g", "--runner=/usr/bin/python3", "--always", "--real", "/tmp/agent.py", "--", "acp", "--", "x"})

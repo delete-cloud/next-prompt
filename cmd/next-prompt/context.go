@@ -281,11 +281,19 @@ func styleSamples(events []record, seed []string) []string {
 	return styleSamplesWithIgnored(events, seed, ignoredSessions(events))
 }
 
+func isCleanStyleSample(p string) bool {
+	if p == "" || strings.ContainsAny(p, "\r\n") || strings.Contains(p, "Caveat:") ||
+		strings.ContainsAny(p[:1], "[<{") {
+		return false
+	}
+	return !isEmptyWait(p) && !evaluative.MatchString(normalizeApostrophes(p)) && !isSelfAction(p)
+}
+
 func collectStyleSamples(events []record, seed []string, ignored map[string]bool, beforeTs float64, inclusive bool) []string {
 	var samples []string
 	seen := make(map[string]bool)
 	add := func(prompt string) {
-		if len(samples) < 25 && !seen[prompt] && !isEmptyWait(prompt) {
+		if len(samples) < 25 && !seen[prompt] && isCleanStyleSample(prompt) {
 			seen[prompt] = true
 			samples = append(samples, prompt)
 		}
@@ -485,11 +493,7 @@ func (c contextParts) Combined() string {
 }
 
 func buildContext(stop record, transcript []string, events, messages []record, seed []string, git string) string {
-	return buildContextWithIgnored(stop, transcript, events, messages, seed, git, ignoredSessions(events))
-}
-
-func buildContextWithIgnored(stop record, transcript []string, events, messages []record, seed []string, git string, ignored map[string]bool) string {
-	return buildContextPartsWithIgnored(stop, transcript, events, messages, seed, git, ignored).Combined()
+	return buildContextPartsWithIgnored(stop, transcript, events, messages, seed, git, ignoredSessions(events)).Combined()
 }
 
 func buildContextPartsWithIgnored(stop record, transcript []string, events, messages []record, seed []string, git string, ignored map[string]bool) contextParts {
@@ -505,28 +509,29 @@ func normTurnPrompt(s string) string {
 }
 
 // parseClipped splits a string produced by clip(raw, head, tail) into its retained head/tail
-// runes and original rune length. When the marker is absent, it returns the unclipped runes.
-func parseClipped(s string) (head, tail []rune, origLen int, clipped bool) {
+// runes, omitted rune count, and original rune length. When the marker is absent, it returns the
+// unclipped runes.
+func parseClipped(s string) (head, tail []rune, omitted, origLen int, clipped bool) {
 	const prefix = "\n…[+"
 	const suffix = " chars]…\n"
 	idx := strings.Index(s, prefix)
 	if idx >= 0 {
 		rest := s[idx+len(prefix):]
 		if end := strings.Index(rest, suffix); end > 0 {
-			if omitted, err := strconv.Atoi(rest[:end]); err == nil && omitted > 0 {
+			if n, err := strconv.Atoi(rest[:end]); err == nil && n > 0 {
 				h := []rune(s[:idx])
 				t := []rune(rest[end+len(suffix):])
-				return h, t, len(h) + omitted + len(t), true
+				return h, t, n, len(h) + n + len(t), true
 			}
 		}
 	}
 	r := []rune(s)
-	return r, r, len(r), false
+	return r, r, 0, len(r), false
 }
 
 func matchesClippedPrompt(a, b string) bool {
-	hA, tA, lenA, clippedA := parseClipped(a)
-	hB, tB, lenB, clippedB := parseClipped(b)
+	hA, tA, _, lenA, clippedA := parseClipped(a)
+	hB, tB, _, lenB, clippedB := parseClipped(b)
 	if (!clippedA && !clippedB) || lenA != lenB {
 		return false
 	}
@@ -539,8 +544,45 @@ func matchesClippedPrompt(a, b string) bool {
 		string(tA[len(tA)-minT:]) == string(tB[len(tB)-minT:])
 }
 
+// matchesClippedUnclippedCRLF matches an LF-normalized clipped copy against an LF-normalized
+// unclipped prompt when the clipped copy originally contained \r\n inside its omitted middle
+// (or split across a clip boundary) before CRLF->LF normalization.
+func matchesClippedUnclippedCRLF(rawA, rawB, normA, normB string) bool {
+	hA, tA, omA, _, clippedA := parseClipped(normA)
+	hB, tB, omB, _, clippedB := parseClipped(normB)
+	if clippedA == clippedB {
+		return false
+	}
+	h, t, omitted, full, rawClipped := hA, tA, omA, hB, rawA
+	if clippedB {
+		h, t, omitted, full, rawClipped = hB, tB, omB, hA, rawB
+	}
+	if len(h) == 0 || len(t) == 0 || len(h) > 3000 || len(t) > 1000 || len(full) <= len(h)+len(t) {
+		return false
+	}
+	if string(h) != string(full[:len(h)]) || string(t) != string(full[len(full)-len(t):]) {
+		return false
+	}
+	mid := full[len(h) : len(full)-len(t)]
+	nl := 0
+	for _, r := range mid {
+		if r == '\n' {
+			nl++
+		}
+	}
+	boundaryCR := 0
+	if t[0] == '\n' {
+		boundaryCR = 1
+	}
+	if strings.Contains(rawClipped, "\r\n") {
+		return omitted >= len(mid) && omitted <= len(mid)+nl+boundaryCR
+	}
+	return nl > 0 && (omitted == len(mid)+nl || (boundaryCR == 1 && omitted == len(mid)+nl+1))
+}
+
 func sameTurnPrompt(a, b string) bool {
-	ca, cb := normTurnPrompt(a), normTurnPrompt(b)
+	ra, rb := cleanPrompt(a), cleanPrompt(b)
+	ca, cb := strings.ReplaceAll(ra, "\r\n", "\n"), strings.ReplaceAll(rb, "\r\n", "\n")
 	if ca == "" || cb == "" {
 		return false
 	}
@@ -548,8 +590,10 @@ func sameTurnPrompt(a, b string) bool {
 		return true
 	}
 	// Match full/3000-1000-clipped prompts against 3000/1000 or 500/300 clipped copies using
-	// exact original rune length and retained head/tail segments (including prompts > 4,020 runes).
-	return matchesClippedPrompt(ca, cb)
+	// exact original rune length and retained head/tail segments (including prompts > 4,020 runes),
+	// plus pre-CRLF-normalization parity when \r\n occurred inside an omitted middle segment.
+	return matchesClippedPrompt(ca, cb) || matchesClippedPrompt(ra, rb) ||
+		matchesClippedUnclippedCRLF(ra, rb, ca, cb)
 }
 
 func transcriptIsSubslice(turns, fromTranscript []contextTurn) bool {
@@ -632,7 +676,7 @@ func buildContextParts(stop record, prior, transcript []string, events, messages
 	if len(prior) > 0 {
 		var fromPrior []contextTurn
 		for _, raw := range prior {
-			if p := cleanPrompt(clip(raw, 3000, 1000)); p != "" {
+			if p := clip(normTurnPrompt(raw), 3000, 1000); p != "" {
 				fromPrior = append(fromPrior, contextTurn{prompt: p})
 			}
 		}

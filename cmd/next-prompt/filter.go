@@ -14,15 +14,17 @@ func isSpace(r rune) bool  { return unicode.IsSpace(r) || r >= 0x1c && r <= 0x1f
 func trim(s string) string { return strings.TrimFunc(s, isSpace) }
 
 func clip(s string, head, tail int) string {
+	if head < 0 {
+		head = 0
+	}
+	if tail < 0 {
+		tail = 0
+	}
 	if utf8.RuneCountInString(s) <= head+tail+20 {
 		return s
 	}
 	r := []rune(s)
-	tailAt := len(r) - tail
-	if tail == 0 {
-		tailAt = 0 // Python's s[-0:] is s[0:].
-	}
-	return fmt.Sprintf("%s\n…[+%d chars]…\n%s", string(r[:head]), len(r)-head-tail, string(r[tailAt:]))
+	return fmt.Sprintf("%s\n…[+%d chars]…\n%s", string(r[:head]), len(r)-head-tail, string(r[len(r)-tail:]))
 }
 
 func runePrefix(s string, count int) string {
@@ -81,6 +83,29 @@ func promptClass(raw string) string {
 
 var nextTag = regexp.MustCompile(`(?s)<next>(.*?)</next>`)
 
+func matchingQuoteCloser(open rune) (rune, bool) {
+	switch open {
+	case '"':
+		return '"', true
+	case '\'':
+		return '\'', true
+	case '“':
+		return '”', true
+	case '‘':
+		return '’', true
+	case '「':
+		return '」', true
+	case '`':
+		return '`', true
+	default:
+		return 0, false
+	}
+}
+
+func normalizeApostrophes(s string) string {
+	return strings.ReplaceAll(s, "’", "'")
+}
+
 func cleanModelText(s string) string {
 	s = trim(s)
 	if matches := nextTag.FindAllStringSubmatch(s, -1); len(matches) > 0 {
@@ -90,9 +115,11 @@ func cleanModelText(s string) string {
 	}
 	first, start := utf8.DecodeRuneInString(s)
 	last, end := utf8.DecodeLastRuneInString(s)
-	if start+end <= len(s) && strings.ContainsRune("\"'“‘「\x60", first) &&
-		strings.ContainsRune("\"'”’」\x60", last) {
-		s = trim(s[start : len(s)-end])
+	if closer, ok := matchingQuoteCloser(first); ok && last == closer && start+end <= len(s) {
+		inner := s[start : len(s)-end]
+		if !strings.ContainsRune(inner, closer) {
+			s = trim(inner)
+		}
 	}
 	return s
 }
@@ -100,15 +127,16 @@ func cleanModelText(s string) string {
 var (
 	allowedSingle  = strings.Fields("yes yeah yep yup y ok okay no nope continue go proceed push commit deploy merge stop retry check test run rebase ship lgtm next again undo")
 	evaluative     = regexp.MustCompile(`(?i)\b(thanks|thank you|looks good|sounds good|that works|that worked|that's all|nice|great|perfect|makes sense|awesome|excellent)\b|谢谢|感谢|太好了|完美|辛苦|厉害|明白了|懂了`)
-	agentVoice     = regexp.MustCompile(`(?i)^(let me|i'll|i've|i'm|i can|i would|i think|i notice|here's|here is|here are|that's|this is|this will|you can|you should|you could|sure,|of course|certainly)\b|^(让我|我来|我会|我将|我可以|我已(?:经)?(?:(?:帮|为|替)[你您]|完成|修复|修好|修改|改好|更新|提交|推送|合并|创建|新建|添加|新增|补充|补齐|实现|重构|优化|调整|移除|删除|清理|回滚|发布|发版|部署|生成|写入|整理|处理|排查|解决|将)|我先|我建议|你可以|您可以|你应该|当然|以下是|这是)`)
+	agentVoice     = regexp.MustCompile(`(?i)^(let me|i'll|i've|i'm|i will|i have|i am|i can|i would|i think|i notice|here's|here is|here are|that's|this is|this will|you can|you should|you could|sure,|of course|certainly)\b|^(让我|我来|我会|我将|我可以|我已(?:经)?(?:(?:帮|为|替)[你您]|完成|修复|修好|修改|改好|更新|提交|推送|合并|创建|新建|添加|新增|补充|补齐|实现|重构|优化|调整|移除|删除|清理|回滚|发布|发版|部署|生成|写入|整理|处理|排查|解决|将)|我先|我建议|你可以|您可以|你应该|当然|以下是|这是)`)
 	mdHeading      = regexp.MustCompile(`^#+\s`)
-	optionReply    = regexp.MustCompile(`^(?:[1-9]|[A-Fa-f])[.)]?$`)
-	choiceCue      = regexp.MustCompile(`(?i)选项|方案\s*[A-Fa-f1-9]|请选择|选\s*[A-Fa-f1-9]|(?:^|[^A-Za-z0-9])(?:[A-Fa-f]|[1-9])\s*还是\s*(?:[A-Fa-f]|[1-9])(?:$|[^A-Za-z0-9])|\boption\s+[A-Fa-f1-9]\b|\b(?:choose|pick|select)\s+(?:one|an?\s+option|between|from|option\s+[A-Fa-f1-9])\b|\bwhich\s+(?:one|option|approach|way|path)\b|\b(?:[A-Fa-f]|[1-9])\s+or\s+(?:[A-Fa-f]|[1-9])\b`)
-	optionListLine = regexp.MustCompile(`^\s*(?:[-*]\s+)?(?:(?:\(?[1-9][.)、:：])|(?:\(?[A-Fa-f][.)、:：])|[①-⑨])\s*\S`)
+	optionReply    = regexp.MustCompile(`^(?:(?:[1-9]|[A-Fa-f])[.)]?|\((?:[1-9]|[A-Fa-f])\)|[①-⑨])$`)
+	choiceCue      = regexp.MustCompile(`(?i)选项|方案\s*[A-Fa-f1-9]|请选择|选\s*[A-Fa-f1-9①-⑨]|(?:^|[^A-Za-z0-9])(?:[A-Fa-f]|[1-9]|[①-⑨])\s*还是\s*(?:[A-Fa-f]|[1-9]|[①-⑨])(?:$|[^A-Za-z0-9])|\boption\s+[A-Fa-f1-9]\b|\b(?:choose|pick|select)\s+(?:one|an?\s+option|between|from|option\s+[A-Fa-f1-9])\b|\bwhich\s+(?:one|option|approach|way|path)\b|\b(?:[A-Fa-f]|[1-9])\s+or\s+(?:[A-Fa-f]|[1-9])\b`)
+	optionListLine = regexp.MustCompile(`^\s*(?:[-*]\s+)?(?:\*\*)?(?:(?:\(?[1-9](?:\*\*)?[.)、:：])|(?:\(?[A-Fa-f](?:\*\*)?[.)、:：])|\([1-9A-Fa-f]\)|[①-⑨])(?:\*\*)?\s*\S`)
 	cjk            = regexp.MustCompile(`[\x{3400}-\x{9fff}\x{3040}-\x{30ff}\x{ac00}-\x{d7af}]`)
 	word           = regexp.MustCompile(`[A-Za-z0-9_][A-Za-z0-9_./'\-]*`)
 	label          = regexp.MustCompile(`^(suggestion|prediction|next|user|next message)` + pythonSpace + `*[:：]`)
-	asks           = regexp.MustCompile(`(?i)[?？]|还是|要不要|是否|需不需要|要我|\bor\b|\bshould i\b|\bshall i\b|\bdo you want\b`)
+	urlPattern     = regexp.MustCompile(`(?i)https?://\S+`)
+	asks           = regexp.MustCompile(`(?i)[?？]|还是|要不要|是否|需不需要|要我|\b(?:should|shall) (?:i|we)\b|\bdo you want\b|\bwould you like\b|\bwant me to\b|\b(?:prefer|choose|pick|select)\b[^.!?\n]{0,60}\bor\b|\bwhich (?:one|option|approach|way|path)\b`)
 	zhQuestion     = regexp.MustCompile(`(?:[吗呢么]|不|没|(?:对|是)吧)[?？]+$|怎么|如何|为什么|为啥|咋|什么|啥|哪(?:里|儿|个|些|边|种|版|层|步|台|套|条|块|项|处|家)?|到哪|在哪|哪[一二三四五六七八九十两几]|多少|多久|多长|谁|百分之几|第几|几(?:个|倍|次|轮|步|项|天|秒|分|层|台)[?？]|还是|要不要|是否|要我|需要我|帮您|还有(?:别的|其他|其它)|还要|还需|是不是|有没有|能不能|会不会|行不行|对不对|好不好|可不可以|需不需要|应不应该|包不包含|算不算|够不够|成不成|^(?:要|需要)(?:继续|提交|推送|合并|开始|重跑|现在|顺便)|(?:(?:改|写|修|做|跑|更|装|配|测|编)(?:好|完)了|可以(?:提交|推送|合并|发布|发版|开始|继续)了)[^?？]*[?？]+$`)
 	enQuestion     = regexp.MustCompile(`(?i)^(?:what|why|how|where|when|which|who|whom|whose|is|are|was|were|do|does|did|can|could|will|would|should|shall|may|might|have|has|had|want\s+me|need\s+me)\b|\b(?:or\s+not|right|correct|should\s+i|shall\s+i|do\s+you\s+want|would\s+you\s+like|want\s+me\s+to)\b[?？]*$`)
 	enTentative    = regexp.MustCompile(`(?i)^(?:(?:i\s+guess|my\s+guess(?:\s+is)?|maybe|perhaps|probably|around|about)\b|~?\d|[①-⑩]|[1-9][.)])`)
@@ -118,14 +146,21 @@ var (
 	lineBreak  = regexp.MustCompile(`\r\n|[\n\r\v\f\x1c-\x1e\x85\x{2028}\x{2029}]`)
 )
 
+func stripURLs(s string) string {
+	return urlPattern.ReplaceAllString(s, "")
+}
+
 func agentAsks(assistant string) bool {
-	lines := lineBreak.Split(trim(assistant), -1)
-	last := []rune(lines[len(lines)-1])
-	return asks.MatchString(string(last[max(0, len(last)-200):]))
+	cleaned := trim(stripURLs(assistant))
+	if cleaned == "" {
+		return false
+	}
+	r := []rune(cleaned)
+	return asks.MatchString(string(r[max(0, len(r)-300):]))
 }
 
 func assistantOffersOptions(assistant string) bool {
-	r := []rune(trim(assistant))
+	r := []rune(trim(stripURLs(assistant)))
 	tail := string(r[max(0, len(r)-600):])
 	if choiceCue.MatchString(tail) {
 		return true
@@ -150,7 +185,7 @@ func isOptionReply(t, assistant string) bool {
 }
 
 func isSelfAction(t string) bool {
-	t = trim(t)
+	t = normalizeApostrophes(trim(t))
 	return t != "" && selfAction.MatchString(t) && !selfKeep.MatchString(t)
 }
 
@@ -168,18 +203,75 @@ func isFilteredQuestion(t string, cjkCount int) bool {
 	return zhQuestion.MatchString(s) || enQuestion.MatchString(s)
 }
 
+var sentenceAbbrevs = map[string]bool{
+	"e.g.": true,
+	"i.e.": true,
+	"vs.":  true,
+	"etc.": true,
+}
+
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isSentenceEndingToken(tok string, tokenIndex int) bool {
+	if tok == "" {
+		return false
+	}
+	last, size := utf8.DecodeLastRuneInString(tok)
+	if !strings.ContainsRune(".!?", last) {
+		return false
+	}
+	stem := tok[:len(tok)-size]
+	if stem == "" {
+		return false
+	}
+	if last != '.' {
+		return true
+	}
+	// Require '.' before whitespace to follow a non-path sentence character (excluding "..",
+	// "./...", "foo/.", standalone ".", and operators like "PATH=.").
+	prev, _ := utf8.DecodeLastRuneInString(stem)
+	if !(unicode.IsLetter(prev) || unicode.IsDigit(prev) || strings.ContainsRune(")\"'”’」`]", prev)) {
+		return false
+	}
+	stripped := strings.TrimLeft(stem, "([\"'“‘「`")
+	// Exclude leading single-token list markers like "1. go ahead", "10. do this", "A. go ahead".
+	if tokenIndex == 0 && (isAllASCIIDigits(stripped) || (len(stripped) == 1 && isASCIIAlpha(stripped[0]))) {
+		return false
+	}
+	if sentenceAbbrevs[strings.ToLower(stripped+".")] {
+		return false
+	}
+	return true
+}
+
 func hasMultipleSentences(s string) bool {
-	previous := rune(0)
-	space := false
+	sawCJKStop := false
 	for _, r := range s {
 		if isSpace(r) {
-			space = true
 			continue
 		}
-		if strings.ContainsRune("。！？", previous) || space && strings.ContainsRune(".!?", previous) {
+		if sawCJKStop {
 			return true
 		}
-		previous, space = r, false
+		if strings.ContainsRune("。！？", r) {
+			sawCJKStop = true
+		}
+	}
+	tokens := strings.FieldsFunc(s, isSpace)
+	for i := 0; i < len(tokens)-1; i++ {
+		if isSentenceEndingToken(tokens[i], i) {
+			return true
+		}
 	}
 	return false
 }
@@ -213,7 +305,7 @@ func filterReason(t, assistant string) string {
 	case includes([]string{"none", "none.", "nothing", "(none)", "[none]", "n/a"}, low),
 		strings.Contains(low, "no suggestion"), strings.Contains(low, "stay silent"):
 		return "none"
-	case strings.ContainsRune("([（【", first) && strings.ContainsRune(")]）】", last):
+	case strings.ContainsRune("([（【", first) && strings.ContainsRune(")]）】", last) && !isOptionReply(t, assistant):
 		return "meta"
 	case strings.Contains(t, "\n"), strings.Contains(t, "**"), mdHeading.MatchString(t), hasPrefix(t, "- ", "* "):
 		return "formatting"
@@ -222,6 +314,7 @@ func filterReason(t, assistant string) string {
 	case hasPrefix(low, "api error", "error:", "prompt is too long", "request timed out"):
 		return "error_text"
 	}
+	norm := normalizeApostrophes(t)
 	cjkCount, words := len(cjk.FindAllStringIndex(t, -1)), len(word.FindAllStringIndex(t, -1))
 	switch {
 	case utf8.RuneCountInString(t) > 100 || words*5+cjkCount*2 > 60:
@@ -232,9 +325,9 @@ func filterReason(t, assistant string) string {
 		return "multi_sentence"
 	case isFilteredQuestion(t, cjkCount):
 		return "question"
-	case evaluative.MatchString(t):
+	case evaluative.MatchString(norm):
 		return "evaluative"
-	case agentVoice.MatchString(t):
+	case agentVoice.MatchString(norm):
 		return "agent_voice"
 	case isEmptyWait(t) && !agentAsks(assistant):
 		return "empty_wait"

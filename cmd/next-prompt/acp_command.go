@@ -61,24 +61,26 @@ func parseManagedACP(args []string) (managedACP, error) {
 	return opts, nil
 }
 
-func parseCustomACP(args []string) (source, name string, rest []string) {
+func parseCustomACP(args []string) (source, name string, rest []string, help bool) {
 	for len(args) > 0 {
 		switch {
 		case args[0] == "--":
 			args = args[1:]
 			if len(args) == 0 {
-				return source, "", nil
+				return source, "", nil, false
 			}
-			return source, args[0], args[1:]
+			return source, args[0], args[1:], false
+		case args[0] == "-h" || args[0] == "--help":
+			return source, "", nil, true
 		case args[0] == "--source" && len(args) > 1:
 			source, args = args[1], args[2:]
 		case strings.HasPrefix(args[0], "--source="):
 			source, args = strings.TrimPrefix(args[0], "--source="), args[1:]
 		default:
-			return source, args[0], args[1:]
+			return source, args[0], args[1:], false
 		}
 	}
-	return source, "", nil
+	return source, "", nil, false
 }
 
 var (
@@ -91,8 +93,12 @@ func defaultACPSource(command string, args []string) string {
 	if command == "" {
 		return "acp"
 	}
-	base := filepath.Base(command)
-	if base != "npx" && base != "uvx" {
+	base := baseCommandName(command)
+	if base == "" {
+		return "acp"
+	}
+	lower := strings.ToLower(base)
+	if lower != "npx" && lower != "uvx" {
 		return base
 	}
 	for i := 0; i < len(args); i++ {
@@ -114,7 +120,7 @@ func defaultACPSource(command string, args []string) string {
 			return arg
 		}
 	}
-	return base
+	return lower
 }
 
 func expandACPPath(path string) string {
@@ -169,7 +175,7 @@ func acpOwnBinary(path string, self os.FileInfo) bool {
 	if err != nil {
 		return false
 	}
-	return slices.Contains([]string{"np-acp", "np-acp.exe", "np-acp.cmd", "np_acp_shim.py"}, strings.ToLower(filepath.Base(real)))
+	return slices.Contains([]string{"np-acp", "np_acp_shim.py"}, strings.ToLower(baseCommandName(real)))
 }
 
 func compareACPVersion(left, right string) int {
@@ -274,7 +280,7 @@ func findCustomACP(name string, self os.FileInfo) (path string, unavailable int)
 }
 
 func npxCachePath(command, home, lody, inherited string) string {
-	if filepath.Base(command) != "npx" || inherited != "" {
+	if !strings.EqualFold(baseCommandName(command), "npx") || inherited != "" {
 		return ""
 	}
 	if lody == "" {
@@ -321,7 +327,11 @@ func runACPCommand(command string, args []string) int {
 		return runACP(opts.source, append(argv, opts.args...), opts.args, opts.always)
 	}
 
-	source, name, rest := parseCustomACP(args)
+	source, name, rest, help := parseCustomACP(args)
+	if help {
+		fmt.Fprintln(os.Stdout, acpUsage)
+		return 0
+	}
 	path, status := findCustomACP(name, self)
 	switch status {
 	case 127:

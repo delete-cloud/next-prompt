@@ -77,8 +77,8 @@ func realClaudeExecutable(path string, self os.FileInfo) string {
 	if err != nil || self != nil && os.SameFile(info, self) {
 		return ""
 	}
-	switch strings.ToLower(filepath.Base(real)) {
-	case "claude-np", "claude-np.exe", "np_claude_shim.py", "next-prompt", "next-prompt.exe":
+	switch strings.ToLower(baseCommandName(real)) {
+	case "claude-np", "np-claude", "np_claude_shim.py", "next-prompt":
 		return ""
 	}
 	launcher, err := isACPLauncher(real)
@@ -90,7 +90,7 @@ func realClaudeExecutable(path string, self os.FileInfo) string {
 }
 
 func (a app) realClaude(self os.FileInfo) string {
-	if override := os.Getenv("NEXT_PROMPT_CLAUDE_REAL"); override != "" {
+	if override := env("CLAUDE_REAL"); override != "" {
 		if real := realClaudeExecutable(override, self); real != "" {
 			return real
 		}

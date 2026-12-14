@@ -334,3 +334,25 @@ func TestACPFileLockDoesNotBlockWireOrDrain(t *testing.T) {
 		t.Fatal("event worker did not exit after the fixture released the lock")
 	}
 }
+
+func TestWireJSONSkipValueAndOversizedInspection(t *testing.T) {
+	deep := strings.Repeat("[", 600) + `{"nested":true}` + strings.Repeat("]", 600)
+	acpLine := []byte(`{"id":42,"deep":` + deep + `,"method":"session/prompt","params":{"sessionId":"s-deep","blob":` + deep + `}}`)
+	meta := inspectOversizedJSON(acpLine)
+	if !meta.valid || !meta.hasID || meta.idKey != "42" || meta.method != "session/prompt" || meta.paramSessionID != "s-deep" {
+		t.Fatalf("inspectOversizedJSON(acp deep) = %+v", meta)
+	}
+
+	initLine := []byte(`{"id":"init-1","result":{"noise":` + deep + `,"agentCapabilities":{"_meta":{"lody":{"promptSuggestions":{"version":1}}}}}}`)
+	initMeta := inspectOversizedJSON(initLine)
+	if !initMeta.valid || !initMeta.hasResultObj || !initMeta.initHasNative || initMeta.idKey != `"init-1"` {
+		t.Fatalf("inspectOversizedJSON(init deep) = %+v", initMeta)
+	}
+
+	claudeLine := []byte(`{"type":"result","session_id":"cs1","uuid":"u9","user_message_uuids":["u1","u2"],"payload":` + deep + `}`)
+	cMeta := inspectOversizedJSON(claudeLine)
+	if !cMeta.valid || cMeta.msgType != "result" || cMeta.sessionID != "cs1" || cMeta.uuid != "u9" ||
+		!reflect.DeepEqual(cMeta.userMessageUUIDs, []string{"u1", "u2"}) {
+		t.Fatalf("inspectOversizedJSON(claude deep) = %+v", cMeta)
+	}
+}

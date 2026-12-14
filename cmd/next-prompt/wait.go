@@ -23,7 +23,7 @@ var (
 )
 
 func isEmptyWait(text string) bool {
-	text = strings.ToLower(trim(text))
+	text = normalizeApostrophes(strings.ToLower(trim(text)))
 	if text == "" {
 		return false
 	}
