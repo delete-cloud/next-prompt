@@ -98,19 +98,20 @@ func cleanModelText(s string) string {
 }
 
 var (
-	allowedSingle = strings.Fields("yes yeah yep yup y ok okay no nope continue go proceed push commit deploy merge stop retry check test run rebase ship lgtm next again undo")
-	evaluative    = regexp.MustCompile(`(?i)\b(thanks|thank you|looks good|sounds good|that works|that worked|that's all|nice|great|perfect|makes sense|awesome|excellent)\b|谢谢|感谢|太好了|完美|辛苦|厉害|明白了|懂了`)
-	agentVoice    = regexp.MustCompile(`(?i)^(let me|i'll|i've|i'm|i can|i would|i think|i notice|here's|here is|here are|that's|this is|this will|you can|you should|you could|sure,|of course|certainly)\b|^(让我|我来|我会|我将|我可以|我已(?:经)?(?:(?:帮|为|替)[你您]|完成|修复|修好|修改|改好|更新|提交|推送|合并|创建|新建|添加|新增|补充|补齐|实现|重构|优化|调整|移除|删除|清理|回滚|发布|发版|部署|生成|写入|整理|处理|排查|解决|将)|我先|我建议|你可以|您可以|你应该|当然|以下是|这是)`)
-	mdHeading     = regexp.MustCompile(`^#+\s`)
-	optionReply   = regexp.MustCompile(`^(?:[1-9]|[A-Fa-f])[.)]?$`)
-	choiceCue     = regexp.MustCompile(`(?i)选项|方案\s*[A-Fa-f1-9]|option\s+[A-Fa-f1-9]|\b(?:choose|pick|select|prefer)\b`)
-	cjk           = regexp.MustCompile(`[\x{3400}-\x{9fff}\x{3040}-\x{30ff}\x{ac00}-\x{d7af}]`)
-	word          = regexp.MustCompile(`[A-Za-z0-9_][A-Za-z0-9_./'\-]*`)
-	label         = regexp.MustCompile(`^(suggestion|prediction|next|user|next message)` + pythonSpace + `*[:：]`)
-	asks          = regexp.MustCompile(`(?i)[?？]|还是|要不要|是否|需不需要|要我|\bor\b|\bshould i\b|\bshall i\b|\bdo you want\b`)
-	zhQuestion    = regexp.MustCompile(`(?:[吗呢么]|不|没|(?:对|是)吧)[?？]+$|怎么|如何|为什么|为啥|咋|什么|啥|哪(?:里|儿|个|些|边|种|版|层|步|台|套|条|块|项|处|家)?|到哪|在哪|哪[一二三四五六七八九十两几]|多少|多久|多长|谁|百分之几|第几|几(?:个|倍|次|轮|步|项|天|秒|分|层|台)[?？]|还是|要不要|是否|要我|需要我|帮您|还有(?:别的|其他|其它)|还要|还需|是不是|有没有|能不能|会不会|行不行|对不对|好不好|可不可以|需不需要|应不应该|包不包含|算不算|够不够|成不成|^(?:要|需要)(?:继续|提交|推送|合并|开始|重跑|现在|顺便)|(?:(?:改|写|修|做|跑|更|装|配|测|编)(?:好|完)了|可以(?:提交|推送|合并|发布|发版|开始|继续)了)[^?？]*[?？]+$`)
-	enQuestion    = regexp.MustCompile(`(?i)^(?:what|why|how|where|when|which|who|whom|whose|is|are|was|were|do|does|did|can|could|will|would|should|shall|may|might|have|has|had|want\s+me|need\s+me)\b|\b(?:or\s+not|right|correct|should\s+i|shall\s+i|do\s+you\s+want|would\s+you\s+like|want\s+me\s+to)\b[?？]*$`)
-	enTentative   = regexp.MustCompile(`(?i)^(?:(?:i\s+guess|my\s+guess(?:\s+is)?|maybe|perhaps|probably|around|about)\b|~?\d|[①-⑩]|[1-9][.)])`)
+	allowedSingle  = strings.Fields("yes yeah yep yup y ok okay no nope continue go proceed push commit deploy merge stop retry check test run rebase ship lgtm next again undo")
+	evaluative     = regexp.MustCompile(`(?i)\b(thanks|thank you|looks good|sounds good|that works|that worked|that's all|nice|great|perfect|makes sense|awesome|excellent)\b|谢谢|感谢|太好了|完美|辛苦|厉害|明白了|懂了`)
+	agentVoice     = regexp.MustCompile(`(?i)^(let me|i'll|i've|i'm|i can|i would|i think|i notice|here's|here is|here are|that's|this is|this will|you can|you should|you could|sure,|of course|certainly)\b|^(让我|我来|我会|我将|我可以|我已(?:经)?(?:(?:帮|为|替)[你您]|完成|修复|修好|修改|改好|更新|提交|推送|合并|创建|新建|添加|新增|补充|补齐|实现|重构|优化|调整|移除|删除|清理|回滚|发布|发版|部署|生成|写入|整理|处理|排查|解决|将)|我先|我建议|你可以|您可以|你应该|当然|以下是|这是)`)
+	mdHeading      = regexp.MustCompile(`^#+\s`)
+	optionReply    = regexp.MustCompile(`^(?:[1-9]|[A-Fa-f])[.)]?$`)
+	choiceCue      = regexp.MustCompile(`(?i)选项|方案\s*[A-Fa-f1-9]|请选择|选\s*[A-Fa-f1-9]|(?:^|[^A-Za-z0-9])(?:[A-Fa-f]|[1-9])\s*还是\s*(?:[A-Fa-f]|[1-9])(?:$|[^A-Za-z0-9])|\boption\s+[A-Fa-f1-9]\b|\b(?:choose|pick|select)\s+(?:one|an?\s+option|between|from|option\s+[A-Fa-f1-9])\b|\bwhich\s+(?:one|option|approach|way|path)\b|\b(?:[A-Fa-f]|[1-9])\s+or\s+(?:[A-Fa-f]|[1-9])\b`)
+	optionListLine = regexp.MustCompile(`^\s*(?:[-*]\s+)?(?:(?:\(?[1-9][.)、:：])|(?:\(?[A-Fa-f][.)、:：])|[①-⑨])\s*\S`)
+	cjk            = regexp.MustCompile(`[\x{3400}-\x{9fff}\x{3040}-\x{30ff}\x{ac00}-\x{d7af}]`)
+	word           = regexp.MustCompile(`[A-Za-z0-9_][A-Za-z0-9_./'\-]*`)
+	label          = regexp.MustCompile(`^(suggestion|prediction|next|user|next message)` + pythonSpace + `*[:：]`)
+	asks           = regexp.MustCompile(`(?i)[?？]|还是|要不要|是否|需不需要|要我|\bor\b|\bshould i\b|\bshall i\b|\bdo you want\b`)
+	zhQuestion     = regexp.MustCompile(`(?:[吗呢么]|不|没|(?:对|是)吧)[?？]+$|怎么|如何|为什么|为啥|咋|什么|啥|哪(?:里|儿|个|些|边|种|版|层|步|台|套|条|块|项|处|家)?|到哪|在哪|哪[一二三四五六七八九十两几]|多少|多久|多长|谁|百分之几|第几|几(?:个|倍|次|轮|步|项|天|秒|分|层|台)[?？]|还是|要不要|是否|要我|需要我|帮您|还有(?:别的|其他|其它)|还要|还需|是不是|有没有|能不能|会不会|行不行|对不对|好不好|可不可以|需不需要|应不应该|包不包含|算不算|够不够|成不成|^(?:要|需要)(?:继续|提交|推送|合并|开始|重跑|现在|顺便)|(?:(?:改|写|修|做|跑|更|装|配|测|编)(?:好|完)了|可以(?:提交|推送|合并|发布|发版|开始|继续)了)[^?？]*[?？]+$`)
+	enQuestion     = regexp.MustCompile(`(?i)^(?:what|why|how|where|when|which|who|whom|whose|is|are|was|were|do|does|did|can|could|will|would|should|shall|may|might|have|has|had|want\s+me|need\s+me)\b|\b(?:or\s+not|right|correct|should\s+i|shall\s+i|do\s+you\s+want|would\s+you\s+like|want\s+me\s+to)\b[?？]*$`)
+	enTentative    = regexp.MustCompile(`(?i)^(?:(?:i\s+guess|my\s+guess(?:\s+is)?|maybe|perhaps|probably|around|about)\b|~?\d|[①-⑩]|[1-9][.)])`)
 	// The user announcing their own next step; see is_self_action in the Python core.
 	selfAction = regexp.MustCompile(`(?i)^(?:(?:好的?|行|嗯|ok(?:ay)?|可以|那(?:就|我)?)[，,、 ]*)*[^，,。；;!?！？了过]{0,12}?我(?:自己|先|再|这就|马上)?(?:去|来)?[^，,。；;!?！？了过你]{0,14}?(?:试|看|测|查|弄|跑|点|按|确认|断电|重启|停)[^，,。；;!?！？了过你]{0,16}[。.!！~]*$|^(?:ok,? )?i'?ll (?:go |just )?(?:try|test|check|look)[^,;.!?]*[.!]?$`)
 	selfKeep   = regexp.MustCompile(`帮我|给我|发我|提醒我|告诉我|叫我|请|你|[吗呢的][。.!！~]*$`)
@@ -124,12 +125,24 @@ func agentAsks(assistant string) bool {
 }
 
 func assistantOffersOptions(assistant string) bool {
-	if agentAsks(assistant) {
-		return true
-	}
 	r := []rune(trim(assistant))
 	tail := string(r[max(0, len(r)-600):])
-	return asks.MatchString(tail) || choiceCue.MatchString(tail)
+	if choiceCue.MatchString(tail) {
+		return true
+	}
+	if !asks.MatchString(tail) {
+		return false
+	}
+	listed := 0
+	for _, line := range lineBreak.Split(tail, -1) {
+		if optionListLine.MatchString(line) {
+			listed++
+			if listed >= 2 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func isOptionReply(t, assistant string) bool {

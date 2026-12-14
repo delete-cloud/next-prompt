@@ -60,12 +60,12 @@ func TestV018RuntimeClaudeShimTurn1To2AnchorAndTranscriptScan(t *testing.T) {
 	}
 
 	var scanCalls atomic.Int32
-	origTx := claudeTranscriptHistory
-	claudeTranscriptHistory = func(path, source string) ([]string, string, error) {
+	origTx := claudeTranscriptEntries
+	claudeTranscriptEntries = func(path, source string) ([]transcriptPrompt, string, error) {
 		scanCalls.Add(1)
 		return origTx(path, source)
 	}
-	t.Cleanup(func() { claudeTranscriptHistory = origTx })
+	t.Cleanup(func() { claudeTranscriptEntries = origTx })
 
 	// Turn 1: transcript has 1 turn matching Turn 1.
 	runTurn("u1", "第一轮问题", "第一轮回复。")

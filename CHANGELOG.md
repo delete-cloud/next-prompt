@@ -2,6 +2,26 @@
 
 All notable changes to `next-prompt` are documented in this file.
 
+## [v0.1.9] - 2026-12-14
+
+### Fixes
+- **Windows E2E isolation & dual-path Devin uninstall**:
+  - `.github/scripts/test-windows-e2e.ps1` now clears `NEXT_PROMPT_LODY_RUNTIMES`, `NEXT_PROMPT_LODY_ACP_BIN`, `NP_SHADOW_LODY_RUNTIMES`, and `NP_SHADOW_LODY_ACP_BIN` so developer-shell overrides cannot target real host Lody runtimes during tests.
+  - `next-prompt uninstall` on Windows now removes owned Devin hooks from both `%APPDATA%\devin\config.json` and legacy `~/.config/devin/config.json` when both exist (while preserving non-owned entries).
+- **Resumed-session prompt-cache stability & transcript matching precision**:
+  - `claude-np` (`claude_wire.go`) scans `~/.claude/projects/*/<sid>.jsonl` once per session, extracts strictly pre-session prompts anchored to observed turn UUIDs (or observed local prompt sequence when entries lack UUIDs) so overlapping future turns cannot leak into Turn 1 or cached history, and prepends that cached prefix directly across Turn 2+ without rescanning disk or recomputing suffix overlaps (preserving `prefix_anchor` even across repeated prompts like `"继续"`).
+  - Tightened `sameTurnPrompt` (`context.go`) to symbol-preserving cleaned equality with exact original-length + head/tail parity for `hook.go` `clip(p, 500, 300)` worker payloads (including prompts `>4,020` runes) so distinct prompts like `"Use C"` vs `"Use C++"` or shared 60-rune prefixes cannot collide.
+- **ACP oversized-frame ID symmetry & `initialize` native capability respect**:
+  - Unified `acpID` and `acpIDKey` (`acp_wire.go`) with exact canonical keys up to `4,096` bytes and zero-allocation streaming SHA-256 correlation above that limit (plus fail-closed native respect for untrackable `initialize` requests) so long IDs (255-char, 5,000-byte, and multi-KB Unicode-escaped IDs) correlate symmetrically across normal and `>2 MB` frames without leaking `s.pending` or bypassing native suggestions.
+  - `inspectOversizedJSON` now decodes worst-case `\uXXXX`-escaped routing keys (up to 256 raw bytes) and inspects `result.agentCapabilities._meta.lody.promptSuggestions` without allocating huge payloads, honoring `respect` / `shadow` / `override` identically to normal `initialize` responses.
+- **Filter & doctor accuracy**:
+  - Tightened `assistantOffersOptions` (`filter.go`) to require explicit choice cues or an enumerated option list paired with a question so bare non-choice questions (e.g. `"What happened?"`) do not allow arbitrary single-letter/digit replies.
+  - `next-prompt doctor` now distinguishes owned legacy Paseo plugin paths (recommending `next-prompt install --only paseo`) from unmanaged custom directories (advising manual `~/.paseo/config.json` migration instead of a command that fails ownership checks).
+
+### Docs & Tests
+- Updated `README.md`, `docs/AGENT_SETUP.md`, and `docs/ARCHITECTURE.md` to reflect `v0.1.5`–`v0.1.9` (`13` binary-only ACP Registry agents including `gitlab-duo`, Windows `%APPDATA%\devin\config.json`, `doctor` / `prune` / prompt-cache metrics, `native_suggestions` in `claude-shim`, HTTP keep-alive transport pooling, and minified T3 bundle support).
+- Added `cmd/next-prompt/v019_fixes_test.go` and expanded `.github/scripts/test-windows-e2e.ps1` with dual-path Devin uninstall checks.
+
 ## [v0.1.8] - 2026-12-14
 
 ### Highlights

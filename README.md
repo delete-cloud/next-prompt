@@ -12,7 +12,7 @@ Runs on **macOS**, **Linux**, and **Windows** as a single static Go binary (all 
 
 | Host | Platforms | UI | Integration |
 | :--- | :--- | :--- | :--- |
-| **Lody** (Devin / Antigravity / Kimi Code / Pi / 12 binary-only ACP Registry agents) | macOS / Linux / Windows | Ghost text in composer (Tab to accept) | `next-prompt install` wraps managed binaries automatically (POSIX shell/JS launcher on Unix; native `.exe` + sidecar wrapper on Windows) |
+| **Lody** (Devin / Antigravity / Kimi Code / Pi / 13 binary-only ACP Registry agents) | macOS / Linux / Windows | Ghost text in composer (Tab to accept) | `next-prompt install` wraps managed binaries automatically (POSIX shell/JS launcher on Unix; native `.exe` + sidecar wrapper on Windows) |
 | **Lody** (`npx` / `uvx` / `local` Registry agents & any custom ACP agent) | macOS / Linux / Windows | Ghost text in composer (Tab to accept) | Add a Custom ACP agent pointing to `runtime/launchers/np-acp` (`np-acp.cmd` on Windows) or `next-prompt np-acp` |
 | **Lody (Claude Code)** | macOS / Linux / Windows | Replaces (`override`, default for this opt-in) or shadows Claude's native ghost text | Set Claude Code executable override in Lody to `runtime/launchers/claude-np` (`claude-np.cmd` on Windows) or `next-prompt claude-shim` |
 | **Paseo** (`>= 0.18.1`, any provider) | macOS / Linux / Windows | Suggestion button above composer | `next-prompt install` materializes the embedded [`paseo-plugin/`](paseo-plugin/OVERVIEW.md) to `$NEXT_PROMPT_HOME/runtime/paseo-plugin` and registers it in `~/.paseo/config.json` (requires `pluginsEnabled: true` and a Paseo restart) |
@@ -108,9 +108,9 @@ next-prompt status           # Inspect host integrations, redacted provider/mode
 
 `next-prompt install` (or `--only lody`) scans the Lody data directory (default `~/.lody`, overridable via `LODY_DATA_DIR`):
 
-- **Zero-config managed agents**: Automatically wraps Devin, Antigravity, Kimi Code, and Pi under `agent-binaries`, plus 12 binary-only ACP Registry agents under `acp-bin` (`amp-acp`, `autohand`, `cortex-code`, `corust-agent`, `crow-cli`, `harn`, `kimchi`, `kiro`, `muse-code`, `opencode-v2`, `poolside`, `vtcode`).
+- **Zero-config managed agents**: Automatically wraps Devin, Antigravity, Kimi Code, and Pi under `agent-binaries`, plus 13 binary-only ACP Registry agents under `acp-bin` (`amp-acp`, `autohand`, `cortex-code`, `corust-agent`, `crow-cli`, `gitlab-duo`, `harn`, `kimchi`, `kiro`, `muse-code`, `opencode-v2`, `poolside`, `vtcode`).
   - macOS / Linux: Preserves the original binary via hard link and atomically installs a minimal shell/JS launcher.
-  - Windows: Installs a self-dispatching native `.exe` copy alongside a `.next-prompt-launcher.json` sidecar (with `shim_sha256` verification) to guard against in-place Lody repairs and support idempotent `uninstall`.
+  - Windows: Installs a self-dispatching native `.exe` copy alongside a `.next-prompt-launcher.json` sidecar (with two-phase `shim_sha256` / `pending_shim_sha256` verification) to guard against interrupted upgrades and in-place Lody repairs, while supporting idempotent `uninstall`.
   - Note: Managed launchers do not activate if you manually configured a custom runtime path in Lody Agent Config.
 - **`npx` / `uvx` / `local` Registry agents & Custom ACP**: Create a **Custom ACP** agent in Lody pointing to `runtime/launchers/np-acp` (`runtime\launchers\np-acp.cmd` on Windows):
   ```jsonc
@@ -130,7 +130,7 @@ Supports all providers on Paseo `>= 0.18.1`:
 
 ### 3. T3 Code (macOS Experimental)
 
-T3 Code integration is currently **macOS-only (experimental)**. `next-prompt install` materializes scripts into `$NEXT_PROMPT_HOME/runtime/t3-adapter/` and `$NEXT_PROMPT_HOME/runtime/bin/t3-np`, running a separate service (port `3783`, data directory `~/.t3-np`) that patches in memory at load time without modifying the `.app` bundle on disk:
+T3 Code integration is currently **macOS-only (experimental)**. `next-prompt install` materializes scripts into `$NEXT_PROMPT_HOME/runtime/t3-adapter/` and `$NEXT_PROMPT_HOME/runtime/bin/t3-np`, running a separate service (port `3783`, data directory `~/.t3-np`) that patches both unminified and minified T3 Code Nightly server bundles in memory at load time (with ESM syntax validation before applying) without modifying the `.app` bundle on disk:
 
 1. Create LaunchAgent `~/Library/LaunchAgents/local.next-prompt.t3.plist` (template in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#t3-code-launchagent-模板)) and load it with `launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/local.next-prompt.t3.plist`. Note: `t3-np` defaults `NP_T3_APP` to `/Applications/T3 Code (Nightly).app` and waits if that bundle is absent—if you use stable `/Applications/T3 Code.app` or another path, set `NP_T3_APP` in the LaunchAgent `EnvironmentVariables` (and in your shell before running `t3-np connect`).
 2. In `~/.t3-np/userdata/settings.json`, set `"promptSuggestionsEnabled": true` and configure `devin` / `antigravity` with resolved absolute paths (`<HOME>/.local/share/next-prompt/runtime/launchers/t3-devin` and `<HOME>/.local/share/next-prompt/runtime/launchers/t3/agy` under the default data directory, or substitute your custom `NEXT_PROMPT_HOME` absolute path).
@@ -144,7 +144,7 @@ T3 Code integration is currently **macOS-only (experimental)**. `next-prompt ins
 - `next-prompt install` supports `--only claude,codex,devin,agy,lody,paseo,t3,runtime` for selective install or uninstall:
   - Claude Code: `~/.claude/settings.json` (`Stop` + `UserPromptSubmit`)
   - Codex: `~/.codex/hooks.json` (`Stop` + `UserPromptSubmit`)
-  - Devin: `~/.config/devin/config.json` (`Stop` + `UserPromptSubmit`)
+  - Devin: `~/.config/devin/config.json` on Unix; `%APPDATA%\devin\config.json` on Windows (with legacy `~/.config/devin/config.json` fallback; `uninstall` cleans both) (`Stop` + `UserPromptSubmit`)
   - AGY: `~/.gemini/config/hooks.json` (`Stop` only)
   - Grok reuses Claude Code / Codex hook files; no separate install needed.
 - **Using suggestions (`next-prompt paste`)**:
@@ -189,15 +189,17 @@ Consequences of the default `claude=respect`:
 | `next-prompt setup` | Interactive or scripted provider, API key, and model setup (with live probe) |
 | `next-prompt install [--only ...]` | Materialize `runtime/` assets and install CLI hooks, Lody launchers, and Paseo plugin |
 | `next-prompt uninstall [--only ...]` | Remove managed assets, unregister hooks/Paseo, and restore wrapped Lody binaries |
-| `next-prompt status` | Show host integration status, redacted provider/model chain, event stats, and recent errors |
+| `next-prompt status` | Show host integration status, redacted provider/model chain, prompt-cache hit rates, event stats, and recent errors |
+| `next-prompt doctor [--days 7] [--probe]` | Diagnose hooks, Paseo/Lody/T3 health, delivery outcomes, and optionally probe the active model chain |
 | `next-prompt native [<source> <respect\|shadow\|override\|default>]` | Show or set how `next-prompt` coexists with native suggestions ([details](#native-suggestion-policy)) |
 | `next-prompt models [--provider <name>] [--all] [filter]` | List available models from the active endpoint or a specified provider |
 | `next-prompt model [id1,id2]` / `judge [id]` | Show or update primary/fallback models and the semantic judge model |
 | `next-prompt probe [id ...]` | Send a test prediction to target model(s) and report latency and output tokens |
 | `next-prompt last [--json]` / `paste` | Print or copy/paste the latest valid suggestion |
-| `next-prompt report [--days 7] [--show 15] [--judge]` | Report text hit rate, acceptance counts, and optional semantic judge scores |
-| `next-prompt replay --models a,b` | Replay historical turns across multiple models (`--run <name>` to view saved runs) |
-| `next-prompt off` / `on` | Immediately pause or resume all hooks and launchers (pass-through mode) |
+| `next-prompt report [--days 7] [--show 15] [--judge]` | Report text hit rate, prompt-cache hit rate, acceptance counts, exposure-bias notes, and optional semantic judge scores |
+| `next-prompt replay --models a,b [--scope all\|shadow]` | Replay historical turns across multiple models with cache stats (`--run <name>` views saved runs of any age) |
+| `next-prompt prune [--days 90] [--dry-run]` | Compact old `events.jsonl` entries while preserving recent history |
+| `next-prompt off` / `on` | Immediately pause or resume all hooks, launchers, and running ACP/Claude shims (pass-through mode) |
 | `next-prompt ignore <sid>` | Exclude a test session from style samples and report metrics |
 | `next-prompt seed [--days 30]` | Seed initial style samples from recent Claude Code transcripts |
 | `next-prompt version` | Print version |
@@ -206,7 +208,7 @@ Consequences of the default `claude=respect`:
 
 - **Suggestions stop mid-day**: Check whether the daily prediction cap `NEXT_PROMPT_DAILY_CAP` (default `400`) was reached; excess turns log `filter: "daily_cap"` and clear stale suggestions. Shadow predictions stop at half the cap (`filter: "shadow_cap"`).
 - **No suggestions for Claude Code CLI**: Claude's own suggestions are respected by default. Run `next-prompt native claude override` (or `shadow`) and `next-prompt install --only claude`.
-- **No ghost text in Lody**: Run `next-prompt status` to confirm entries show `launcher` and that no custom runtime path override is set in Lody Agent Config. For Custom ACP, check `events.jsonl` for `kind="adapter", state="active"` under the expected `source`.
+- **No ghost text in Lody**: Run `next-prompt status` and `next-prompt doctor` to confirm entries show `launcher` and that no custom runtime path override is set in Lody Agent Config. For Custom ACP, check `events.jsonl` for `kind="adapter", state="active"` under the expected `source`. Inter-agent messages dispatched by Lody (`[Lody] This message was sent by another agent...`) are skipped automatically (`inter_agent`).
 - **Windows PowerShell hook issues**: `next-prompt` strips leading UTF-8 BOMs from PowerShell pipes and quotes spaced paths with `& '...'`. Check `$NEXT_PROMPT_HOME/errors.log` for details.
 
 ---

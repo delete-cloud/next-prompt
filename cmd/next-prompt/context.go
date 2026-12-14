@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -277,7 +278,7 @@ func styleSamples(events []record, seed []string) []string {
 	return styleSamplesWithIgnored(events, seed, ignoredSessions(events))
 }
 
-func collectStyleSamples(events []record, seed []string, ignored map[string]bool, beforeTs float64) []string {
+func collectStyleSamples(events []record, seed []string, ignored map[string]bool, beforeTs float64, inclusive bool) []string {
 	var samples []string
 	seen := make(map[string]bool)
 	add := func(prompt string) {
@@ -288,8 +289,11 @@ func collectStyleSamples(events []record, seed []string, ignored map[string]bool
 	}
 	for i := len(events) - 1; i >= 0 && len(samples) < 25; i-- {
 		e := events[i]
-		if beforeTs > 0 && number(e["ts"], 0) >= beforeTs {
-			continue
+		if beforeTs > 0 {
+			ts := number(e["ts"], 0)
+			if inclusive && ts > beforeTs || !inclusive && ts >= beforeTs {
+				continue
+			}
 		}
 		if e["kind"] != "prompt" || ignored[str(e["sid"])] || isOrchestrated(object(e["host"])) ||
 			object(object(e["host"])["env"])["CLAUDE_CODE_ENTRYPOINT"] == "sdk-cli" {
@@ -307,7 +311,7 @@ func collectStyleSamples(events []record, seed []string, ignored map[string]bool
 }
 
 func styleSamplesWithIgnored(events []record, seed []string, ignored map[string]bool) []string {
-	return collectStyleSamples(events, seed, ignored, 0)
+	return collectStyleSamples(events, seed, ignored, 0, false)
 }
 
 func localDayStart(ts float64) float64 {
@@ -319,17 +323,21 @@ func localDayStart(ts float64) float64 {
 // stableStyleSamples freezes style_samples at the current local day's midnight whenever at least
 // 5 pre-day samples exist across the loaded events tail and style_seed.json; on brand-new installs
 // (or if the 4 MB tail contains fewer than 5 pre-day samples and no seed) it falls back to live
-// samples so style guidance is still available.
+// samples bounded to <= stopTS so overlapping future turns cannot leak into earlier predictions.
 func stableStyleSamples(events []record, seed []string, ignored map[string]bool, anchorTs float64) []string {
+	return stableStyleSamplesAt(events, seed, ignored, anchorTs, 0)
+}
+
+func stableStyleSamplesAt(events []record, seed []string, ignored map[string]bool, anchorTs, stopTS float64) []string {
 	if anchorTs > 0 {
 		dayStart := localDayStart(anchorTs)
 		if dayStart > 0 {
-			if frozen := collectStyleSamples(events, seed, ignored, dayStart); len(frozen) >= 5 {
+			if frozen := collectStyleSamples(events, seed, ignored, dayStart, false); len(frozen) >= 5 {
 				return frozen
 			}
 		}
 	}
-	return styleSamplesWithIgnored(events, seed, ignored)
+	return collectStyleSamples(events, seed, ignored, stopTS, true)
 }
 
 type prefixPin struct {
@@ -485,15 +493,79 @@ func buildContextPartsWithIgnored(stop record, transcript []string, events, mess
 	return buildContextPartsWithPin(stop, transcript, events, messages, seed, git, ignored, nil)
 }
 
-func sameTurnPrompt(a, b string) bool {
-	if a == b {
-		return a != ""
+func buildContextPartsWithPrior(stop record, prior []string, events, messages []record, seed []string, git string, ignored map[string]bool) contextParts {
+	return buildContextParts(stop, prior, nil, events, messages, seed, git, ignored, nil)
+}
+
+func normTurnPrompt(s string) string {
+	return strings.ReplaceAll(cleanPrompt(s), "\r\n", "\n")
+}
+
+// parseClipped splits a string produced by clip(raw, head, tail) into its retained head/tail
+// runes and original rune length. When the marker is absent, it returns the unclipped runes.
+func parseClipped(s string) (head, tail []rune, origLen int, clipped bool) {
+	const prefix = "\n…[+"
+	const suffix = " chars]…\n"
+	idx := strings.Index(s, prefix)
+	if idx >= 0 {
+		rest := s[idx+len(prefix):]
+		if end := strings.Index(rest, suffix); end > 0 {
+			if omitted, err := strconv.Atoi(rest[:end]); err == nil && omitted > 0 {
+				h := []rune(s[:idx])
+				t := []rune(rest[end+len(suffix):])
+				return h, t, len(h) + omitted + len(t), true
+			}
+		}
 	}
-	ca, cb := comparablePrompt(a), comparablePrompt(b)
+	r := []rune(s)
+	return r, r, len(r), false
+}
+
+func matchesClippedPrompt(a, b string) bool {
+	hA, tA, lenA, clippedA := parseClipped(a)
+	hB, tB, lenB, clippedB := parseClipped(b)
+	if (!clippedA && !clippedB) || lenA != lenB {
+		return false
+	}
+	minH := min(len(hA), len(hB))
+	minT := min(len(tA), len(tB))
+	if minH == 0 || minT == 0 || minH > 3000 || minT > 1000 {
+		return false
+	}
+	return string(hA[:minH]) == string(hB[:minH]) &&
+		string(tA[len(tA)-minT:]) == string(tB[len(tB)-minT:])
+}
+
+func sameTurnPrompt(a, b string) bool {
+	ca, cb := normTurnPrompt(a), normTurnPrompt(b)
 	if ca == "" || cb == "" {
 		return false
 	}
-	return runePrefix(ca, 60) == runePrefix(cb, 60)
+	if ca == cb {
+		return true
+	}
+	// Match full/3000-1000-clipped prompts against 3000/1000 or 500/300 clipped copies using
+	// exact original rune length and retained head/tail segments (including prompts > 4,020 runes).
+	return matchesClippedPrompt(ca, cb)
+}
+
+func transcriptIsSubslice(turns, fromTranscript []contextTurn) bool {
+	if len(fromTranscript) == 0 || len(fromTranscript) > len(turns) {
+		return false
+	}
+	for start := 0; start <= len(turns)-len(fromTranscript); start++ {
+		match := true
+		for i := range fromTranscript {
+			if !sameTurnPrompt(fromTranscript[i].prompt, turns[start+i].prompt) {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
 }
 
 func mergeTranscriptTurns(turns []contextTurn, transcript []string) []contextTurn {
@@ -503,34 +575,71 @@ func mergeTranscriptTurns(turns []contextTurn, transcript []string) []contextTur
 			fromTranscript = append(fromTranscript, contextTurn{prompt: p})
 		}
 	}
-	if len(fromTranscript) <= len(turns) {
+	if len(fromTranscript) == 0 {
 		return turns
 	}
-	if len(turns) > 0 {
-		matched := false
-		for ti, li := len(fromTranscript)-1, len(turns)-1; ti >= 0 && li >= 0; ti, li = ti-1, li-1 {
-			if !sameTurnPrompt(fromTranscript[ti].prompt, turns[li].prompt) {
+	if len(turns) == 0 {
+		return fromTranscript
+	}
+	// If the entire transcript slice is already present as a contiguous subslice of local turns
+	// (e.g. hook.go's sliding last-4 window on Turn 5+), keep local turns untouched so repeated
+	// short prompts cannot falsely overlap with turns[0].
+	if transcriptIsSubslice(turns, fromTranscript) {
+		return turns
+	}
+	// Find the longest suffix of fromTranscript matching a prefix of turns, and prepend the
+	// strictly earlier pre-session turns while preserving all local p:<ts> IDs and assistants.
+	maxOverlap := min(len(fromTranscript), len(turns))
+	for ov := maxOverlap; ov >= 1; ov-- {
+		match := true
+		for i := 0; i < ov; i++ {
+			if !sameTurnPrompt(fromTranscript[len(fromTranscript)-ov+i].prompt, turns[i].prompt) {
+				match = false
 				break
 			}
-			matched = true
-			if fromTranscript[ti].id == "" {
-				fromTranscript[ti].id = turns[li].id
-			}
-			if fromTranscript[ti].assistant == "" && turns[li].assistant != "" {
-				fromTranscript[ti].assistant = turns[li].assistant
-			}
 		}
-		if !matched && turns[len(turns)-1].prompt != "" {
-			fromTranscript = append(fromTranscript, turns[len(turns)-1])
+		if match {
+			prefixLen := len(fromTranscript) - ov
+			if prefixLen == 0 {
+				return turns
+			}
+			merged := make([]contextTurn, 0, prefixLen+len(turns))
+			merged = append(merged, fromTranscript[:prefixLen]...)
+			merged = append(merged, turns...)
+			return merged
 		}
 	}
-	return fromTranscript
+	// No overlap with turns[0]: on Turn 1 a lagged transcript may hold only prior turns before
+	// turns[0] is flushed; prepend them. On Turn 2+ leave local turns untouched.
+	if len(turns) == 1 {
+		merged := make([]contextTurn, 0, len(fromTranscript)+1)
+		merged = append(merged, fromTranscript...)
+		merged = append(merged, turns...)
+		return merged
+	}
+	return turns
 }
 
 func buildContextPartsWithPin(stop record, transcript []string, events, messages []record, seed []string, git string, ignored map[string]bool, pinOverride *prefixPin) contextParts {
+	return buildContextParts(stop, nil, transcript, events, messages, seed, git, ignored, pinOverride)
+}
+
+func buildContextParts(stop record, prior, transcript []string, events, messages []record, seed []string, git string, ignored map[string]bool, pinOverride *prefixPin) contextParts {
 	turns, lastPrompt := historyTurns(stop, events)
-	prompts := promptsFromTurns(turns)
-	if len(prompts) < 2 && len(transcript) > 0 {
+	if len(prior) > 0 {
+		var fromPrior []contextTurn
+		for _, raw := range prior {
+			if p := cleanPrompt(clip(raw, 3000, 1000)); p != "" {
+				fromPrior = append(fromPrior, contextTurn{prompt: p})
+			}
+		}
+		if len(fromPrior) > 0 {
+			merged := make([]contextTurn, 0, len(fromPrior)+len(turns))
+			merged = append(merged, fromPrior...)
+			merged = append(merged, turns...)
+			turns = merged
+		}
+	} else if len(promptsFromTurns(turns)) < 2 && len(transcript) > 0 {
 		turns = mergeTranscriptTurns(turns, transcript)
 	}
 	if len(messages) > 0 {
@@ -579,7 +688,7 @@ func buildContextPartsWithPin(stop record, transcript []string, events, messages
 	}
 
 	var cacheBlocks []string
-	if samples := stableStyleSamples(events, seed, ignored, styleDay); len(samples) > 0 {
+	if samples := stableStyleSamplesAt(events, seed, ignored, styleDay, stopTS); len(samples) > 0 {
 		cacheBlocks = append(cacheBlocks, "<style_samples note=\"this user's own past short messages, unrelated sessions\">\n"+
 			strings.Join(samples, "\n")+"\n</style_samples>")
 	}

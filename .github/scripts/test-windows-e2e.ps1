@@ -41,6 +41,10 @@ try {
     Remove-Item Env:NEXT_PROMPT_T3_STATE -ErrorAction SilentlyContinue
     Remove-Item Env:NEXT_PROMPT_BIN -ErrorAction SilentlyContinue
     Remove-Item Env:NEXT_PROMPT_REPO -ErrorAction SilentlyContinue
+    Remove-Item Env:NEXT_PROMPT_LODY_RUNTIMES -ErrorAction SilentlyContinue
+    Remove-Item Env:NEXT_PROMPT_LODY_ACP_BIN -ErrorAction SilentlyContinue
+    Remove-Item Env:NP_SHADOW_LODY_RUNTIMES -ErrorAction SilentlyContinue
+    Remove-Item Env:NP_SHADOW_LODY_ACP_BIN -ErrorAction SilentlyContinue
 
     # 1. Default install from a path containing spaces skips fresh Claude hooks (native=respect)
     #    and installs Codex hooks with PowerShell quoting; execute the generated hook command.
@@ -120,7 +124,13 @@ try {
         throw "claude hook should not record events under native=respect: $ev"
     }
 
-    # 4. Uninstall removes managed runtime assets & registrations while preserving user data.
+    # 4. Uninstall removes managed runtime assets & registrations (including legacy Devin hook
+    #    under ~/.config/devin/config.json alongside %APPDATA%\devin\config.json) while preserving user data.
+    $legacyDevinDir = Join-Path $homeDir '.config\devin'
+    $legacyDevinConfig = Join-Path $legacyDevinDir 'config.json'
+    New-Item -ItemType Directory -Force -Path $legacyDevinDir | Out-Null
+    Copy-Item $devinConfig $legacyDevinConfig
+
     & $npPlain uninstall
     if ($LASTEXITCODE -ne 0) { throw "uninstall failed ($LASTEXITCODE)" }
     if (Test-Path (Join-Path $dataDir 'runtime')) {
@@ -139,7 +149,8 @@ try {
     foreach ($hookFile in @(
         (Join-Path $homeDir '.codex\hooks.json'),
         (Join-Path $homeDir '.claude\settings.json'),
-        $devinConfig
+        $devinConfig,
+        $legacyDevinConfig
     )) {
         $rawHook = Get-Content $hookFile -Raw
         if ($rawHook -match 'next-prompt') {

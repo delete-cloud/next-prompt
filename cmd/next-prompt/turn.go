@@ -286,6 +286,11 @@ func movedOn(events []record, stop record) bool {
 // writing anything further.
 func (a app) suggest(ctx context.Context, stop record, cfg configuration, transcript []string, messages []record,
 	mode deliveryMode, deliver deliverMessage, shouldAbort func() bool) error {
+	return a.suggestWithPrior(ctx, stop, cfg, nil, transcript, messages, mode, deliver, shouldAbort)
+}
+
+func (a app) suggestWithPrior(ctx context.Context, stop record, cfg configuration, prior, transcript []string, messages []record,
+	mode deliveryMode, deliver deliverMessage, shouldAbort func() bool) error {
 	aborted := func() bool { return shouldAbort != nil && shouldAbort() }
 	if aborted() {
 		return errPolicySuppressed
@@ -375,7 +380,7 @@ func (a app) suggest(ctx context.Context, stop record, cfg configuration, transc
 		return errPolicySuppressed
 	}
 
-	ctxParts := buildContextPartsWithIgnored(stop, transcript, events, messages, a.styleSeed(), gitState(ctx, str(stop["cwd"])), ignored)
+	ctxParts := buildContextParts(stop, prior, transcript, events, messages, a.styleSeed(), gitState(ctx, str(stop["cwd"])), ignored, nil)
 	rec := predictWithCacheAbort(ctx, ctxParts, sessionCacheKey(sid), assistant, models, cfg, 15*time.Second, 1, aborted)
 	if aborted() || str(rec["filter"]) == "policy_suppressed" {
 		return errPolicySuppressed

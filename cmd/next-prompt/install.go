@@ -153,13 +153,43 @@ func devinHookPath(home, goos, appData string) string {
 	return legacy
 }
 
-func (a app) hostHooks() []hostHook {
-	return []hostHook{
+func devinHookPaths(home, goos, appData string) []string {
+	primary := devinHookPath(home, goos, appData)
+	paths := []string{primary}
+	if goos == "windows" {
+		if appData = strings.TrimSpace(appData); appData != "" {
+			legacy := filepath.Join(home, ".config", "devin", "config.json")
+			winPath := filepath.Join(appData, "devin", "config.json")
+			for _, candidate := range []string{winPath, legacy} {
+				if !samePath(primary, candidate) {
+					paths = append(paths, candidate)
+				}
+			}
+		}
+	}
+	return paths
+}
+
+func (a app) hostHooksFor(goos, appData string, remove bool) []hostHook {
+	hooks := []hostHook{
 		{"claude", filepath.Join(a.home, ".claude", "settings.json")},
 		{"codex", filepath.Join(a.home, ".codex", "hooks.json")},
-		{"devin", devinHookPath(a.home, runtime.GOOS, a.windowsAppData())},
-		{"agy", filepath.Join(a.home, ".gemini", "config", "hooks.json")},
 	}
+	devinPaths := devinHookPaths(a.home, goos, appData)
+	hooks = append(hooks, hostHook{"devin", devinPaths[0]})
+	if remove {
+		for _, extra := range devinPaths[1:] {
+			if exists(extra) {
+				hooks = append(hooks, hostHook{"devin", extra})
+			}
+		}
+	}
+	hooks = append(hooks, hostHook{"agy", filepath.Join(a.home, ".gemini", "config", "hooks.json")})
+	return hooks
+}
+
+func (a app) hostHooks() []hostHook {
+	return a.hostHooksFor(runtime.GOOS, a.windowsAppData(), false)
 }
 
 var shellWord = regexp.MustCompile(`^[A-Za-z0-9_./-]+$`)
@@ -675,7 +705,7 @@ func hasOwnedHook(path string) bool {
 func (a app) installHostHooks(wanted []string, exe, backup string, remove bool) error {
 	cfg, _ := a.loadConfigSilent()
 	var targets, claude []hostHook
-	for _, target := range a.hostHooks() {
+	for _, target := range a.hostHooksFor(runtime.GOOS, a.windowsAppData(), remove) {
 		if len(wanted) != 0 && !includes(wanted, target.source) {
 			continue
 		}

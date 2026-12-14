@@ -51,11 +51,15 @@ func (a app) doctor(days float64, runProbe bool) (int, error) {
 		case strings.HasPrefix(paseo.label, "disabled"):
 			warnings = append(warnings, fmt.Sprintf("paseo plugin %s (%s)", paseo.label, paseo.display))
 		case paseo.label == "configured":
-			legacyPath, err := a.paseoLegacyPluginPath()
+			legacyPath, managed, err := a.paseoLegacyPluginPath()
 			if err != nil {
 				hardErrors = append(hardErrors, fmt.Sprintf("paseo config invalid: %v", err))
 			} else if legacyPath != "" {
-				warnings = append(warnings, fmt.Sprintf("paseo plugin points to legacy path %s instead of managed %s (run 'next-prompt install --only paseo')", legacyPath, a.paseoManagedPluginPath()))
+				if managed {
+					warnings = append(warnings, fmt.Sprintf("paseo plugin points to legacy path %s instead of managed %s (run 'next-prompt install --only paseo')", legacyPath, a.paseoManagedPluginPath()))
+				} else {
+					warnings = append(warnings, fmt.Sprintf("paseo plugin points to unmanaged path %s instead of managed %s (update %s manually if you want to migrate)", legacyPath, a.paseoManagedPluginPath(), a.paseoConfigPath()))
+				}
 			}
 		}
 	}
@@ -241,27 +245,28 @@ func (a app) claudeHookCompat(seen map[string]bool) bool {
 }
 
 // paseoLegacyPluginPath returns the configured directory path when ~/.paseo/config.json points
-// plugins.next-prompt at an existing directory outside <data>/runtime/paseo-plugin.
-func (a app) paseoLegacyPluginPath() (string, error) {
+// plugins.next-prompt at an existing directory outside <data>/runtime/paseo-plugin, along with
+// whether the entry is owned by next-prompt (and safe to migrate via 'install --only paseo').
+func (a app) paseoLegacyPluginPath() (string, bool, error) {
 	paseoPath := a.paseoConfigPath()
 	data, err := os.ReadFile(paseoPath)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	_, plugins, err := decodePaseoConfig(paseoPath, data)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	entry := object(plugins["next-prompt"])
 	if entry == nil || str(entry["source"]) != "directory" {
-		return "", nil
+		return "", false, nil
 	}
 	pluginDir := str(entry["path"])
 	if pluginDir == "" || !exists(pluginDir) {
-		return "", nil
+		return "", false, nil
 	}
 	if sameResolvedPath(pluginDir, a.paseoManagedPluginPath()) {
-		return "", nil
+		return "", false, nil
 	}
-	return pluginDir, nil
+	return pluginDir, a.isOwnedPaseoEntry(entry), nil
 }

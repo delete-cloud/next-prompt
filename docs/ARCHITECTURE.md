@@ -40,7 +40,7 @@
 
 ## 3. 统一 LLM 客户端与 `next-prompt setup`
 
-- **多协议直连（`internal/llm/`）**：支持 4 种协议（`chat`、`messages`、`responses`、`gemini`）与 10 个 provider 标识（`magpie`、`custom`、`openai`、`anthropic`、`deepseek`、`openrouter`、`google`、`moonshot`、`zai`、`ollama`）。模型 ID 采用 `<provider>:<model>[:nothink]` 格式；同时向后兼容遗留裸模型名（依赖 `NEXT_PROMPT_BASE_URL` + `NEXT_PROMPT_TOKEN`）。
+- **多协议直连与连接池（`internal/llm/`）**：支持 4 种协议（`chat`、`messages`、`responses`、`gemini`）与 10 个 provider 标识（`magpie`、`custom`、`openai`、`anthropic`、`deepseek`、`openrouter`、`google`、`moonshot`、`zai`、`ollama`）。按 `ConnectTimeout` 复用持久化 `http.Transport` 连接池以保持 TCP/TLS keep-alive，并严格拦截 HTTP 200 错误载荷及空响应包（确保探测不假成功且 fallback 正常触发）。模型 ID 采用 `<provider>:<model>[:nothink]` 格式；同时向后兼容遗留裸模型名（依赖 `NEXT_PROMPT_BASE_URL` + `NEXT_PROMPT_TOKEN`）。
 - **持久化配置（`config.json`）**：
   - `custom` 配置沿用 `config.json["custom"]`（`base_url`、`api_key`、`protocol`、`dual_auth`）。
   - 其他内置 provider 的持久化覆盖存于 `config.json["providers"][name]`，使 Lody / Paseo 等 GUI 宿主无需依赖登录 shell 环境变量即可调用模型；解码时按目标 provider 隔离读取，避免无关坏字段影响当前 provider。
@@ -59,7 +59,7 @@
 按前缀稳定度从静到动分两段拼装，以最大化 LLM KV Cache 命中率：
 - **稳定前缀（`CacheBlocks` / `CachePrefix`；Anthropic `messages` 协议下按块独立发送并在末块附加 `cache_control: {"type": "ephemeral"}`，利用 20-block lookback 实现增量命中）**：
   - `<style_samples>`：最多 25 条去重短消息（不足时由 `style_seed.json` 补齐）；在存在至少 5 条当日零点前的样本时按本地自然日冻结，使同一天内跨会话共享全局前缀；处于热锚点跑道内的活跃会话通过 `prefix_style_day` 跨午夜延续同一份快照，避免深夜打穿 KV 缓存。
-  - `<turn>`：统一格式的会话轮次列表（**含本轮刚结束的对话**；`USER` 经 `cleanPrompt` 剥离宿主标签后头尾截断 300/200，`AGENT` 头尾截断 200/1000），使第 `t` 轮落缓存后在第 `t+1` 轮直接 100% 命中。每次有效预测把首块 `<turn>` 的内容哈希记入 `events.jsonl` 的 `prefix_anchor`，后续轮次钉住同一首块单调追加至最多 16 轮（免疫 4 MB `eventTail` 头部截断）；冷启动、超出 16 轮或同会话空闲超过 45 分钟（上游 KV 已冷）时重置为最近 4 轮，开启新一轮长跑道。
+  - `<turn>`：统一格式的会话轮次列表（**含本轮刚结束的对话**；`USER` 经 `cleanPrompt` 剥离宿主标签后头尾截断 300/200，`AGENT` 头尾截断 200/1000），使第 `t` 轮落缓存后在第 `t+1` 轮直接 100% 命中。每次有效预测把首块 `<turn>` 的回合身份与渲染哈希记入 `events.jsonl` 的 `prefix_anchor`，后续轮次钉住同一首块单调追加至最多 16 轮（免疫 4 MB `eventTail` 头部截断及重复回合内容误锚定）；`claude-np` 对恢复会话按会话缓存一次初始 transcript 前缀，避免 Turn 2+ 重复扫盘或丢锚。冷启动、超出 16 轮或同会话空闲超过 45 分钟（上游 KV 已冷）时重置为最近 4 轮，开启新一轮长跑道。
 - **动态尾段（`Dynamic`）**：
   - `<git_status>`：回合 `cwd` 下的 `git status --short --branch`（最多 25 行，3 秒超时）。
   - 末尾单行输出约束 `Reply with <next>…</next> only.`。
@@ -68,15 +68,15 @@
 ### 4.2 输出清洗与过滤（`filter.go` + `wait.go`）
 
 提取最后一个 `<next>...</next>` 内容并剥离成对引号后，依次检查以下过滤规则（命中即抑制展示并记录 `filter`）：
-- `empty` / `truncated` / `no_model` / `daily_cap`
+- `empty` / `truncated` / `no_model` / `daily_cap` / `shadow_cap` / `inter_agent`（Lody agent 间派发消息自动跳过，不调用模型）
 - `none`（模型显式回复 `NONE` / `nothing` / `no suggestion` / `stay silent` 等）
 - `meta`（整条被括号包裹）
-- `formatting`（含换行、`**` 或以 `#` / `- ` / `* ` 开头）
+- `formatting`（含换行、`**` 或以 `# ` / `## ` Markdown 标题、`- ` / `* ` 列表开头；`#123` 等 issue 引用放行）
 - `label`（带 `suggestion:` / `next:` 等前缀）
 - `error_text`（含 `api error` / `prompt is too long` / `request timed out` 等）
 - `too_long`（超过 100 字符或 `words*5 + cjk*2 > 60`）
-- `too_few_words`（无 CJK 字符、少于 2 个英文词、非 `/` 命令且不在 `allowedSingle` 白名单）
-- `multi_sentence` / `question` / `evaluative` / `agent_voice`
+- `too_few_words`（无 CJK 字符、少于 2 个英文词、非 `/` 命令、不在 `allowedSingle` 白名单，且非助手明确给出选项后的单字母/数字回复）
+- `multi_sentence` / `question`（放行带问号的试探性猜测与委婉指令） / `evaluative` / `agent_voice`（精确区分助手汇报口吻与用户状态陈述）
 - `empty_wait`（纯等待话术，除非助手最后在发问）
 - `self_action`（用户宣告自己去做的动作，除非助手最后在发问）
 
@@ -88,9 +88,9 @@
 
 1. **采纳回执（`taken` / `accepted`）**：统计 `kind="accepted"`（目前由 Paseo 与 `next-prompt paste` 上报）及其实际发出后命中情况。
 2. **文本匹配与语义裁判（覆盖全部宿主）**：
-   - 文本匹配（`report.go`）：NFKC 归一化去标点空白后计算 `exact` / `near`（`SequenceMatcher` 比率 `>= 0.7` 或子串规则）/ `miss`，输出 `precision`、覆盖率、`filt-hit` 与 `late`。
+   - 文本匹配（`report.go`）：NFKC 归一化去标点空白后计算 `exact` / `near`（`SequenceMatcher` 比率 `>= 0.7` 或子串规则）/ `miss`，输出 `precision`、覆盖率、`filt-hit`、`late` 与 prompt-cache 命中率；模型对比按 `(primary, alternative)` 成对分桶，并在主模型可见、备选模型隐藏时标注 `exposure bias`。
    - 语义裁判（`--judge`，标准 `v2`）：调用裁判模型判定 `SAME` / `PARTIAL` / `DIFFERENT`，结果按模型与版本缓存。
-   - 模型回放（`replay --models a,b`）：按历史回合上下文离线重跑指定模型并可配合 `--judge` 对比。
+   - 模型回放（`replay --models a,b [--scope all|shadow]`）：按历史回合上下文离线重跑指定模型、输出 prompt-cache 对比并可配合 `--judge`；`replay --run <name>` 默认不加隐式 30 天截断，可随时查看历史回放。
 
 ---
 
@@ -114,14 +114,14 @@
 
 ### 7.2 Go ACP 代理与 Claude Code Shim（`acp_*.go`、`claude_*.go`）
 
-- **ACP 代理（`next-prompt acp-shim` / `next-prompt np-acp`）**：挟持 `stdin`/`stdout` JSON-RPC 2.0 流；在 `initialize` 协商 `_meta.lody.promptSuggestions: {version: 1}`；按 `session/prompt` 与 `session/update` 跟踪回合（跳过 `subagent` 元数据、遇 `tool_call` 重置片段）；回合结束后异步预测并注入 `_lody/session/prompt_suggestion` 通知。非 ACP 调用（`--version`、`--help`、`--login` 等）、暂停态或嵌套 `NEXT_PROMPT_SHIM=1` 时直接透传。
-- **Claude Code Shim（`next-prompt claude-shim`）**：按 `LODY_DATA_DIR/agent-binaries/claude-code/<ver>/<platform>/metadata.json`（及 `NEXT_PROMPT_CLAUDE_REAL` / `~/.local/bin` 回退）定位真实 `claude(.exe)`；非 `--output-format stream-json` 直接透传；流式模式下拦截 `user`/`assistant`/`result`/`prompt_suggestion`，默认以自建预测替换原生建议并将原生建议记为 `prediction_alt`（可通过 `claude_suggestion: "native"` 切回展示原生）。
+- **ACP 代理（`next-prompt acp-shim` / `next-prompt np-acp`）**：挟持 `stdin`/`stdout` JSON-RPC 2.0 流；在 `initialize` 独立识别 agent 原生 `_meta.lody.promptSuggestions` 能力并按 `native_suggestions` 策略决定 `respect` / `shadow` / `override`；按 `session/prompt` 与 `session/update` 跟踪回合（跳过 `subagent` 元数据、遇 `tool_call` 重置片段、对 `>2 MB` 超大帧做免载荷分配的结构扫描与状态清理）；回合结束后异步预测并注入 `_lody/session/prompt_suggestion` 通知。非 ACP 调用（`--version`、`--help`、`--login` 等）、嵌套 `NEXT_PROMPT_SHIM=1` 或启动时暂停直接透传，且运行中执行 `next-prompt off` 会立即暂停并取消在途预测。
+- **Claude Code Shim（`next-prompt claude-shim`）**：按 `LODY_DATA_DIR/agent-binaries/claude-code/<ver>/<platform>/metadata.json`（及 `NEXT_PROMPT_CLAUDE_REAL` / `~/.local/bin` 回退）定位真实 `claude(.exe)`；非 `--output-format stream-json` 直接透传；流式模式下拦截 `user`/`assistant`/`result`/`prompt_suggestion`，遵守 `native_suggestions` 策略（`claude-np` 作为显式 opt-in 默认 `override` 并把原生建议记为 `prediction_alt`；`next-prompt native claude shadow` 保留原生建议仅后台对照，`respect` 或 `next-prompt off` 立即切回纯透传）。
 
 ### 7.3 Lody 托管 Launcher（`lody_install.go`、`lody_launcher.go`）
 
-- 扫描 `agent-binaries/{devin,antigravity,kimi-code,pi}` 与 `acp-bin`（12 个 binary-only Registry agent，带 `.lody-complete`）。
+- 扫描 `agent-binaries/{devin,antigravity,kimi-code,pi}` 与 `acp-bin`（13 个 binary-only Registry agent，含 `gitlab-duo`，带 `.lody-complete`）。
 - **Unix**：原生二进制写 POSIX shell launcher，JS 入口（`.js`/`.mjs`/`.cjs`）写 Node ESM/CJS launcher，原件硬链接保存为 `.next-prompt-orig`。
-- **Windows**：对 `.exe` 入口复制当前 `next-prompt.exe` 到目标位置，旁边写 `<target>.next-prompt-launcher.json` sidecar（含 `source`、`real`、`always`、`shim_sha256`）。`main()` 启动时先检查自身同路径 sidecar，命中即自派发进入 `acp-shim`。若 Lody 原地修复覆盖了 `.exe`，`shim_sha256` 不匹配会被识别并安全保护新原件，不误覆盖；`uninstall` 幂等还原。
+- **Windows**：对 `.exe` 入口复制当前 `next-prompt.exe` 到目标位置，旁边写 `<target>.next-prompt-launcher.json` sidecar（含 `source`、`real`、`always`、`shim_sha256` 及升级期两阶段 `pending_shim_sha256`）。`main()` 启动时先检查自身同路径 sidecar，命中即自派发进入 `acp-shim`。若升级中断或 Lody 原地修复覆盖了 `.exe`，sidecar 校验可区分合法升级与真实原件覆盖并安全保留 `.next-prompt-orig`；`uninstall` 幂等还原（Devin CLI hook 卸载同时清理 `%APPDATA%\devin\config.json` 与遗留 `~/.config/devin/config.json`）。
 
 ### 7.4 Paseo 插件（`paseo_install.go` + `paseo-plugin/`）
 
@@ -131,7 +131,7 @@
 ### 7.5 T3 Code 加载时补丁（macOS Experimental，`t3-adapter/` + `bin/t3-np`）
 
 - 使用已安装 T3 Code 的 Electron 运行时，以 `ELECTRON_RUN_AS_NODE=1` 和 `--import file://<percent-encoded-hook.mjs>` 启动独立服务端（端口 `3783`，`T3CODE_HOME=~/.t3-np`）。
-- `t3-adapter/hook.mjs` 通过 Node `module.registerHooks` 在内存中应用 `patch.mjs`，不改动磁盘上的 `.app` 包；任意匹配点不唯一时安全跳过并记录状态到 `$NEXT_PROMPT_HOME/t3/hook.log`。
+- `t3-adapter/hook.mjs` 通过 Node `module.registerHooks` 在内存中应用 `patch.mjs`（同时支持未压缩及压缩版 rolldown T3 Code Nightly bundle，并在生效前通过 `node --input-type=module --check` 校验 ESM 语法），不改动磁盘上的 `.app` 包；任意匹配点不唯一或语法校验未通过时安全跳过并记录状态到 `$NEXT_PROMPT_HOME/t3/hook.log`。
 
 #### T3 Code LaunchAgent 模板
 

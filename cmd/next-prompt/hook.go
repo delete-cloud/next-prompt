@@ -129,7 +129,12 @@ func blockText(blocks []any, skipToolResult bool) string {
 	return strings.Join(lines, "\n")
 }
 
-func transcriptHistory(path, source string) (prompts []string, assistant string, err error) {
+type transcriptPrompt struct {
+	uuid string
+	text string
+}
+
+func transcriptEntries(path, source string) (entries []transcriptPrompt, assistant string, err error) {
 	if path == "" || !includes([]string{"agy", "claude"}, source) {
 		return nil, "", nil
 	}
@@ -152,7 +157,7 @@ func transcriptHistory(path, source string) (prompts []string, assistant string,
 				continue
 			}
 			if row["type"] == "USER_INPUT" {
-				prompts = append(prompts, text)
+				entries = append(entries, transcriptPrompt{text: text})
 			} else if row["source"] == "MODEL" && row["type"] == "PLANNER_RESPONSE" {
 				assistant = text
 			}
@@ -169,13 +174,25 @@ func transcriptHistory(path, source string) (prompts []string, assistant string,
 				text = blockText(list(content), true)
 			}
 			if trim(text) != "" {
-				prompts = append(prompts, text)
+				entries = append(entries, transcriptPrompt{uuid: str(row["uuid"]), text: text})
 			}
 		case "assistant":
 			if text := blockText(list(content), false); trim(text) != "" {
 				assistant = text
 			}
 		}
+	}
+	return entries, assistant, nil
+}
+
+func transcriptHistory(path, source string) (prompts []string, assistant string, err error) {
+	entries, assistant, err := transcriptEntries(path, source)
+	if err != nil || len(entries) == 0 {
+		return nil, assistant, err
+	}
+	prompts = make([]string, len(entries))
+	for i, e := range entries {
+		prompts[i] = e.text
 	}
 	return prompts, assistant, nil
 }
