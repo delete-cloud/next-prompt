@@ -2,12 +2,7 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
-	"fmt"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -16,206 +11,6 @@ import (
 	"testing"
 	"time"
 )
-
-func captureStdout(t *testing.T, fn func() error) (string, error) {
-	t.Helper()
-	orig := os.Stdout
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	os.Stdout = w
-	defer func() { os.Stdout = orig }()
-	runErr := fn()
-	_ = w.Close()
-	data, readErr := io.ReadAll(r)
-	_ = r.Close()
-	if readErr != nil {
-		t.Fatal(readErr)
-	}
-	return string(data), runErr
-}
-
-// stubAncestry swaps package-level processAncestry; tests using it must stay sequential (no t.Parallel).
-func stubAncestry(t *testing.T, chain []string) {
-	t.Helper()
-	orig := processAncestry
-	processAncestry = func() []string {
-		out := make([]string, len(chain))
-		copy(out, chain)
-		return out
-	}
-	t.Cleanup(func() { processAncestry = orig })
-}
-
-func TestReportHandedShadowTakenAndNoneRate(t *testing.T) {
-	isolateAmbientEnv(t)
-	a := app{home: t.TempDir(), data: t.TempDir()}
-	if err := a.ensureDirs(); err != nil {
-		t.Fatal(err)
-	}
-	now := timestamp(time.Now())
-	lodyHost := record{"host": "lody", "chain": []any{"claude", "Lody Helper"}}
-	paseoHost := record{"host": "paseo", "chain": []any{"codex", "paseo"}}
-
-	events := []record{
-		// 1. Live channel delivered=true, exact hit.
-		{"v": 1, "kind": "stop", "ts": now - 90, "stop_id": "s1", "sid": "c1", "source": "claude", "host": lodyHost, "assistant": "done"},
-		{"v": 1, "kind": "prediction", "ts": now - 89, "stop_id": "s1", "sid": "c1", "source": "claude", "text": "继续", "filter": nil, "delivered": true, "ms": float64(120)},
-		{"v": 1, "kind": "prompt", "ts": now - 88, "sid": "c1", "source": "claude", "host": lodyHost, "prompt": "继续"},
-
-		// 2. Live channel delivered=true, miss.
-		{"v": 1, "kind": "stop", "ts": now - 80, "stop_id": "s2", "sid": "c1", "source": "claude", "host": lodyHost, "assistant": "done"},
-		{"v": 1, "kind": "prediction", "ts": now - 79, "stop_id": "s2", "sid": "c1", "source": "claude", "text": "提交代码", "filter": nil, "delivered": true, "ms": float64(140)},
-		{"v": 1, "kind": "prompt", "ts": now - 78, "sid": "c1", "source": "claude", "host": lodyHost, "prompt": "先跑测试"},
-
-		// 3. Hook-only with notified=true (delivered absent), exact hit -> counts as handed, NOT live channel.
-		{"v": 1, "kind": "stop", "ts": now - 70, "stop_id": "s3", "sid": "c2", "source": "claude", "host": lodyHost, "assistant": "done"},
-		{"v": 1, "kind": "prediction", "ts": now - 69, "stop_id": "s3", "sid": "c2", "source": "claude", "text": "发版吧", "filter": nil, "notified": true, "ms": float64(110)},
-		{"v": 1, "kind": "prompt", "ts": now - 68, "sid": "c2", "source": "claude", "host": lodyHost, "prompt": "发版吧"},
-
-		// 4. Hook-only shadow (delivered absent, not notified), exact hit + taken via paste.
-		// Must stay in shadow (NOT folded into handed precision) while still counting taken/sent.
-		{"v": 1, "kind": "stop", "ts": now - 60, "stop_id": "s4", "sid": "c3", "source": "claude", "host": lodyHost, "assistant": "done"},
-		{"v": 1, "kind": "prediction", "ts": now - 59, "stop_id": "s4", "sid": "c3", "source": "claude", "text": "跑一下单测", "filter": nil, "ms": float64(100)},
-		{"v": 1, "kind": "accepted", "ts": now - 58.5, "stop_id": "s4", "source": "claude", "via": "paste"},
-		{"v": 1, "kind": "prompt", "ts": now - 58, "sid": "c3", "source": "claude", "host": lodyHost, "prompt": "跑一下单测"},
-
-		// 5. Live channel present but delivered=false (e.g. showNative=true / !s.active), miss -> shadow in report, undelivered in status.
-		{"v": 1, "kind": "stop", "ts": now - 50, "stop_id": "s5", "sid": "c4", "source": "codex", "host": paseoHost, "assistant": "done"},
-		{"v": 1, "kind": "prediction", "ts": now - 49, "stop_id": "s5", "sid": "c4", "source": "codex", "text": "合并 PR", "filter": nil, "delivered": false, "ms": float64(130)},
-		{"v": 1, "kind": "prompt", "ts": now - 48, "sid": "c4", "source": "codex", "host": paseoHost, "prompt": "先看下 diff"},
-
-		// 6. Live channel NONE outcome (delivered=false written by turn.go:280).
-		{"v": 1, "kind": "stop", "ts": now - 40, "stop_id": "s6", "sid": "c4", "source": "codex", "host": paseoHost, "assistant": "explained"},
-		{"v": 1, "kind": "prediction", "ts": now - 39, "stop_id": "s6", "sid": "c4", "source": "codex", "text": "NONE", "filter": "none", "delivered": false, "ms": float64(90)},
-		{"v": 1, "kind": "prompt", "ts": now - 38, "sid": "c4", "source": "codex", "host": paseoHost, "prompt": "换个方案"},
-
-		// 7. Hook-only NONE outcome (delivered absent) -> counts in all attempts, NOT live channel.
-		{"v": 1, "kind": "stop", "ts": now - 30, "stop_id": "s7", "sid": "c3", "source": "claude", "host": lodyHost, "assistant": "explained"},
-		{"v": 1, "kind": "prediction", "ts": now - 29, "stop_id": "s7", "sid": "c3", "source": "claude", "text": "NONE", "filter": "none", "ms": float64(80)},
-		{"v": 1, "kind": "prompt", "ts": now - 28, "sid": "c3", "source": "claude", "host": lodyHost, "prompt": "再看看日志"},
-
-		// 8. Non-model filter (daily_cap) and api_error must be excluded from none-rate attempts.
-		{"v": 1, "kind": "stop", "ts": now - 20, "stop_id": "s8", "sid": "c3", "source": "claude", "host": lodyHost, "assistant": "done"},
-		{"v": 1, "kind": "prediction", "ts": now - 19, "stop_id": "s8", "sid": "c3", "source": "claude", "text": nil, "filter": "daily_cap"},
-		{"v": 1, "kind": "prompt", "ts": now - 18, "sid": "c3", "source": "claude", "host": lodyHost, "prompt": "继续"},
-		{"v": 1, "kind": "stop", "ts": now - 10, "stop_id": "s9", "sid": "c4", "source": "codex", "host": paseoHost, "assistant": "done"},
-		{"v": 1, "kind": "prediction", "ts": now - 9, "stop_id": "s9", "sid": "c4", "source": "codex", "text": nil, "filter": "api_error", "delivered": false},
-		{"v": 1, "kind": "prompt", "ts": now - 8, "sid": "c4", "source": "codex", "host": paseoHost, "prompt": "重试"},
-	}
-	if err := a.append(events...); err != nil {
-		t.Fatal(err)
-	}
-
-	reportOut, err := captureStdout(t, func() error { return a.report(1, 10, false, false) })
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Expected handed: s1(hit), s2(miss), s3(notified hit) => 2/3 = 67% precision, 2/9 = 22% of typed.
-	// Expected shadow: s4(hit, paste taken), s5(undelivered miss) => 1/2 = 50% match.
-	// Expected none rate: live channel has s1,s2,s5,s6 => 1/4 = 25.0%; all model attempts s1..s7 => 2/7 = 28.6%.
-	for _, want := range []string{
-		"handed shadow",
-		"handed text match: 2/3 handed = 67% precision, 2/9 typed = 22% of typed follow-ups",
-		"shadow text match: 1/2 shadow = 50% match (not handed to host UI)",
-		"none rate: 1/4 = 25.0% (live channel), 2/7 = 28.6% (all model attempts)",
-		"taken into the input box: 1, of which 1 were then sent as suggested or nearly",
-		"[shadow]",
-		"[undelivered]",
-	} {
-		if !strings.Contains(strings.Join(strings.Fields(reportOut), " "), strings.Join(strings.Fields(want), " ")) {
-			t.Errorf("report missing %q\nfull output:\n%s", want, reportOut)
-		}
-	}
-
-	statusOut, err := captureStdout(t, func() error { return a.status() })
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Status 3-way: handed=3 (s1,s2,s3), shadow=1 (s4), undelivered=1 (s5).
-	for _, want := range []string{"handed=3", "shadow=1", "undelivered=1"} {
-		if !strings.Contains(statusOut, want) {
-			t.Errorf("status missing %q\nfull output:\n%s", want, statusOut)
-		}
-	}
-	if strings.Contains(statusOut, "shown=") {
-		t.Errorf("status still used ambiguous shown= outcome:\n%s", statusOut)
-	}
-}
-
-func TestNotificationRecordsNotifiedOnHookPath(t *testing.T) {
-	isolateAmbientEnv(t)
-	if runtime.GOOS == "windows" {
-		t.Skip("desktop notification is a no-op on Windows")
-	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"model":"stub","choices":[{"message":{"content":"<next>继续跑测试</next>"}}]}`)
-	}))
-	defer server.Close()
-	t.Setenv("MAGPIE_BASE_URL", server.URL)
-	t.Setenv("MAGPIE_API_KEY", "fixture")
-	t.Setenv("NEXT_PROMPT_MODEL", "magpie:stub")
-
-	binName := "notify-send"
-	if runtime.GOOS == "darwin" {
-		binName = "terminal-notifier"
-	}
-
-	for _, tc := range []struct {
-		name      string
-		exitCode  int
-		wantNotif bool
-	}{
-		{"success", 0, true},
-		{"failure", 1, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			binDir := t.TempDir()
-			script := fmt.Sprintf("#!/bin/sh\nexit %d\n", tc.exitCode)
-			if err := os.WriteFile(filepath.Join(binDir, binName), []byte(script), 0700); err != nil {
-				t.Fatal(err)
-			}
-			t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-
-			a := app{home: t.TempDir(), data: t.TempDir()}
-			if err := a.ensureDirs(); err != nil {
-				t.Fatal(err)
-			}
-			if err := a.toggle("notify", true); err != nil {
-				t.Fatal(err)
-			}
-			stop := record{"v": 1, "kind": "stop", "source": "claude", "sid": "s1", "stop_id": "st1",
-				"ts": timestamp(time.Now()), "assistant": "改完了，要跑测试吗？"}
-			if err := a.append(stop); err != nil {
-				t.Fatal(err)
-			}
-			if err := a.suggest(context.Background(), stop, a.config(), nil, nil, deliveryHook, nil, nil); err != nil {
-				t.Fatal(err)
-			}
-			events, err := a.events(0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var pred record
-			for _, e := range events {
-				if e["kind"] == "prediction" {
-					pred = e
-				}
-			}
-			if pred == nil {
-				t.Fatalf("missing prediction event: %+v", events)
-			}
-			if _, hasDelivered := pred["delivered"]; hasDelivered {
-				t.Fatalf("hook path must omit delivered, got %+v", pred)
-			}
-			gotNotif, _ := pred["notified"].(bool)
-			if gotNotif != tc.wantNotif {
-				t.Fatalf("notified = %v, want %v (pred=%+v)", gotNotif, tc.wantNotif, pred)
-			}
-		})
-	}
-}
 
 func TestHostPriorityConferBeatsOuterHosts(t *testing.T) {
 	t.Run("confer beats lody", func(t *testing.T) {
@@ -260,35 +55,6 @@ func TestHostPriorityConferBeatsOuterHosts(t *testing.T) {
 			t.Fatal("unexpected orchestrated match for normal lody session")
 		}
 	})
-}
-
-func TestHandleHookSkipsOrchestratedBeforeEnsureDirsAndLodySync(t *testing.T) {
-	isolateAmbientEnv(t)
-	stubAncestry(t, []string{"grok", "confer", "Lody Nightly Helper"})
-	t.Setenv("NEXT_PROMPT_SHIM", "")
-	t.Setenv("NP_SHADOW_SHIM", "")
-	t.Setenv("LODY_TITLE_AGENT", "")
-	t.Setenv("NEXT_PROMPT_DISABLE", "")
-	t.Setenv("NP_SHADOW_DISABLE", "")
-
-	root := t.TempDir()
-	dataDir := filepath.Join(root, "never-created")
-	a := app{home: root, data: dataDir}
-
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _ = w.WriteString(`{"hook_event_name":"UserPromptSubmit","session_id":"s1","prompt":"hello"}`)
-	_ = w.Close()
-	defer r.Close()
-
-	if err := a.handleHook("claude", "UserPromptSubmit", r); err != nil {
-		t.Fatalf("handleHook returned error: %v", err)
-	}
-	if exists(dataDir) {
-		t.Fatalf("expected orchestrated hook to exit before ensureDirs/lodySync, but %s was created", dataDir)
-	}
 }
 
 func TestShimsExecPassthroughWhenOrchestrated(t *testing.T) {
@@ -476,4 +242,163 @@ func TestRetroactiveConferFilteringAndDelegatedTurnContract(t *testing.T) {
 	if err != nil || pred == nil || str(st["stop_id"]) != "is2" {
 		t.Fatalf("latestSuggestion = (%+v, %+v, %v), want stop_id=is2", pred, st, err)
 	}
+}
+
+func clearHostEnv(t *testing.T) {
+	t.Helper()
+	for _, name := range []string{
+		"LODY_SESSION_ID", "LODY_PARENT_SESSION_ID", "LODY_WORKSPACE_SESSION_ID",
+		"PASEO_TERMINAL_ID", "HERDR_ENV", "HERDR_PANE_ID", "HC_TERMINAL_ID",
+		"HERDR_CUSTOM_FLAG", "TERM_PROGRAM", "GROK_SESSION_ID", "GROK_HOOK_EVENT",
+	} {
+		t.Setenv(name, "")
+	}
+}
+
+func TestV018RuntimeHostEnvFallbackAndHerdr(t *testing.T) {
+	cases := []struct {
+		name             string
+		chain            []string
+		env              map[string]string
+		wantHost         any
+		wantOrchestrated bool
+	}{
+		{
+			name:     "headless_linux_node_lody_session_id",
+			chain:    []string{"claude", "node"},
+			env:      map[string]string{"LODY_SESSION_ID": "sess-1"},
+			wantHost: "lody",
+		},
+		{
+			name:     "headless_linux_node_lody_workspace_session_id",
+			chain:    []string{"claude", "node"},
+			env:      map[string]string{"LODY_WORKSPACE_SESSION_ID": "ws-1"},
+			wantHost: "lody",
+		},
+		{
+			name:     "windows_nil_ancestry_paseo_terminal_id",
+			chain:    nil,
+			env:      map[string]string{"PASEO_TERMINAL_ID": "paseo-1"},
+			wantHost: "paseo",
+		},
+		{
+			name:     "windows_nil_ancestry_herdr_env",
+			chain:    nil,
+			env:      map[string]string{"HERDR_ENV": "1"},
+			wantHost: "herdr",
+		},
+		{
+			name:     "windows_nil_ancestry_herdr_pane_id",
+			chain:    nil,
+			env:      map[string]string{"HERDR_PANE_ID": "pane-7"},
+			wantHost: "herdr",
+		},
+		{
+			name:     "windows_nil_ancestry_hc_terminal_id",
+			chain:    nil,
+			env:      map[string]string{"HC_TERMINAL_ID": "hc-9"},
+			wantHost: "herdr",
+		},
+		{
+			name:     "windows_nil_ancestry_term_program_herdr",
+			chain:    nil,
+			env:      map[string]string{"TERM_PROGRAM": "Herdr"},
+			wantHost: "herdr",
+		},
+		{
+			name:     "herdr_env_beats_ghostty",
+			chain:    []string{"claude", "zsh", "ghostty"},
+			env:      map[string]string{"HERDR_PANE_ID": "pane-1"},
+			wantHost: "herdr",
+		},
+		{
+			name:     "herdr_env_beats_iterm",
+			chain:    []string{"claude", "zsh", "iTerm2"},
+			env:      map[string]string{"HERDR_ENV": "1"},
+			wantHost: "herdr",
+		},
+		{
+			name:     "herdr_hc_terminal_beats_terminal_app",
+			chain:    []string{"claude", "zsh", "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"},
+			env:      map[string]string{"HC_TERMINAL_ID": "t-1"},
+			wantHost: "herdr",
+		},
+		{
+			name:     "herdr_term_program_beats_warp",
+			chain:    []string{"claude", "zsh", "warp"},
+			env:      map[string]string{"TERM_PROGRAM": "herdr"},
+			wantHost: "herdr",
+		},
+		{
+			name:     "herdr_env_beats_tmux",
+			chain:    []string{"claude", "zsh", "tmux"},
+			env:      map[string]string{"HERDR_ENV": "1"},
+			wantHost: "herdr",
+		},
+		{
+			name:     "ancestry_herdr_core_beats_ghostty",
+			chain:    []string{"claude", "/usr/local/bin/herdr-core", "ghostty"},
+			wantHost: "herdr",
+		},
+		{
+			name:     "ancestry_herdr_beats_terminal",
+			chain:    []string{"claude", "/Applications/Herdr.app/Contents/MacOS/herdr", "Terminal.app"},
+			wantHost: "herdr",
+		},
+		{
+			name:             "confer_still_beats_herdr_and_lody_env",
+			chain:            []string{"grok", "confer", "herdr-core"},
+			env:              map[string]string{"HERDR_ENV": "1", "LODY_SESSION_ID": "s-1"},
+			wantHost:         "confer",
+			wantOrchestrated: true,
+		},
+		{
+			name:     "plain_ghostty_without_herdr_env_stays_ghostty",
+			chain:    []string{"claude", "zsh", "ghostty"},
+			wantHost: "ghostty",
+		},
+		{
+			name:     "unmatched_node_without_env_is_nil",
+			chain:    []string{"claude", "node"},
+			wantHost: nil,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clearHostEnv(t)
+			stubAncestry(t, tc.chain)
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			_, host := hostInfo("claude")
+			if host["host"] != tc.wantHost {
+				t.Fatalf("host = %#v, want %#v (full=%+v)", host["host"], tc.wantHost, host)
+			}
+			if got := isOrchestrated(host); got != tc.wantOrchestrated {
+				t.Fatalf("isOrchestrated = %v, want %v", got, tc.wantOrchestrated)
+			}
+		})
+	}
+
+	t.Run("herdr_env_values_and_names_recorded", func(t *testing.T) {
+		clearHostEnv(t)
+		stubAncestry(t, nil)
+		t.Setenv("HERDR_ENV", "prod")
+		t.Setenv("HERDR_PANE_ID", "p-42")
+		t.Setenv("HC_TERMINAL_ID", "hc-7")
+		t.Setenv("HERDR_CUSTOM_FLAG", "yes")
+		_, host := hostInfo("claude")
+		envMap, _ := host["env"].(map[string]string)
+		if envMap["HERDR_ENV"] != "prod" || envMap["HERDR_PANE_ID"] != "p-42" || envMap["HC_TERMINAL_ID"] != "hc-7" {
+			t.Fatalf("missing Herdr values in host.env: %+v", envMap)
+		}
+		envNames, _ := host["env_names"].([]string)
+		if !includes(envNames, "HERDR_CUSTOM_FLAG") {
+			t.Fatalf("expected HERDR_CUSTOM_FLAG in host.env_names, got %v", envNames)
+		}
+		if includes(envNames, "HERDR_ENV") || includes(envNames, "HERDR_PANE_ID") {
+			t.Fatalf("host.env_names duplicated value-captured Herdr keys: %v", envNames)
+		}
+	})
 }

@@ -1,13 +1,20 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/delete-cloud/next-prompt/internal/llm"
 )
 
 func TestModelsPrintsQualifiedIDsBareEnvAndAllHint(t *testing.T) {
@@ -231,5 +238,224 @@ func TestProbeExitCodesOnUnconfiguredFailedAndFilteredResponses(t *testing.T) {
 	})
 	if okCode != 0 || !strings.Contains(out, "一起改掉吧") {
 		t.Fatalf("passing probe exited %d, out:\n%s", okCode, out)
+	}
+}
+
+func TestPredictionFallbackUsageAndTruncation(t *testing.T) {
+	requests := make(chan string, 4)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer r.Body.Close()
+		var request struct {
+			Model    string
+			Thinking struct{ Type string }
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Error(err)
+		}
+		requests <- request.Model
+		if r.URL.Path != "/v1/messages" || r.Header.Get("x-api-key") != "synthetic-key" ||
+			r.Header.Get("Authorization") != "Bearer synthetic-key" {
+			t.Error("missing legacy Messages request path or auth headers")
+		}
+		if request.Model == "unavailable" {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if request.Thinking.Type != "disabled" {
+			t.Error("fallback request did not disable thinking")
+		}
+		fmt.Fprint(w, `{"model":"served-model","content":[{"type":"thinking","text":"excluded"}],"stop_reason":"max_tokens",
+			"usage":{"input_tokens":30,"output_tokens":1024,"cache_read_input_tokens":17,"cache_creation_input_tokens":13}}`)
+	}))
+	defer server.Close()
+	t.Setenv("NEXT_PROMPT_BASE_URL", server.URL)
+	t.Setenv("NEXT_PROMPT_TOKEN", "synthetic-key")
+	const fallback = "org/model:tag:nothink"
+	rec := predict(context.Background(), "user", "assistant", []string{"unavailable", fallback}, nil, time.Second, 1)
+	if len(requests) != 2 {
+		t.Fatalf("got %d requests, want one per model", len(requests))
+	}
+	if first, second := <-requests, <-requests; first != "unavailable" || second != "org/model:tag" {
+		t.Fatalf("request order = %q, %q", first, second)
+	}
+	wantUsage := llm.Usage{InputTokens: 30, OutputTokens: 1024, CacheReadTokens: 17, CacheCreationTokens: 13}
+	prior, ok := rec["fallback_from"].([]string)
+	if rec["model"] != "served-model" || rec["model_id"] != fallback || rec["filter"] != "truncated" ||
+		rec["truncated"] != true || rec["text"] != "" || rec["usage"] != wantUsage ||
+		!ok || len(prior) != 1 || !strings.Contains(prior[0], "HTTP 503") {
+		t.Fatalf("unexpected prediction record: %#v", rec)
+	}
+}
+
+func TestNoModelClearsAndRecords(t *testing.T) {
+	t.Setenv("NEXT_PROMPT_MODEL", "")
+	t.Setenv("NP_SHADOW_MODEL", "")
+	t.Setenv("NEXT_PROMPT_DAILY_CAP", "")
+	t.Setenv("NP_SHADOW_DAILY_CAP", "")
+	a := scratchApp(t)
+	cfg := a.config()
+	stop, err := a.recordTurnEnd(record{"sid": "no-model", "assistant": "完成了。"}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var delivered record
+	if err := a.suggest(context.Background(), stop, cfg, nil, nil, deliveryUI, func(message record) (bool, error) {
+		delivered = message
+		return false, nil
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	events, err := a.events(0)
+	if err != nil || len(events) != 2 || events[1]["kind"] != "prediction" ||
+		events[1]["filter"] != "no_model" || events[1]["stop_id"] != stop["stop_id"] ||
+		!reflect.DeepEqual(delivered, record{"type": "clear", "session": "no-model", "reason": "no_model"}) {
+		t.Fatalf("events = %#v, message = %#v, error = %v", events, delivered, err)
+	}
+}
+
+func TestFallbackRunsWhenPrimaryTimesOut(t *testing.T) {
+	var primaryCalls, fallbackCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer r.Body.Close()
+		var req struct{ Model string }
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Model == "slow-primary" {
+			primaryCalls.Add(1)
+			select {
+			case <-r.Context().Done():
+			case <-time.After(2 * time.Second):
+			}
+			return
+		}
+		fallbackCalls.Add(1)
+		fmt.Fprint(w, `{"model":"fast-fallback","content":[{"type":"text","text":"<next>跑测试吧</next>"}],"stop_reason":"end_turn"}`)
+	}))
+	defer server.Close()
+	t.Setenv("NEXT_PROMPT_BASE_URL", server.URL)
+	t.Setenv("NEXT_PROMPT_TOKEN", "test")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+	defer cancel()
+	rec := predict(ctx, "user", "assistant", []string{"slow-primary", "fast-fallback"}, nil, 15*time.Second, 1)
+	if primaryCalls.Load() != 1 || fallbackCalls.Load() != 1 {
+		t.Fatalf("expected primary=1 fallback=1, got primary=%d fallback=%d rec=%#v", primaryCalls.Load(), fallbackCalls.Load(), rec)
+	}
+	if rec["text"] != "跑测试吧" || rec["model_id"] != "fast-fallback" || rec["filter"] != nil {
+		t.Fatalf("fallback did not succeed: %#v", rec)
+	}
+	prior, ok := rec["fallback_from"].([]string)
+	if !ok || len(prior) != 1 || !strings.Contains(prior[0], "slow-primary") {
+		t.Fatalf("missing fallback_from timeout note: %#v", rec)
+	}
+}
+
+func TestPredictStopsImmediatelyOnHostCancel(t *testing.T) {
+	var fallbackCalls atomic.Int32
+	started := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer r.Body.Close()
+		var req struct{ Model string }
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Model == "primary" {
+			started <- struct{}{}
+			<-r.Context().Done()
+			return
+		}
+		fallbackCalls.Add(1)
+	}))
+	defer server.Close()
+	t.Setenv("NEXT_PROMPT_BASE_URL", server.URL)
+	t.Setenv("NEXT_PROMPT_TOKEN", "test")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	go func() {
+		<-started
+		cancel()
+	}()
+	rec := predict(ctx, "user", "assistant", []string{"primary", "fallback"}, nil, 15*time.Second, 1)
+	if fallbackCalls.Load() != 0 {
+		t.Fatalf("fallback should not be called after parent cancel, got %d calls", fallbackCalls.Load())
+	}
+	if rec["filter"] != "api_error" {
+		t.Fatalf("expected api_error on cancel, got %#v", rec)
+	}
+}
+
+func TestAudit10_SwitchToRespectSkipsFallbackModel(t *testing.T) {
+	a := scratchApp(t)
+	var primaryCalls, fallbackCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		switch str(req["model"]) {
+		case "primary-model":
+			primaryCalls.Add(1)
+			// Simulate user switching policy to respect while primary request is in flight.
+			writePolicyConfig(t, a, `{"native_suggestions":{"claude":"respect"}}`)
+			http.Error(w, "upstream failure", http.StatusBadGateway)
+		case "fallback-model":
+			fallbackCalls.Add(1)
+			fmt.Fprint(w, `{"model":"fallback-model","choices":[{"finish_reason":"stop","message":{"content":"<next>继续</next>"}}]}`)
+		default:
+			http.Error(w, "unknown model", http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	t.Setenv("NEXT_PROMPT_MODEL", "")
+	t.Setenv("NP_SHADOW_MODEL", "")
+	cfg := configuration{}
+	cfg["model"] = json.RawMessage(`["custom:primary-model","custom:fallback-model"]`)
+	cfg["providers"] = json.RawMessage(fmt.Sprintf(`{"custom":{"protocol":"chat","base_url":%q,"api_key":"k"}}`, srv.URL))
+
+	stop := record{
+		"v": 1, "kind": "stop", "stop_id": "st-fb", "sid": "s-fb",
+		"source": "claude", "ts": timestamp(time.Now()), "assistant": "修好了。",
+	}
+	var pc policyCache
+	aborted := predictionAbort(nativeOverride, func() nativePolicy {
+		p, _ := resolveNativePolicy(pc.config(a), entryClaudeShim, "claude", nil)
+		return p
+	})
+	err := a.suggest(context.Background(), stop, cfg, nil, nil, deliveryUI, nil, aborted)
+	if !errors.Is(err, errPolicySuppressed) {
+		t.Fatalf("suggest err = %v, want errPolicySuppressed", err)
+	}
+	if primaryCalls.Load() != 1 {
+		t.Fatalf("primary calls = %d, want 1", primaryCalls.Load())
+	}
+	if fallbackCalls.Load() != 0 {
+		t.Fatalf("fallback model was called %d time(s) after policy switched to respect", fallbackCalls.Load())
+	}
+	if events, _ := a.events(0); len(events) != 0 {
+		t.Fatalf("expected no prediction logged after abort, got %+v", events)
+	}
+}
+
+func TestAudit07_HTTP200ErrorFailsProbeAndTriggersFallback(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if str(req["model"]) == "bad-200" {
+			w.WriteHeader(http.StatusOK)
+			fmt.Fprint(w, `{"error":{"message":"model unavailable"}}`)
+			return
+		}
+		fmt.Fprint(w, `{"model":"healthy","choices":[{"finish_reason":"stop","message":{"content":"<next>继续</next>"}}]}`)
+	}))
+	defer srv.Close()
+
+	cfg := configuration{
+		"providers": json.RawMessage(fmt.Sprintf(`{"custom":{"protocol":"chat","base_url":%q,"api_key":"k"}}`, srv.URL)),
+	}
+	// Single bad model must fail probe (rec["text"] == nil), not masquerade as Probe OK.
+	probe := predict(context.Background(), probePrompt, "", []string{"custom:bad-200"}, cfg, 5*time.Second, 1)
+	if probe["text"] != nil || str(probe["filter"]) != "api_error" || !strings.Contains(str(probe["error"]), "model unavailable") {
+		t.Fatalf("HTTP 200 error body passed probe: %+v", probe)
+	}
+	// Fallback chain must recover on the healthy second model.
+	rec := predict(context.Background(), probePrompt, "", []string{"custom:bad-200", "custom:healthy"}, cfg, 5*time.Second, 1)
+	if str(rec["text"]) != "继续" || str(rec["model_id"]) != "custom:healthy" || len(rec["fallback_from"].([]string)) != 1 {
+		t.Fatalf("expected fallback to healthy model, got %+v", rec)
 	}
 }

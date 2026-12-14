@@ -601,3 +601,34 @@ func TestPaseoOwnershipPreservesDisabledAndRefusesForeign(t *testing.T) {
 		t.Fatalf("uninstall removed foreign entry: %s", got)
 	}
 }
+
+func TestAudit06_ReinstallPreservesUserModifiedAndUnmanagedRuntimeFiles(t *testing.T) {
+	a := runtimeCLIApp(t)
+	paseo := a.paseoConfigPath()
+	putInstallFixture(t, paseo, `{"pluginsEnabled":true,"plugins":{}}`, 0600)
+	if code, out := runRuntimeCLI(t, "install", "--only", "paseo"); code != 0 {
+		t.Fatalf("initial install failed (%d):\n%s", code, out)
+	}
+	patchPath := a.path("runtime/t3-adapter/patch.mjs")
+	const userEdit = "// local user edit must survive reinstall\n"
+	putInstallFixture(t, patchPath, userEdit, 0644)
+
+	code, out := runRuntimeCLI(t, "install", "--only", "paseo")
+	if code == 0 {
+		t.Fatalf("reinstall overwrote user-modified runtime file without error:\n%s", out)
+	}
+	if got := string(mustReadRuntimeFile(t, patchPath)); got != userEdit {
+		t.Fatalf("user-modified patch.mjs was overwritten: got %q", got)
+	}
+
+	// Pre-existing unmanaged file under runtime/ without a manifest must also be preserved.
+	a2 := runtimeCLIApp(t)
+	preexisting := a2.path("runtime/t3-adapter/patch.mjs")
+	putInstallFixture(t, preexisting, userEdit, 0644)
+	if code, out := runRuntimeCLI(t, "install", "--only", "runtime"); code == 0 {
+		t.Fatalf("install overwrote pre-existing unmanaged runtime file:\n%s", out)
+	}
+	if got := string(mustReadRuntimeFile(t, preexisting)); got != userEdit {
+		t.Fatalf("pre-existing unmanaged runtime file was overwritten: got %q", got)
+	}
+}

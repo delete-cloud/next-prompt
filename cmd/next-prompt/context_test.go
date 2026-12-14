@@ -1,8 +1,12 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestCollectStyleSamplesHygiene(t *testing.T) {
@@ -80,4 +84,139 @@ func TestSameTurnPromptCRLFClippedVariants(t *testing.T) {
 	if sameTurnPrompt(diffLF, clip(midOnlyLF, 3000, 1000)) {
 		t.Error("sameTurnPrompt falsely matched LF prompt with different length")
 	}
+}
+
+func TestHistoryTranscripts(t *testing.T) {
+	for _, tc := range []struct{ source, jsonl, final string }{
+		{"claude", `{"type":"user","message":{"content":"第一条"}}
+{"type":"user","isSidechain":true,"message":{"content":"ignored"}}
+{"type":"user","message":{"content":[{"type":"text","text":"ignored"},{"type":"tool_result"}]}}
+{"type":"user","message":{"content":[{"type":"text","text":"第二条"}]}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"完成"},{"type":"thinking","text":"ignored"},{"type":"text","text":"可验收"}]}}`, "完成\n可验收"},
+		{"agy", `{"type":"USER_INPUT","content":"第一条"}
+{"type":"PLANNER_RESPONSE","source":"TOOL","content":"ignored"}
+{"type":"USER_INPUT","content":"第二条"}
+{"type":"PLANNER_RESPONSE","source":"MODEL","content":"完成"}`, "完成"},
+	} {
+		t.Run(tc.source, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "transcript.jsonl")
+			if err := os.WriteFile(path, []byte(tc.jsonl), 0600); err != nil {
+				t.Fatal(err)
+			}
+			prompts, final, err := transcriptHistory(path, tc.source)
+			if err != nil || final != tc.final || !reflect.DeepEqual(prompts, []string{"第一条", "第二条"}) {
+				t.Fatalf("transcript = %v, %q, %v", prompts, final, err)
+			}
+		})
+	}
+}
+
+func TestRecallContextNormalizesCurrentTurn(t *testing.T) {
+	stop := record{"sid": "recall", "stop_id": "abc", "ts": float64(10), "assistant": "做完了"}
+	events := []record{{"kind": "prompt", "ts": float64(8), "sid": "recall", "prompt": "改ＡＰＩ！"}}
+	messages := []record{
+		{"role": "user", "content": "先看代码"}, {"role": "assistant", "content": "看过了"},
+		{"role": "user", "content": "改api"}, {"role": "assistant", "content": "做完了"},
+	}
+	got := buildContext(stop, nil, events, messages, []string{"好了告诉我", "提交吧"}, "## topic")
+	if !strings.Contains(got, "<turn>\nUSER: 先看代码\nAGENT: 看过了\n</turn>") ||
+		!strings.Contains(got, "<turn>\nUSER: 改api\nAGENT: 做完了\n</turn>") ||
+		strings.Count(got, "USER: ") != 2 ||
+		strings.Contains(got, "好了告诉我") || !strings.Contains(got, "\n提交吧\n") ||
+		!strings.Contains(got, "<git_status>\n## topic\n</git_status>") ||
+		strings.Index(got, "<style_samples") > strings.Index(got, "<turn>") ||
+		strings.LastIndex(got, "</turn>") > strings.Index(got, "<git_status>") {
+		t.Fatalf("unexpected Recall context: %s", got)
+	}
+}
+
+func TestV019SameTurnPromptAndMergeTranscriptTurnsPrecision(t *testing.T) {
+	t.Run("symbol_and_long_prefix_collisions_do_not_match", func(t *testing.T) {
+		if sameTurnPrompt("Use C", "Use C++") {
+			t.Fatal(`sameTurnPrompt("Use C", "Use C++") = true, want false`)
+		}
+		sharedPrefix := strings.Repeat("deploy service configuration check step ", 2) // 80 chars > 60 runes
+		if sameTurnPrompt(sharedPrefix+"alpha", sharedPrefix+"beta") {
+			t.Fatal("sameTurnPrompt matched distinct prompts sharing a >60-rune prefix")
+		}
+		if !sameTurnPrompt("Use C++", "Use C++") {
+			t.Fatal("sameTurnPrompt rejected identical symbol-bearing prompts")
+		}
+		// 1,200-rune prompt (unclipped locally vs 500/300 worker clip).
+		medPrompt := strings.Repeat("A", 520) + "MIDDLE_TEXT_DIFFERING_ONLY_BY_CLIP" + strings.Repeat("Z", 350)
+		if !sameTurnPrompt(medPrompt, clip(medPrompt, 500, 300)) {
+			t.Fatal("sameTurnPrompt failed to match 1200-rune prompt with startWorker 500/300 clip")
+		}
+		// >4,020-rune prompt (already 3000/1000-clipped in events.jsonl vs direct 500/300 clip in startWorker).
+		hugePrompt := strings.Repeat("H", 600) + strings.Repeat("M", 3800) + strings.Repeat("T", 600) // 5,000 runes
+		localClipped := clip(hugePrompt, 3000, 1000)
+		workerClipped := clip(hugePrompt, 500, 300)
+		if !sameTurnPrompt(localClipped, workerClipped) || !sameTurnPrompt(workerClipped, localClipped) {
+			t.Fatalf("sameTurnPrompt failed to match >4020-rune local 3000/1000 clip with worker 500/300 clip")
+		}
+		differentHuge := strings.Repeat("H", 600) + strings.Repeat("M", 3801) + strings.Repeat("T", 600) // 5,001 runes
+		if sameTurnPrompt(clip(differentHuge, 3000, 1000), workerClipped) {
+			t.Fatal("sameTurnPrompt falsely matched >4020-rune prompts with different original lengths")
+		}
+	})
+
+	t.Run("mergeTranscriptTurns_preserves_distinct_symbol_and_long_prompts", func(t *testing.T) {
+		local := []contextTurn{{id: "p:100.000000000", prompt: "Use C++"}}
+		merged := mergeTranscriptTurns(local, []string{"Prior setup", "Use C"})
+		if len(merged) != 3 {
+			t.Fatalf("expected 3 turns (Prior setup, Use C, Use C++), got %d: %+v", len(merged), merged)
+		}
+		if merged[1].prompt != "Use C" || merged[2].prompt != "Use C++" || merged[2].id != "p:100.000000000" {
+			t.Fatalf("unexpected merged turns: %+v", merged)
+		}
+	})
+
+	t.Run("mergeTranscriptTurns_does_not_duplicate_hook_sliding_window_with_repeated_prompt", func(t *testing.T) {
+		turns := []contextTurn{
+			{id: "p:1", prompt: "继续", assistant: "r1"},
+			{id: "p:2", prompt: "修 bug", assistant: "r2"},
+			{id: "p:3", prompt: "跑测试", assistant: "r3"},
+			{id: "p:4", prompt: "看 diff", assistant: "r4"},
+			{id: "p:5", prompt: "继续"},
+		}
+		sliding := []string{"修 bug", "跑测试", "看 diff", "继续"}
+		merged := mergeTranscriptTurns(turns, sliding)
+		if len(merged) != len(turns) {
+			t.Fatalf("sliding window duplicated turns: got %d (%+v), want %d", len(merged), merged, len(turns))
+		}
+	})
+
+	t.Run("resumed_prior_kept_pinned_across_midnight_even_with_repeated_prompt", func(t *testing.T) {
+		beforeMidnight := time.Date(2026, 12, 11, 23, 55, 0, 0, time.Local)
+		afterMidnight := time.Date(2026, 12, 12, 0, 5, 0, 0, time.Local)
+		events := []record{
+			{"kind": "prompt", "ts": float64(beforeMidnight.Unix() - 86400), "sid": "prior", "prompt": "短句一"},
+			{"kind": "prompt", "ts": float64(beforeMidnight.Unix() - 86390), "sid": "prior", "prompt": "短句二"},
+			{"kind": "prompt", "ts": float64(beforeMidnight.Unix() - 86380), "sid": "prior", "prompt": "短句三"},
+			{"kind": "prompt", "ts": float64(beforeMidnight.Unix() - 86370), "sid": "prior", "prompt": "短句四"},
+			{"kind": "prompt", "ts": float64(beforeMidnight.Unix() - 86360), "sid": "prior", "prompt": "短句五"},
+			{"kind": "prompt", "ts": float64(beforeMidnight.Unix() - 3600), "sid": "other", "prompt": "今天新短句"},
+			{"kind": "prompt", "ts": float64(beforeMidnight.Unix()), "sid": "res", "prompt": "继续"},
+		}
+		prior := []string{"继续"}
+		stop1 := record{"kind": "stop", "ts": float64(beforeMidnight.Unix() + 10), "sid": "res", "stop_id": "st-1", "assistant": "好了"}
+		p1 := buildContextPartsWithPrior(stop1, prior, events, nil, nil, "", nil)
+		events = append(events, stop1, record{
+			"kind": "prediction", "ts": float64(beforeMidnight.Unix() + 12), "sid": "res", "stop_id": "st-1",
+			"prefix_anchor": p1.PrefixAnchor, "prefix_style_day": p1.StyleDay, "text": "继续",
+		})
+		events = append(events, record{"kind": "prompt", "ts": float64(afterMidnight.Unix()), "sid": "res", "prompt": "继续"})
+		stop2 := record{"kind": "stop", "ts": float64(afterMidnight.Unix() + 10), "sid": "res", "stop_id": "st-2", "assistant": "都通过了"}
+		p2 := buildContextPartsWithPrior(stop2, prior, events, nil, nil, "", nil)
+
+		if p2.PrefixAnchor != p1.PrefixAnchor {
+			t.Fatalf("resumed repeated-prompt Turn 1->2 changed PrefixAnchor: %q -> %q", p1.PrefixAnchor, p2.PrefixAnchor)
+		}
+		if p2.StyleDay != p1.StyleDay {
+			t.Fatalf("resumed repeated-prompt Turn 1->2 dropped warm pin across midnight: StyleDay %.0f -> %.0f", p1.StyleDay, p2.StyleDay)
+		}
+		if !strings.HasPrefix(p2.CachePrefix, p1.CachePrefix+"\n\n<turn>\n") {
+			t.Fatalf("resumed repeated-prompt Turn 1->2 broke append-only CachePrefix:\np1=%s\np2=%s", p1.CachePrefix, p2.CachePrefix)
+		}
+	})
 }

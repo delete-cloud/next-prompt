@@ -2,17 +2,213 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestConfigPreservesForeignKeys(t *testing.T) {
+	a := scratchApp(t)
+	if err := os.WriteFile(a.path("config.json"), []byte(`{"judge":["auto/judge"],"lody_launchers":{"claude":"中文"},"lody_claude":true,"future":{"sequence":9007199254740993,"markup":"<标签>"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	before := a.config()
+	updates := make(chan error, 2)
+	go func() { updates <- a.updateConfig("history", []string{"recall"}) }()
+	go func() { updates <- a.updateConfig("model", []string{"magpie:org/model:tag"}) }()
+	for i := 0; i < 2; i++ {
+		if err := <-updates; err != nil {
+			t.Fatal(err)
+		}
+	}
+	after := a.config()
+	for key, prior := range before {
+		var want, got strings.Builder
+		encode := func(w *strings.Builder, raw json.RawMessage) {
+			t.Helper()
+			var value any
+			dec := json.NewDecoder(strings.NewReader(string(raw)))
+			dec.UseNumber()
+			if err := dec.Decode(&value); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.NewEncoder(w).Encode(value); err != nil {
+				t.Fatal(err)
+			}
+		}
+		encode(&want, prior)
+		encode(&got, after[key])
+		if got.String() != want.String() {
+			t.Errorf("config key %s changed: %s != %s", key, got.String(), want.String())
+		}
+	}
+	if !reflect.DeepEqual(configList(after["model"]), []string{"magpie:org/model:tag"}) ||
+		!reflect.DeepEqual(historyOrder(after), []string{"recall"}) {
+		t.Fatal("concurrent updates did not both persist")
+	}
+	raw, err := os.ReadFile(a.path("config.json"))
+	if err != nil || !strings.Contains(string(raw), "<标签>") {
+		t.Fatalf("config must contain literal UTF-8 and angle brackets: %v", err)
+	}
+}
+
+func TestUpdateConfigRefusesCorruptJSON(t *testing.T) {
+	a := scratchApp(t)
+	corrupt := []byte(`{"model": ["magpie:a/b"], trailing-garbage`)
+	if err := os.WriteFile(a.path("config.json"), corrupt, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.updateConfig("lody_launchers", true); err == nil {
+		t.Fatal("expected updateConfig to fail on corrupt config.json")
+	}
+	after, err := os.ReadFile(a.path("config.json"))
+	if err != nil || !bytes.Equal(after, corrupt) {
+		t.Fatalf("corrupt config.json was modified: got=%q err=%v", after, err)
+	}
+}
+
+func TestDailyCapAtomicReservationAndNonModelExclusion(t *testing.T) {
+	a := scratchApp(t)
+	t.Setenv("NEXT_PROMPT_MODEL", "stub")
+	t.Setenv("NEXT_PROMPT_TOKEN", "test")
+	t.Setenv("NEXT_PROMPT_DAILY_CAP", "2")
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		time.Sleep(80 * time.Millisecond)
+		fmt.Fprint(w, `{"model":"stub","content":[{"type":"text","text":"<next>继续</next>"}],"stop_reason":"end_turn"}`)
+	}))
+	defer server.Close()
+	t.Setenv("NEXT_PROMPT_BASE_URL", server.URL)
+
+	// Pre-seed non-model suppressions for today; they must NOT consume quota.
+	now := timestamp(time.Now())
+	for i := 0; i < 5; i++ {
+		if err := a.append(record{"v": 1, "kind": "prediction", "ts": now, "filter": "no_model", "text": nil}); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.append(record{"v": 1, "kind": "prediction", "ts": now, "filter": "daily_cap", "text": nil}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg := a.config()
+	const workers = 6
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		stop, err := a.recordTurnEnd(record{
+			"sid": fmt.Sprintf("cap-%d", i), "source": "claude", "assistant": "好了。", "ts": now + float64(i)*0.001,
+		}, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wg.Add(1)
+		go func(st record) {
+			defer wg.Done()
+			errs <- a.suggest(context.Background(), st, cfg, nil, nil, deliveryHook, nil, nil)
+		}(stop)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("suggest failed: %v", err)
+		}
+	}
+	if got := requests.Load(); got != 2 {
+		t.Fatalf("DAILY_CAP=2 allowed %d concurrent model requests", got)
+	}
+	events, err := a.events(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	capped := 0
+	for _, e := range events {
+		if e["kind"] == "prediction" && e["filter"] == "daily_cap" && strings.HasPrefix(str(e["sid"]), "cap-") {
+			capped++
+		}
+	}
+	if capped != workers-2 {
+		t.Fatalf("expected %d daily_cap suppressions, got %d", workers-2, capped)
+	}
+	// Verify errors.Is sentinel sanity
+	if !errors.Is(errStaleDelivery, errStaleDelivery) {
+		t.Fatal("sentinel broken")
+	}
+}
+
+func TestLoadConfigTreatsEmptyFileAsEmptyObject(t *testing.T) {
+	a := scratchApp(t)
+	if err := os.WriteFile(a.path("config.json"), []byte(" \n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.updateConfig("lody_launchers", true); err != nil {
+		t.Fatalf("updateConfig on empty config.json: %v", err)
+	}
+	cfg, err := a.loadConfig()
+	if err != nil || string(cfg["lody_launchers"]) != "true" {
+		t.Fatalf("cfg=%v err=%v", cfg, err)
+	}
+}
+
+// Without a counter for today, predictions earlier than the bounded tail still count toward the cap.
+func TestDailyCapCountsWholeDayWithoutCounter(t *testing.T) {
+	a := scratchApp(t)
+	t.Setenv("NEXT_PROMPT_MODEL", "stub")
+	t.Setenv("NEXT_PROMPT_TOKEN", "test")
+	t.Setenv("NEXT_PROMPT_DAILY_CAP", "2")
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		fmt.Fprint(w, `{"model":"stub","content":[{"type":"text","text":"<next>继续</next>"}],"stop_reason":"end_turn"}`)
+	}))
+	defer server.Close()
+	t.Setenv("NEXT_PROMPT_BASE_URL", server.URL)
+	now := timestamp(time.Now())
+	var log bytes.Buffer
+	for i := 0; i < 2; i++ {
+		line, _ := json.Marshal(record{"v": 1, "kind": "prediction", "sid": "early", "ts": now, "text": "继续"})
+		log.Write(append(line, '\n'))
+	}
+	// The tail's first record is older than midnight (a late prompt's start time), which must not be
+	// taken as proof that the tail covers the whole day.
+	log.Write(paddingEvents(t, eventTail+100_000, now-2*86400))
+	if err := os.WriteFile(a.path("events.jsonl"), log.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := a.config()
+	stop, err := a.recordTurnEnd(record{"sid": "late", "source": "claude", "assistant": "好了。", "ts": now}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.suggest(context.Background(), stop, cfg, nil, nil, deliveryHook, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := requests.Load(); got != 0 {
+		t.Fatalf("cap of 2 already used today, but %d model request(s) were made", got)
+	}
+	raw, err := os.ReadFile(a.path("daily_cap.json"))
+	var saved struct {
+		Day   string `json:"day"`
+		Count int    `json:"count"`
+	}
+	if err != nil || json.Unmarshal(raw, &saved) != nil || saved.Day != time.Now().Format("2006-01-02") || saved.Count != 2 {
+		t.Fatalf("refusal did not record today's count: %s err=%v", raw, err)
+	}
+}
 
 func TestIgnoreFreshInstallNoSelfDeadlock(t *testing.T) {
 	isolateAmbientEnv(t)
@@ -621,5 +817,118 @@ func TestIgnoredConcurrentReadAndAtomicRewrite(t *testing.T) {
 	saved, status, err := a.readIgnoredFile()
 	if err != nil || status != ignoredFileOK || len(saved.SIDs) != 41 || saved.SyncedOffset != 50 {
 		t.Fatalf("final ignored.json = (%+v, %v, %v), want 41 sids at offset 50", saved, status, err)
+	}
+}
+
+func TestAudit08_TruncatedJSONLTailRepairedOnAppendAndPruneSucceeds(t *testing.T) {
+	a := scratchApp(t)
+	if err := a.ensureDirs(); err != nil {
+		t.Fatal(err)
+	}
+	now := timestamp(time.Now())
+	evPath := a.path("events.jsonl")
+	oldLine := fmt.Sprintf("{\"v\":1,\"kind\":\"prompt\",\"sid\":\"s1\",\"ts\":%.3f,\"prompt\":\"第一条\"}\n", now-10)
+	partialTail := `{"v":1,"kind":"prompt","sid":"truncated-no-newline`
+	if err := os.WriteFile(evPath, []byte(oldLine+partialTail), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := a.append(record{"v": 1, "kind": "prompt", "sid": "s2", "ts": now, "prompt": "第二条"}); err != nil {
+		t.Fatalf("append after truncated tail failed: %v", err)
+	}
+	events, err := a.events(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 2 || str(events[0]["prompt"]) != "第一条" || str(events[1]["prompt"]) != "第二条" {
+		t.Fatalf("expected both valid records preserved, got %+v", events)
+	}
+	if err := a.prune(30, false); err != nil {
+		t.Fatalf("prune failed after truncated tail recovery: %v", err)
+	}
+
+	// Valid JSON object missing only its trailing newline must be preserved, not dropped.
+	noNewlineValid := fmt.Sprintf(`{"v":1,"kind":"prompt","sid":"s3","ts":%.3f,"prompt":"缺换行但完整"}`, now-5)
+	if err := os.WriteFile(evPath, []byte(oldLine+noNewlineValid), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.append(record{"v": 1, "kind": "prompt", "sid": "s4", "ts": now, "prompt": "紧跟其后"}); err != nil {
+		t.Fatalf("append after valid unterminated line failed: %v", err)
+	}
+	events, err = a.events(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 3 || str(events[1]["prompt"]) != "缺换行但完整" || str(events[2]["prompt"]) != "紧跟其后" {
+		t.Fatalf("expected all 3 valid records preserved, got %+v", events)
+	}
+
+	// eval.jsonl must also recover from a truncated tail.
+	evalPath := a.path("eval.jsonl")
+	evalOld := fmt.Sprintf("{\"v\":1,\"kind\":\"judge\",\"stop_id\":\"st1\",\"ts\":%.3f}\n", now-10)
+	if err := os.WriteFile(evalPath, []byte(evalOld+`{"v":1,"kind":"judge","broken`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.appendEval(record{"v": 1, "kind": "judge", "stop_id": "st2", "ts": now}); err != nil {
+		t.Fatalf("appendEval after truncated tail failed: %v", err)
+	}
+	evals, err := a.evalEvents()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evals) != 2 || str(evals[0]["stop_id"]) != "st1" || str(evals[1]["stop_id"]) != "st2" {
+		t.Fatalf("expected both eval records preserved, got %+v", evals)
+	}
+}
+
+func TestV018InstallConfigConcurrentLoadAndMutate(t *testing.T) {
+	isolateAmbientEnv(t)
+	a := app{home: t.TempDir(), data: t.TempDir()}
+	if err := a.updateConfig("counter", 0); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 16)
+	for r := 0; r < 4; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 60; i++ {
+				cfg, err := a.loadConfig()
+				if err != nil {
+					errCh <- fmt.Errorf("loadConfig: %w", err)
+					return
+				}
+				var n int
+				if err := json.Unmarshal(cfg["counter"], &n); err != nil {
+					errCh <- fmt.Errorf("unmarshal counter: %w", err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 1; i <= 40; i++ {
+			if err := a.updateConfig("counter", i); err != nil {
+				errCh <- fmt.Errorf("updateConfig(%d): %w", i, err)
+				return
+			}
+		}
+	}()
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	cfg, err := a.loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var final int
+	if err := json.Unmarshal(cfg["counter"], &final); err != nil || final != 40 {
+		t.Fatalf("final counter = %d (err=%v), want 40", final, err)
 	}
 }

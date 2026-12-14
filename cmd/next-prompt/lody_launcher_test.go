@@ -2,8 +2,10 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 )
@@ -130,5 +132,145 @@ func TestNativeLodyInPlaceRepairAndInterruptedRestore(t *testing.T) {
 	}
 	if got := string(mustReadRuntimeFile(t, path)); got != "repaired v3" {
 		t.Fatalf("interrupted restore retry altered binary: %q", got)
+	}
+}
+
+func TestAudit01_WindowsLauncherInterruptedUpgradePreservesOriginal(t *testing.T) {
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "next-prompt.exe")
+	path := filepath.Join(dir, "agent.exe")
+	original := originalACPPath(path)
+	sidecar := path + lodyLauncherSuffix
+
+	putInstallFixture(t, exe, "next-prompt v1", 0755)
+	putInstallFixture(t, path, "original agent", 0755)
+	entry := lodyEntry{source: "devin", path: path}
+	if change, err := wrapNativeLody(exe, entry); change != "launcher installed" || err != nil {
+		t.Fatalf("initial wrap failed: %q, %v", change, err)
+	}
+
+	// Simulate crash after v2 binary is written to path but before final sidecar commit.
+	putInstallFixture(t, exe, "next-prompt v2", 0755)
+	afterNativeLauncherBinaryWrite = func() error { return errors.New("simulated crash before sidecar commit") }
+	t.Cleanup(func() { afterNativeLauncherBinaryWrite = nil })
+	if _, err := wrapNativeLody(exe, entry); err == nil {
+		t.Fatal("expected simulated crash error during upgrade")
+	}
+	afterNativeLauncherBinaryWrite = nil
+
+	// Recovering via restore must restore the original agent, NOT delete .next-prompt-orig.
+	if got := string(mustReadRuntimeFile(t, path)); got != "next-prompt v2" {
+		t.Fatalf("expected v2 shim on disk after interrupted upgrade, got %q", got)
+	}
+	if change, err := restoreLody(path); change != "original restored" || err != nil {
+		t.Fatalf("restore after interrupted upgrade failed: %q, %v", change, err)
+	}
+	if got := string(mustReadRuntimeFile(t, path)); got != "original agent" || exists(original) || exists(sidecar) {
+		t.Fatalf("original agent was lost after interrupted upgrade restore: path=%q origExists=%v", got, exists(original))
+	}
+
+	// Repeat: simulate interrupted v1->v2 upgrade and recover via re-running wrapNativeLody.
+	putInstallFixture(t, exe, "next-prompt v1", 0755)
+	if change, err := wrapNativeLody(exe, entry); change != "launcher installed" || err != nil {
+		t.Fatalf("re-install v1 failed: %q, %v", change, err)
+	}
+	putInstallFixture(t, exe, "next-prompt v2", 0755)
+	afterNativeLauncherBinaryWrite = func() error { return errors.New("simulated crash") }
+	if _, err := wrapNativeLody(exe, entry); err == nil {
+		t.Fatal("expected simulated crash")
+	}
+	afterNativeLauncherBinaryWrite = nil
+
+	if change, err := wrapNativeLody(exe, entry); change != "launcher updated" || err != nil {
+		t.Fatalf("recovery wrap failed: %q, %v", change, err)
+	}
+	if got := string(mustReadRuntimeFile(t, original)); got != "original agent" {
+		t.Fatalf("recovery wrap corrupted original backup: %q", got)
+	}
+	spec, err := readLodyLauncherSpec(path)
+	if err != nil || spec == nil || spec.PendingShimSHA256 != "" || spec.ShimSHA256 != sha256Hex([]byte("next-prompt v2")) {
+		t.Fatalf("recovery wrap did not finalize sidecar: %+v, %v", spec, err)
+	}
+}
+
+func TestAudit01_NativeLauncherUnreadablePathPreservesBackup(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("POSIX chmod 0000 permission test requires non-root unix")
+	}
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "next-prompt.exe")
+	path := filepath.Join(dir, "agent.exe")
+	original := originalACPPath(path)
+	putInstallFixture(t, exe, "next-prompt v1", 0755)
+	putInstallFixture(t, path, "original agent", 0755)
+
+	entry := lodyEntry{source: "devin", path: path}
+	if change, err := wrapNativeLody(exe, entry); change != "launcher installed" || err != nil {
+		t.Fatalf("initial wrap failed: %q, %v", change, err)
+	}
+	if err := os.Chmod(path, 0000); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(path, 0755)
+
+	if _, err := restoreLody(path); err == nil {
+		t.Fatal("restoreLody succeeded despite unreadable shim path")
+	}
+	if got := string(mustReadRuntimeFile(t, original)); got != "original agent" {
+		t.Fatalf("restoreLody damaged or deleted backup on unreadable path: %q", got)
+	}
+	if _, err := wrapNativeLody(exe, entry); err == nil {
+		t.Fatal("wrapNativeLody succeeded despite unreadable shim path")
+	}
+	if got := string(mustReadRuntimeFile(t, original)); got != "original agent" {
+		t.Fatalf("wrapNativeLody damaged or deleted backup on unreadable path: %q", got)
+	}
+}
+
+func TestAuditR2_ConsecutiveInterruptedUpgradesPreserveOriginal(t *testing.T) {
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "next-prompt.exe")
+	path := filepath.Join(dir, "agent.exe")
+	original := originalACPPath(path)
+
+	putInstallFixture(t, exe, "next-prompt v1", 0755)
+	putInstallFixture(t, path, "original agent", 0755)
+	entry := lodyEntry{source: "devin", path: path}
+	if change, err := wrapNativeLody(exe, entry); change != "launcher installed" || err != nil {
+		t.Fatalf("install v1 failed: %q, %v", change, err)
+	}
+
+	// 1) Crash after v1->v2 binary write before final sidecar commit: disk has v2, sidecar has {v1, pending:v2}.
+	putInstallFixture(t, exe, "next-prompt v2", 0755)
+	afterNativeLauncherBinaryWrite = func() error { return errors.New("crash after v2 write") }
+	t.Cleanup(func() { afterNativeLauncherBinaryWrite = nil })
+	if _, err := wrapNativeLody(exe, entry); err == nil {
+		t.Fatal("expected simulated crash on v1->v2")
+	}
+	afterNativeLauncherBinaryWrite = nil
+
+	// 2) Next upgrade attempts v3 and writes prepared sidecar before replacing binary.
+	// Simulate failure right before v3 replaces path by writing the exact prepared state
+	// via wrapNativeLody? Better: verify wrapNativeLody updates ShimSHA256 to v2 before v3 write.
+	putInstallFixture(t, exe, "next-prompt v3", 0755)
+	afterNativeLauncherBinaryWrite = func() error { return errors.New("crash after v3 write") }
+	if _, err := wrapNativeLody(exe, entry); err == nil {
+		t.Fatal("expected simulated crash on v2->v3")
+	}
+	afterNativeLauncherBinaryWrite = nil
+	spec, err := readLodyLauncherSpec(path)
+	if err != nil || spec == nil {
+		t.Fatalf("read sidecar: %+v, %v", spec, err)
+	}
+	if spec.ShimSHA256 != sha256Hex([]byte("next-prompt v2")) || spec.PendingShimSHA256 != sha256Hex([]byte("next-prompt v3")) {
+		t.Fatalf("prepared sidecar did not capture on-disk v2 hash: %+v", spec)
+	}
+	// Even if path still held v2 (v3 replace failed), restore must recognize v2 and restore original agent.
+	putInstallFixture(t, path, "next-prompt v2", 0755)
+	if change, err := restoreLody(path); change != "original restored" || err != nil {
+		t.Fatalf("restore after consecutive interrupted upgrades failed: %q, %v", change, err)
+	}
+	if got := string(mustReadRuntimeFile(t, path)); got != "original agent" || exists(original) {
+		t.Fatalf("original agent lost: path=%q origExists=%v", got, exists(original))
 	}
 }

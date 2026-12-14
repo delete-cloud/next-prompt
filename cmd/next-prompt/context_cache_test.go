@@ -536,3 +536,83 @@ func TestContextCacheTurn1ToTurn2AnchorStabilityWithTranscript(t *testing.T) {
 		t.Fatalf("mergeTranscriptTurns lagged transcript lost current turn/id: got %+v", laggedMerged)
 	}
 }
+
+func TestAudit15_DuplicateTurnContentDoesNotHijackPrefixAnchor(t *testing.T) {
+	day1 := time.Date(2026, 12, 11, 23, 45, 0, 0, time.Local)
+	var events []record
+	for i := 0; i < 6; i++ {
+		events = append(events, record{
+			"kind": "prompt", "ts": float64(day1.Unix() - 86400 + int64(i*10)),
+			"sid": "prior", "prompt": fmt.Sprintf("旧短句%d", i+1),
+		})
+	}
+
+	for turn := 1; turn <= 17; turn++ {
+		ts := float64(day1.Unix() + int64(turn*60)) // Turn 17 lands at 00:02 on day2 (still warm: 1 min apart)
+		p := fmt.Sprintf("第%d轮", turn)
+		aText := fmt.Sprintf("第%d轮完成", turn)
+		if turn == 1 || turn == 17 {
+			// Identical rendered <turn> content on Turn 1 and Turn 17.
+			p = "继续"
+			aText = "好了，下一步？"
+		}
+		events = append(events, record{"kind": "prompt", "ts": ts, "sid": "dup-sess", "prompt": p})
+		stop := record{"kind": "stop", "ts": ts + 5, "sid": "dup-sess", "stop_id": fmt.Sprintf("st-%d", turn), "assistant": aText}
+		parts := buildContextPartsWithIgnored(stop, nil, events, nil, nil, "", nil)
+		if turn == 17 {
+			// Turn 1 has aged out of the 16-turn window; Turn 17 must rebase to contextMinTurns (4),
+			// NOT falsely match itself and shrink to 1 turn while carrying day1's stale StyleDay.
+			turnBlocks := 0
+			for _, b := range parts.CacheBlocks {
+				if strings.HasPrefix(b, "<turn>\n") {
+					turnBlocks++
+				}
+			}
+			if turnBlocks != contextMinTurns {
+				t.Fatalf("turn 17 got %d turn blocks, want %d (duplicate content hijacked anchor):\n%s",
+					turnBlocks, contextMinTurns, parts.CachePrefix)
+			}
+			if !strings.Contains(parts.CachePrefix, "第14轮") || !strings.Contains(parts.CachePrefix, "第16轮") {
+				t.Fatalf("turn 17 dropped recent turns 14..16:\n%s", parts.CachePrefix)
+			}
+			if wantDay := localDayStart(ts + 5); parts.StyleDay != wantDay {
+				t.Fatalf("turn 17 kept stale StyleDay %.0f, want %.0f", parts.StyleDay, wantDay)
+			}
+		}
+		events = append(events, stop, record{
+			"kind": "prediction", "ts": ts + 6, "sid": "dup-sess", "stop_id": fmt.Sprintf("st-%d", turn),
+			"prefix_anchor": parts.PrefixAnchor, "prefix_style_day": parts.StyleDay, "text": "继续",
+		})
+	}
+
+	// Also verify duplicate between Turn 1 and Turn 16 (inside the window!) still rebases to 4 turns on Turn 17.
+	var events2 []record
+	for turn := 1; turn <= 17; turn++ {
+		ts := float64(day1.Unix() + int64(turn*60))
+		p := fmt.Sprintf("独特提问%d", turn)
+		aText := fmt.Sprintf("独特回复%d", turn)
+		if turn == 1 || turn == 16 {
+			p = "继续"
+			aText = "好了"
+		}
+		events2 = append(events2, record{"kind": "prompt", "ts": ts, "sid": "dup-16", "prompt": p})
+		stop := record{"kind": "stop", "ts": ts + 5, "sid": "dup-16", "stop_id": fmt.Sprintf("d16-%d", turn), "assistant": aText}
+		parts := buildContextPartsWithIgnored(stop, nil, events2, nil, nil, "", nil)
+		if turn == 17 {
+			turnBlocks := 0
+			for _, b := range parts.CacheBlocks {
+				if strings.HasPrefix(b, "<turn>\n") {
+					turnBlocks++
+				}
+			}
+			if turnBlocks != contextMinTurns {
+				t.Fatalf("turn 17 (Turn 1 == Turn 16) got %d turn blocks, want %d:\n%s",
+					turnBlocks, contextMinTurns, parts.CachePrefix)
+			}
+		}
+		events2 = append(events2, stop, record{
+			"kind": "prediction", "ts": ts + 6, "sid": "dup-16", "stop_id": fmt.Sprintf("d16-%d", turn),
+			"prefix_anchor": parts.PrefixAnchor, "prefix_style_day": parts.StyleDay, "text": "继续",
+		})
+	}
+}

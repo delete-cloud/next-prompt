@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -197,5 +198,437 @@ func TestDoctorWarnsOnShadowCapAndValidatesDays(t *testing.T) {
 		if _, err := a.doctor(bad, false); err == nil {
 			t.Errorf("a.doctor(%v, false) unexpectedly succeeded", bad)
 		}
+	}
+}
+
+func TestDoctorExitCodesAndReadOnly(t *testing.T) {
+	clearModelEnv(t)
+
+	t.Run("missing model exits 1 without creating data dir", func(t *testing.T) {
+		root := t.TempDir()
+		dataDir := filepath.Join(root, "never-created")
+		a := app{home: root, data: dataDir}
+		out, err := captureStdout(t, func() error {
+			code, err := a.doctor(7, false)
+			if err != nil {
+				return err
+			}
+			if code != 1 {
+				t.Fatalf("doctor code = %d, want 1", code)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if exists(dataDir) {
+			t.Fatalf("doctor must be strictly read-only, but created %s", dataDir)
+		}
+		if !strings.Contains(out, "no model configured") || !strings.Contains(out, "status: FAIL") {
+			t.Fatalf("unexpected doctor output:\n%s", out)
+		}
+	})
+
+	t.Run("invalid config exits 1", func(t *testing.T) {
+		a := app{home: t.TempDir(), data: t.TempDir()}
+		if err := os.WriteFile(a.path("config.json"), []byte("{broken"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		out, err := captureStdout(t, func() error {
+			code, err := a.doctor(7, false)
+			if err != nil {
+				return err
+			}
+			if code != 1 {
+				t.Fatalf("doctor code = %d, want 1", code)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out, "config.json:") || !strings.Contains(out, "status: FAIL") {
+			t.Fatalf("unexpected doctor output:\n%s", out)
+		}
+	})
+
+	t.Run("broken paseo path exits 1", func(t *testing.T) {
+		home := t.TempDir()
+		a := app{home: home, data: t.TempDir()}
+		if err := a.updateConfig("model", []string{"magpie:stub"}); err != nil {
+			t.Fatal(err)
+		}
+		paseoCfg := a.paseoConfigPath()
+		if !insidePath(home, paseoCfg) {
+			t.Fatalf("paseoConfigPath %q escaped temp home %q", paseoCfg, home)
+		}
+		if err := os.MkdirAll(filepath.Dir(paseoCfg), 0700); err != nil {
+			t.Fatal(err)
+		}
+		body := `{"pluginsEnabled":true,"plugins":{"next-prompt":{"source":"directory","path":"/no/such/paseo/plugin","enabled":true}}}`
+		if err := os.WriteFile(paseoCfg, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		out, err := captureStdout(t, func() error {
+			code, err := a.doctor(7, false)
+			if err != nil {
+				return err
+			}
+			if code != 1 {
+				t.Fatalf("doctor code = %d, want 1", code)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out, "BROKEN (missing path)") {
+			t.Fatalf("unexpected doctor output:\n%s", out)
+		}
+	})
+
+	t.Run("warnings only exits 0 and probe reflects connectivity", func(t *testing.T) {
+		failMode := false
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if failMode {
+				http.Error(w, "boom", http.StatusInternalServerError)
+				return
+			}
+			fmt.Fprint(w, `{"model":"stub","choices":[{"message":{"content":"<next>一起改掉吧</next>"}}]}`)
+		}))
+		defer server.Close()
+		t.Setenv("MAGPIE_BASE_URL", server.URL)
+		t.Setenv("MAGPIE_API_KEY", "fixture")
+
+		a := app{home: t.TempDir(), data: t.TempDir()}
+		if err := a.updateConfig("model", []string{"magpie:stub"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.toggle("disabled", true); err != nil {
+			t.Fatal(err)
+		}
+		now := timestamp(time.Now())
+		if err := a.append(
+			record{"v": 1, "kind": "prediction", "ts": now - 10, "sid": "s1", "stop_id": "st1", "source": "claude", "text": nil, "filter": "daily_cap"},
+			record{"v": 1, "kind": "prediction", "ts": now - 9, "sid": "s1", "stop_id": "st2", "source": "claude", "text": nil, "filter": "api_error"},
+		); err != nil {
+			t.Fatal(err)
+		}
+
+		out, err := captureStdout(t, func() error {
+			code, err := a.doctor(7, true)
+			if err != nil {
+				return err
+			}
+			if code != 0 {
+				t.Fatalf("warnings-only + passing probe code = %d, want 0", code)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{"probe: ok", "next-prompt is disabled", "api_error:", "daily_cap hit", "status: OK (3 warning(s))"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("doctor output missing %q\nfull output:\n%s", want, out)
+			}
+		}
+
+		failMode = true
+		out, err = captureStdout(t, func() error {
+			code, err := a.doctor(7, true)
+			if err != nil {
+				return err
+			}
+			if code != 1 {
+				t.Fatalf("failing probe code = %d, want 1", code)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out, "probe failed") || !strings.Contains(out, "status: FAIL") {
+			t.Fatalf("unexpected failing probe output:\n%s", out)
+		}
+	})
+}
+
+func TestDoctorClaudeLodySDKShadowFalsePositiveCarveOuts(t *testing.T) {
+	clearModelEnv(t)
+	now := timestamp(time.Now())
+	lodySDKHost := record{"host": "lody", "chain": []any{"claude", "Lody Helper"}, "env": record{"CLAUDE_CODE_ENTRYPOINT": "sdk-ts"}}
+	conferSDKHost := record{"host": "lody", "chain": []any{"grok", "confer", "Lody Helper"}, "env": record{"CLAUDE_CODE_ENTRYPOINT": "sdk-ts"}}
+
+	makeShadowTurns := func(source string, host record, delivered any, notified bool) []record {
+		var rows []record
+		for i := 0; i < 3; i++ {
+			id := fmt.Sprintf("%s-%d", source, i)
+			rows = append(rows, record{"v": 1, "kind": "stop", "ts": now - float64(60-i), "stop_id": id, "sid": "sess-" + source, "source": source, "host": host, "assistant": "done"})
+			pred := record{"v": 1, "kind": "prediction", "ts": now - float64(59-i), "stop_id": id, "sid": "sess-" + source, "source": source, "text": "继续", "filter": nil}
+			if delivered != nil {
+				pred["delivered"] = delivered
+			}
+			if notified {
+				pred["notified"] = true
+			}
+			rows = append(rows, pred)
+		}
+		return rows
+	}
+
+	for _, tc := range []struct {
+		name      string
+		setup     func(t *testing.T, a app)
+		wantWarn  bool
+		wantCheck string
+	}{
+		{
+			name: "real claude@lody sdk-ts shadow triggers warning",
+			setup: func(t *testing.T, a app) {
+				if err := a.append(makeShadowTurns("claude", lodySDKHost, nil, false)...); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantWarn:  true,
+			wantCheck: "claude@lody had 3 shadow predictions via sdk-ts without claude-np shim",
+		},
+		{
+			name: "confer inheriting sdk-ts does not warn",
+			setup: func(t *testing.T, a app) {
+				if err := a.append(makeShadowTurns("claude", conferSDKHost, nil, false)...); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantWarn: false,
+		},
+		{
+			name: "non-claude source inheriting sdk-ts does not warn",
+			setup: func(t *testing.T, a app) {
+				if err := a.append(makeShadowTurns("devin", lodySDKHost, nil, false)...); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantWarn: false,
+		},
+		{
+			name: "delivered=false (showNative) does not warn",
+			setup: func(t *testing.T, a app) {
+				if err := a.append(makeShadowTurns("claude", lodySDKHost, false, false)...); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantWarn:  false,
+			wantCheck: "claude@lody",
+		},
+		{
+			name: "notify marker suppresses warning",
+			setup: func(t *testing.T, a app) {
+				if err := a.toggle("notify", true); err != nil {
+					t.Fatal(err)
+				}
+				if err := a.append(makeShadowTurns("claude", lodySDKHost, nil, false)...); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantWarn: false,
+		},
+		{
+			name: "notified prediction suppresses warning",
+			setup: func(t *testing.T, a app) {
+				if err := a.append(makeShadowTurns("claude", lodySDKHost, nil, false)...); err != nil {
+					t.Fatal(err)
+				}
+				if err := a.append(
+					record{"v": 1, "kind": "stop", "ts": now - 10, "stop_id": "n1", "sid": "sess-claude", "source": "claude", "host": lodySDKHost, "assistant": "done"},
+					record{"v": 1, "kind": "prediction", "ts": now - 9, "stop_id": "n1", "sid": "sess-claude", "source": "claude", "text": "继续", "filter": nil, "notified": true},
+				); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantWarn: false,
+		},
+		{
+			name: "accepted paste event suppresses warning",
+			setup: func(t *testing.T, a app) {
+				if err := a.append(makeShadowTurns("claude", lodySDKHost, nil, false)...); err != nil {
+					t.Fatal(err)
+				}
+				if err := a.append(record{"v": 1, "kind": "accepted", "ts": now - 5, "stop_id": "claude-0", "source": "claude", "via": "paste"}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantWarn: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := app{home: t.TempDir(), data: t.TempDir()}
+			if err := a.updateConfig("model", []string{"magpie:stub"}); err != nil {
+				t.Fatal(err)
+			}
+			// The claude-np advice only applies when Claude suggestions are overridden.
+			if err := a.updateConfig("native_suggestions", map[string]string{"claude": "override"}); err != nil {
+				t.Fatal(err)
+			}
+			tc.setup(t, a)
+			out, err := captureStdout(t, func() error {
+				code, err := a.doctor(7, false)
+				if err != nil {
+					return err
+				}
+				if code != 0 {
+					t.Fatalf("doctor code = %d, want 0", code)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			hasWarn := strings.Contains(out, "without claude-np shim")
+			if hasWarn != tc.wantWarn {
+				t.Fatalf("claude-np warning = %v, want %v\nfull output:\n%s", hasWarn, tc.wantWarn, out)
+			}
+			if tc.wantCheck != "" && !strings.Contains(out, tc.wantCheck) {
+				t.Fatalf("output missing %q:\n%s", tc.wantCheck, out)
+			}
+		})
+	}
+}
+
+func TestV018EvalDoctorLegacyPaseoWarning(t *testing.T) {
+	clearModelEnv(t)
+	t.Setenv("PASEO_HOME", "")
+	t.Setenv("NEXT_PROMPT_T3_STATE", filepath.Join(t.TempDir(), "no-t3"))
+	t.Setenv("LODY_DATA_DIR", filepath.Join(t.TempDir(), "no-lody"))
+
+	t.Run("legacy existing paseo path emits non-fatal warning and exits 0", func(t *testing.T) {
+		a := scratchApp(t)
+		if err := a.updateConfig("model", []string{"magpie:stub"}); err != nil {
+			t.Fatal(err)
+		}
+		legacyDir := a.path("paseo-plugin")
+		if err := os.MkdirAll(legacyDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		paseoCfg := a.paseoConfigPath()
+		if err := os.MkdirAll(filepath.Dir(paseoCfg), 0700); err != nil {
+			t.Fatal(err)
+		}
+		body, _ := json.Marshal(record{
+			"pluginsEnabled": true,
+			"plugins": record{
+				"next-prompt": record{"source": "directory", "path": legacyDir, "enabled": true},
+			},
+		})
+		if err := os.WriteFile(paseoCfg, body, 0600); err != nil {
+			t.Fatal(err)
+		}
+		out, err := captureStdout(t, func() error {
+			code, err := a.doctor(7, false)
+			if err != nil {
+				return err
+			}
+			if code != 0 {
+				t.Fatalf("doctor code = %d, want 0 for legacy Paseo warning", code)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{"warnings:", legacyDir, "next-prompt install --only paseo", "status: OK (1 warning(s))"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("doctor output missing %q\nfull:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("managed runtime paseo path produces no warning", func(t *testing.T) {
+		a := scratchApp(t)
+		if err := a.updateConfig("model", []string{"magpie:stub"}); err != nil {
+			t.Fatal(err)
+		}
+		managedDir := a.paseoManagedPluginPath()
+		if err := os.MkdirAll(managedDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		paseoCfg := a.paseoConfigPath()
+		if err := os.MkdirAll(filepath.Dir(paseoCfg), 0700); err != nil {
+			t.Fatal(err)
+		}
+		body, _ := json.Marshal(record{
+			"pluginsEnabled": true,
+			"plugins": record{
+				"next-prompt": record{"source": "directory", "path": managedDir, "enabled": true},
+			},
+		})
+		if err := os.WriteFile(paseoCfg, body, 0600); err != nil {
+			t.Fatal(err)
+		}
+		out, err := captureStdout(t, func() error {
+			code, err := a.doctor(7, false)
+			if err != nil {
+				return err
+			}
+			if code != 0 {
+				t.Fatalf("doctor code = %d, want 0", code)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(out, "legacy") || strings.Contains(out, "warnings:") || !strings.Contains(out, "status: OK\n") {
+			t.Fatalf("unexpected warnings for managed Paseo path:\n%s", out)
+		}
+	})
+}
+
+func TestV019DoctorPaseoWarningDistinguishesUnmanagedCustomPath(t *testing.T) {
+	clearModelEnv(t)
+	t.Setenv("PASEO_HOME", "")
+	t.Setenv("NEXT_PROMPT_T3_STATE", filepath.Join(t.TempDir(), "no-t3"))
+	t.Setenv("LODY_DATA_DIR", filepath.Join(t.TempDir(), "no-lody"))
+
+	a := scratchApp(t)
+	if err := a.updateConfig("model", []string{"magpie:stub"}); err != nil {
+		t.Fatal(err)
+	}
+	customDir := filepath.Join(t.TempDir(), "my-custom-paseo-plugin")
+	if err := os.MkdirAll(customDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	paseoCfg := a.paseoConfigPath()
+	if err := os.MkdirAll(filepath.Dir(paseoCfg), 0700); err != nil {
+		t.Fatal(err)
+	}
+	body, _ := json.Marshal(record{
+		"pluginsEnabled": true,
+		"plugins": record{
+			"next-prompt": record{"source": "directory", "path": customDir, "enabled": true},
+		},
+	})
+	if err := os.WriteFile(paseoCfg, body, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := captureStdout(t, func() error {
+		code, err := a.doctor(7, false)
+		if err != nil {
+			return err
+		}
+		if code != 0 {
+			t.Fatalf("doctor code = %d, want 0", code)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, customDir) || !strings.Contains(out, "unmanaged") {
+		t.Fatalf("doctor output should flag unmanaged custom Paseo path:\n%s", out)
+	}
+	if strings.Contains(out, "next-prompt install --only paseo") {
+		t.Fatalf("doctor advised 'next-prompt install --only paseo' for an unmanaged Paseo path that install refuses to overwrite:\n%s", out)
 	}
 }

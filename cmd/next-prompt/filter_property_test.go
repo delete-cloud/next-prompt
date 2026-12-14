@@ -423,3 +423,153 @@ func TestClipTailZero(t *testing.T) {
 		t.Errorf("clip(100*'a', 10, 0) = %q, want %q", got, want)
 	}
 }
+
+func TestWaitBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		text string
+		want bool
+	}{
+		{"好，等账号恢复了再说", true},
+		{"等 HK 那边跑完再告诉我", true},
+		{"等 CI 过了就合并 #684", false},
+		{"等测试跑完，然后告诉我", false},
+		{"let me know when it's done", true},
+		{"wait for the build", true},
+		{"wait for the tests, then merge", false},
+		{"let me know when it's done and open the PR", false},
+		{"现在怎么样了", false},
+		{"继续", false},
+	} {
+		if got := isEmptyWait(tc.text); got != tc.want {
+			t.Errorf("isEmptyWait(%q) = %t, want %t", tc.text, got, tc.want)
+		}
+	}
+}
+
+func TestSelfActionBoundaries(t *testing.T) {
+	for _, text := range []string{"好，我去 T3 试一下", "我去看看灰字有没有显示", "好，我再点一次试试", "我试一下", "剩下的三项我来测一下", "好，我去断电重启一下", "行，等 codex 改完我试一下这条测试配置", "ok, I'll test it"} {
+		if !isSelfAction(text) || filterReason(text, "") == "" {
+			t.Errorf("%q should be filtered as the user's own next step, got %q", text, filterReason(text, ""))
+		}
+	}
+	for _, text := range []string{"你帮我测一下", "你可以用 auv 帮我测一下 t3 code 里的表现？", "G4 做完把切换清单发我看", "12 月 3 日提醒我再看一下 review 进展", "我看过了，灰字正常", "Raycast 快捷键我试了，还能用", "先给 llama.cpp 起草一个 issue，我看看再发", "那这个 bug 对我 Mac 上跑 TensorFold 有影响吗", "嗯，那应该是我不小心点的", "哦，这个确实是我点的重启", "可以，开始吧", "继续", "下一步呢"} {
+		if isSelfAction(text) {
+			t.Errorf("isSelfAction(%q) = true, want false", text)
+		}
+	}
+	if got := filterReason("好，我去 T3 试一下", "还剩 T3 按 Tab，要你在界面上试一下。"); got != "self_action" {
+		t.Errorf("reason = %q, want self_action", got)
+	}
+	if got := filterReason("我自己测一下", "你自己测，还是我来测？"); got != "" {
+		t.Errorf("an answer to the agent's question was filtered as %q", got)
+	}
+}
+
+func TestV018EvalFilterFalsePositiveRefinements(t *testing.T) {
+	t.Run("hash issue refs allowed while markdown headings rejected", func(t *testing.T) {
+		for _, allow := range []string{
+			"#714 装到 o6n 和 HK 吧",
+			"#123 merge it now",
+			"#42 check CI logs",
+		} {
+			if got := filterReason(allow, ""); got != "" {
+				t.Errorf("filterReason(%q) = %q, want allowed (\"\")", allow, got)
+			}
+		}
+		for _, block := range []string{
+			"# Heading",
+			"## Subheading",
+			"### 标题",
+			"#\tTab heading",
+			"- bullet item",
+			"* bullet item",
+		} {
+			if got := filterReason(block, ""); got != "formatting" {
+				t.Errorf("filterReason(%q) = %q, want \"formatting\"", block, got)
+			}
+		}
+	})
+
+	t.Run("agentVoice refines 我已 without blocking user status phrasing", func(t *testing.T) {
+		for _, allow := range []string{
+			"我已经重新登录过了，还是连不上",
+			"我已经重启了，还是报错",
+			"我已经切到 main 分支了",
+			"我已经点完授权了，继续",
+			"我已登录，你继续测",
+		} {
+			if got := filterReason(allow, ""); got != "" {
+				t.Errorf("filterReason(%q) = %q, want allowed (\"\")", allow, got)
+			}
+		}
+		for _, block := range []string{
+			"我已完成修改",
+			"我已经完成修改",
+			"我已经帮你修复了",
+			"我已为你更新了配置",
+			"我已提交并推送",
+			"我已经修复了这个问题",
+			"我已将修改推送到远程",
+		} {
+			if got := filterReason(block, ""); got != "agent_voice" {
+				t.Errorf("filterReason(%q) = %q, want \"agent_voice\"", block, got)
+			}
+		}
+	})
+
+	t.Run("single option replies allowed only when assistant offers choices", func(t *testing.T) {
+		for _, tc := range []struct {
+			text      string
+			assistant string
+			want      string
+		}{
+			{"A", "选 A 还是 B？", ""},
+			{"B", "Should we pick option A or B?", ""},
+			{"1", "Which approach do you prefer?\n1. Direct fix\n2. Add flag", ""},
+			{"2", "有两个方案：\n方案 1：直接改\n方案 2：加开关", ""},
+			{"a", "Choose option a or b", ""},
+			{"A", "Tests passed.", "too_few_words"},
+			{"a", "", "too_few_words"},
+			{"1", "I made two changes:\n1. Fixed filter.go\n2. Updated tests", "too_few_words"},
+			{"x", "选 A 还是 B？", "too_few_words"},
+			{"foo", "选 A 还是 B？", "too_few_words"},
+		} {
+			if got := filterReason(tc.text, tc.assistant); got != tc.want {
+				t.Errorf("filterReason(%q, %q) = %q, want %q", tc.text, tc.assistant, got, tc.want)
+			}
+		}
+	})
+}
+
+func TestV019OptionReplyRejectsBareNonChoiceQuestions(t *testing.T) {
+	for _, tc := range []struct {
+		text      string
+		assistant string
+		want      string
+	}{
+		// Bare non-choice questions & statements must NOT unlock single-letter/digit option replies.
+		{"A", "What happened?", "too_few_words"},
+		{"1", "Did you check the logs?", "too_few_words"},
+		{"B", "为什么报错了？", "too_few_words"},
+		{"2", "CI 过了吗？", "too_few_words"},
+		{"A", "Ready to push now?", "too_few_words"},
+		{"1", "Should I commit or wait?", "too_few_words"},
+		{"A", "Run SELECT * FROM users.", "too_few_words"},
+		{"1", "Run SELECT 1", "too_few_words"},
+		{"1", "SELECT 1 FROM dual", "too_few_words"},
+		{"A", "Pick a file to edit.", "too_few_words"},
+		{"B", "I prefer Go.", "too_few_words"},
+		{"1", "I'll pick up the logs later.", "too_few_words"},
+		// Actual choice cues / enumerated option questions still allowed.
+		{"A", "选 A 还是 B？", ""},
+		{"2", "你要 1 还是 2？", ""},
+		{"1", "下一步怎么做？\n1. 直接提交\n2. 先跑测试", ""},
+		{"B", "Pick A or B?", ""},
+		{"2", "Which one?\n1. Keep old\n2. Switch", ""},
+		{"1", "Please choose one:\n1. Direct fix\n2. Add flag", ""},
+	} {
+		if got := filterReason(tc.text, tc.assistant); got != tc.want {
+			t.Errorf("filterReason(%q, %q) = %q, want %q", tc.text, tc.assistant, got, tc.want)
+		}
+	}
+}
