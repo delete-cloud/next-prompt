@@ -108,18 +108,7 @@ func (a app) judgeOne(ctx context.Context, cfg configuration, chain []string, in
 }
 
 func (a app) evaluationLock(name string) (*os.File, error) {
-	if err := a.ensureDirs(); err != nil {
-		return nil, err
-	}
-	f, err := os.OpenFile(a.path("."+name+".lock"), os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return nil, err
-	}
-	if err := flock(f, lockExclusive); err != nil {
-		f.Close()
-		return nil, err
-	}
-	return f, nil
+	return a.acquireLock("." + name + ".lock")
 }
 
 func (a app) judgeNew(items []judgeItem, cfg configuration, judges map[judgeID]string, events []record) (int, error) {

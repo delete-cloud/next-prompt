@@ -186,17 +186,11 @@ func (a app) reserveDailyCap(cap int, recent []record, shadow bool) (bool, strin
 	if cap <= 0 {
 		return false, "daily_cap", nil
 	}
-	if err := a.ensureDirs(); err != nil {
-		return false, "", err
-	}
-	lock, err := os.OpenFile(a.path(".next-prompt-daily-cap.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	lock, err := a.acquireLock(".next-prompt-daily-cap.lock")
 	if err != nil {
 		return false, "", err
 	}
 	defer lock.Close()
-	if err := flock(lock, lockExclusive); err != nil {
-		return false, "", err
-	}
 	today := time.Now().Format("2006-01-02")
 	type capState struct {
 		Day   string `json:"day"`

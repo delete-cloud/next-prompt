@@ -8,10 +8,10 @@
 // server, and a server started by another program ignores Node environment variables. So the desktop app's
 // built-in server never loads this file; only a server started with the flag above does.
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, appendFileSync, constants, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { isAcpAdapterSource, patchAcpAdapter } from "./patch.mjs";
 
 const entry = process.argv[1] ?? "";
@@ -29,6 +29,56 @@ const log = (message) => {
 	} catch {}
 };
 
+function isExecutableFile(path) {
+	try {
+		accessSync(path, constants.X_OK);
+		return statSync(path).isFile();
+	} catch {
+		return false;
+	}
+}
+
+export function sanitizeAppleScriptText(text) {
+	return String(text).replace(/[\x00-\x1f\x7f]/g, " ");
+}
+
+function findUnixCommand(name, envPath, isExecutable) {
+	for (const dir of (envPath || "").split(":")) {
+		if (!dir) continue;
+		const candidate = posix.join(dir, name);
+		if (isExecutable(candidate)) return candidate;
+	}
+	return null;
+}
+
+export function resolveAlertCommand(
+	title,
+	message,
+	{ platform = process.platform, env = process.env, isExecutable = isExecutableFile } = {},
+) {
+	if (env.NEXT_PROMPT_NOTIFIER) {
+		return [env.NEXT_PROMPT_NOTIFIER, [title, message]];
+	}
+	if (platform === "darwin") {
+		const notifier = ["/opt/homebrew/bin/terminal-notifier", "/usr/local/bin/terminal-notifier"].find((p) => isExecutable(p));
+		if (notifier) {
+			return [notifier, ["-title", title, "-message", message, "-group", "next-prompt-t3"]];
+		}
+		if (!isExecutable("/usr/bin/osascript")) return null;
+		const safeMessage = sanitizeAppleScriptText(message);
+		const safeTitle = sanitizeAppleScriptText(title);
+		return ["/usr/bin/osascript", ["-e", `display notification ${JSON.stringify(safeMessage)} with title ${JSON.stringify(safeTitle)}`]];
+	}
+	if (platform === "linux") {
+		const notifySend =
+			findUnixCommand("notify-send", env.PATH, isExecutable) ??
+			(isExecutable("/usr/bin/notify-send") ? "/usr/bin/notify-send" : null);
+		if (!notifySend) return null;
+		return [notifySend, [title, message]];
+	}
+	return null;
+}
+
 // A T3 Code update can move the code the patch looks for; it then changes nothing, and T3 Code shows no
 // suggestions. Say so once per server file (a build), and forget it once a build patches again.
 const ALERTED = join(state, "alerted");
@@ -39,13 +89,13 @@ const alert = (file, reason) => {
 		writeFileSync(ALERTED, `${file}\n`);
 		const title = "next-prompt: T3 Code 补丁未生效";
 		const message = `T3 Code 更新后代码变了（${reason}），T3 里暂时没有输入建议。详情：next-prompt status`;
-		const notifier = ["/opt/homebrew/bin/terminal-notifier", "/usr/local/bin/terminal-notifier"].find((p) => existsSync(p));
-		const [cmd, args] = process.env.NEXT_PROMPT_NOTIFIER
-			? [process.env.NEXT_PROMPT_NOTIFIER, [title, message]]
-			: notifier
-				? [notifier, ["-title", title, "-message", message, "-group", "next-prompt-t3"]]
-				: ["/usr/bin/osascript", ["-e", `display notification ${JSON.stringify(message)} with title ${JSON.stringify(title)}`]];
-		const child = spawn(cmd, args, { detached: true, stdio: "ignore" });
+		const resolved = resolveAlertCommand(title, message);
+		if (!resolved) {
+			log(`alert skipped (no notifier on ${process.platform})`);
+			return;
+		}
+		const [cmd, args] = resolved;
+		const child = spawn(cmd, args, { detached: process.platform !== "win32", stdio: "ignore", windowsHide: true });
 		child.on("error", (error) => log(`alert spawn failed ${error}`));
 		child.unref();
 	} catch (error) {

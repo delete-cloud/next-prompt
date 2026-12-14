@@ -26,16 +26,6 @@ func claudePlatform() string {
 	return lodyPlatform(runtime.GOOS, runtime.GOARCH)
 }
 
-func lodyPlatform(goos, arch string) string {
-	if goos == "windows" {
-		goos = "win32"
-	}
-	if arch == "amd64" {
-		arch = "x64"
-	}
-	return goos + "-" + arch
-}
-
 var claudeReleasePattern = regexp.MustCompile(`^([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$`)
 var numericVersionLabel = regexp.MustCompile(`^[0-9]+$`)
 
@@ -99,11 +89,6 @@ func realClaudeExecutable(path string, self os.FileInfo) string {
 	return absolute
 }
 
-func insidePath(root, path string) bool {
-	relative, err := filepath.Rel(root, path)
-	return err == nil && relative != "." && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))
-}
-
 func (a app) realClaude(self os.FileInfo) string {
 	if override := os.Getenv("NEXT_PROMPT_CLAUDE_REAL"); override != "" {
 		if real := realClaudeExecutable(override, self); real != "" {
@@ -162,11 +147,6 @@ func (a app) realClaude(self os.FileInfo) string {
 		return selected
 	}
 	return realClaudeExecutable(filepath.Join(a.home, ".local", "bin", command), self)
-}
-
-func globPaths(pattern string) []string {
-	paths, _ := filepath.Glob(pattern)
-	return paths
 }
 
 func claudeOption(args []string, names ...string) string {

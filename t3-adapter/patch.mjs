@@ -8,7 +8,7 @@
 //   3. in the ACP adapter, one line where a turn starts and one where it has settled, telling the registry about
 //      them. When the turn completed, the registry turns the suggestion into T3 Code's own
 //      `prompt_suggestion.updated` event for that turn, through the adapter's `emitProviderEvent`.
-// The wire format is the one Lody uses, so np_acp_shim.py serves both hosts unchanged.
+// The wire format is the one Lody uses, so `next-prompt acp-shim` serves both hosts unchanged.
 //
 // The inserted code only calls the registry and names T3 Code's own source identifiers (`context`, `settledStatus`,
 // `emitProviderEvent`, `driver`, `notification`); it borrows no bundler-generated name, so a new build has to change
@@ -28,16 +28,26 @@ export const MARK = "next-prompt:t3-adapter";
 export const REGISTRY = `
 /* ${MARK}: registry for next-prompt suggestions (see next-prompt/t3-adapter). */
 globalThis.__nextPromptT3 ??= (() => {
+	const MAX_SESSIONS = 256;
 	const sessions = new Map();
-	const state = (id) => {
-		let s = sessions.get(id);
-		if (s === undefined) sessions.set(id, s = { settled: null, pending: null });
+	const touch = (id, s) => {
+		sessions.delete(id);
+		sessions.set(id, s);
+		while (sessions.size > MAX_SESSIONS) {
+			const oldest = sessions.keys().next().value;
+			if (oldest === undefined) break;
+			sessions.delete(oldest);
+		}
 		return s;
+	};
+	const state = (id) => {
+		const s = sessions.get(id);
+		return touch(id, s === undefined ? { settled: null, pending: null } : s);
 	};
 	const emit = (s, text) => s.settled.emit({ type: "prompt_suggestion.updated", driver: s.settled.driver, threadId: s.settled.threadId, runId: s.settled.runId, text });
 	return {
 		started(id) {
-			if (typeof id === "string") sessions.set(id, { settled: null, pending: null });
+			if (typeof id === "string") touch(id, { settled: null, pending: null });
 		},
 		settled(id, turn, emitProviderEvent, driver) {
 			if (typeof id !== "string") return null;
@@ -116,9 +126,147 @@ function validatePatchedModule(source) {
 	}
 }
 
+const REGEX_PRECEDING_KEYWORDS = new Set([
+	"return", "throw", "case", "else", "do", "yield", "await", "typeof", "void", "delete", "in", "of", "instanceof", "new",
+]);
+
+function lastCodeChar(before) {
+	let last = "";
+	let i = 0;
+	const n = before.length;
+	let canStartRegex = true;
+	const templateBraces = [];
+
+	const scanTemplateTail = () => {
+		while (i < n) {
+			const c = before[i];
+			if (c === "\\") {
+				i += 2;
+				continue;
+			}
+			if (c === "`") {
+				i++;
+				last = "`";
+				canStartRegex = false;
+				return;
+			}
+			if (c === "$" && before[i + 1] === "{") {
+				i += 2;
+				templateBraces.push(0);
+				last = "{";
+				canStartRegex = true;
+				return;
+			}
+			i++;
+		}
+		last = "";
+	};
+
+	while (i < n) {
+		const ch = before[i];
+		const next = before[i + 1];
+		if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n" || ch === "\f" || ch === "\v") {
+			i++;
+			continue;
+		}
+		if (ch === "/" && next === "/") {
+			i += 2;
+			while (i < n && before[i] !== "\n") i++;
+			continue;
+		}
+		if (ch === "/" && next === "*") {
+			const close = before.indexOf("*/", i + 2);
+			if (close < 0) return "";
+			i = close + 2;
+			continue;
+		}
+		if (ch === "'" || ch === '"') {
+			const quote = ch;
+			i++;
+			while (i < n) {
+				if (before[i] === "\\") {
+					i += 2;
+					continue;
+				}
+				if (before[i] === quote) {
+					i++;
+					break;
+				}
+				i++;
+			}
+			last = quote;
+			canStartRegex = false;
+			continue;
+		}
+		if (ch === "`") {
+			i++;
+			scanTemplateTail();
+			continue;
+		}
+		if (ch === "/" && canStartRegex) {
+			i++;
+			let inClass = false;
+			while (i < n && before[i] !== "\n") {
+				if (before[i] === "\\") {
+					i += 2;
+					continue;
+				}
+				if (before[i] === "[") inClass = true;
+				else if (before[i] === "]") inClass = false;
+				else if (before[i] === "/" && !inClass) {
+					i++;
+					break;
+				}
+				i++;
+			}
+			last = "/";
+			canStartRegex = false;
+			continue;
+		}
+		if (/[A-Za-z_$]/.test(ch)) {
+			const start = i;
+			i++;
+			while (i < n && /[A-Za-z0-9_$]/.test(before[i])) i++;
+			const word = before.slice(start, i);
+			last = word[word.length - 1];
+			canStartRegex = REGEX_PRECEDING_KEYWORDS.has(word);
+			continue;
+		}
+		if (/[0-9]/.test(ch)) {
+			i++;
+			while (i < n && /[0-9A-Za-z_.]/.test(before[i])) i++;
+			last = before[i - 1];
+			canStartRegex = false;
+			continue;
+		}
+		if (ch === "{" && templateBraces.length > 0) {
+			templateBraces[templateBraces.length - 1]++;
+			last = "{";
+			canStartRegex = true;
+			i++;
+			continue;
+		}
+		if (ch === "}" && templateBraces.length > 0) {
+			i++;
+			if (templateBraces[templateBraces.length - 1] > 0) {
+				templateBraces[templateBraces.length - 1]--;
+				last = "}";
+				canStartRegex = true;
+			} else {
+				templateBraces.pop();
+				scanTemplateTail();
+			}
+			continue;
+		}
+		last = ch;
+		canStartRegex = !(ch === ")" || ch === "]");
+		i++;
+	}
+	return last;
+}
+
 function hasStatementListBoundary(before) {
-	const trimmed = before.trimEnd();
-	const prev = trimmed[trimmed.length - 1] || "";
+	const prev = lastCodeChar(before);
 	return prev === "{" || prev === ";" || prev === "}";
 }
 
@@ -239,9 +387,9 @@ export function patchAcpAdapter(source) {
 
 	const anchors = {
 		capability: once(adapter, /\.\.\.flavor\.clientCapabilitiesMeta \? \{ _meta: flavor\.clientCapabilitiesMeta \} : \{\}/),
-		started: once(adapter, /^([ \t]*)yield\* [\w$]+\(activeTurn, context\);\n/m),
-		settled: once(adapter, /^([ \t]*)yield\* [\w$]+\(activeTurn, null\);\n/m),
-		received: once(client, /^[ \t]*case "ExtNotification": \{\n([ \t]*)const handler = extNotificationHandlers\.get\(notification\.method\);\n/m),
+		started: once(adapter, /^([ \t]*)yield\* [\w$]+\(activeTurn, context\);\r?\n/m),
+		settled: once(adapter, /^([ \t]*)yield\* [\w$]+\(activeTurn, null\);\r?\n/m),
+		received: once(client, /^([ \t]*case "ExtNotification": \{\r?\n)([ \t]*)const handler = extNotificationHandlers\.get\(notification\.method\);\r?\n/m),
 	};
 	const missing = Object.entries(anchors).filter(([, m]) => m === null).map(([name]) => name);
 	if (missing.length > 0) return fail(`anchors not found: ${missing.join(", ")}`);
@@ -283,13 +431,13 @@ export function patchAcpAdapter(source) {
 	for (const e of adapterEdits.sort((x, y) => y.at - x.at)) patchedAdapter = patchedAdapter.slice(0, e.at) + e.insert + patchedAdapter.slice(e.at + e.remove);
 	patchedAdapter = ADAPTER + REGISTRY + patchedAdapter.slice(ADAPTER.length);
 
-	const indent = received[1];
+	const indent = received[2];
 	const tap =
 		`${indent}if (notification.method === ${JSON.stringify(METHOD)} && globalThis.__nextPromptT3) { ${tag}\n` +
 		`${indent}\tconst __np = globalThis.__nextPromptT3.received(notification.params);\n` +
 		`${indent}\tif (__np) return __np;\n` +
 		`${indent}}\n`;
-	const at = received.index + received[0].length - received[0].split("\n").slice(-2)[0].length - 1;
+	const at = received.index + received[1].length;
 	const patchedClient = client.slice(0, at) + tap + client.slice(at);
 
 	const parts = [

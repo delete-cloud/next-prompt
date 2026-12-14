@@ -302,7 +302,7 @@ func TestACPLinePumpPreservesOversizedAndPartialLines(t *testing.T) {
 
 func TestACPFileLockDoesNotBlockWireOrDrain(t *testing.T) {
 	f := newACPWireFixture(t, "继续")
-	writer, err := f.app.openEvents(os.O_WRONLY|os.O_CREATE|os.O_APPEND, lockExclusive)
+	writer, err := f.app.openEvents(os.O_RDWR|os.O_CREATE, lockExclusive)
 	if err != nil {
 		t.Fatal(err)
 	}

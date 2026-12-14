@@ -3,11 +3,15 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve as resolvePath } from "node:path";
+import { pathToFileURL } from "node:url";
 import vm from "node:vm";
 
-const SRC = process.argv[2];
-const { isAcpAdapterSource, patchAcpAdapter, REGISTRY, MARK, METHOD, extractSyntaxError } = await import(`file://${SRC}/t3-adapter/patch.mjs`);
+const SRC = resolvePath(process.argv[2]);
+const patchUrl = pathToFileURL(join(SRC, "t3-adapter", "patch.mjs")).href;
+const hookUrl = pathToFileURL(join(SRC, "t3-adapter", "hook.mjs")).href;
+const { isAcpAdapterSource, patchAcpAdapter, REGISTRY, MARK, METHOD, extractSyntaxError } = await import(patchUrl);
+const hookMod = await import(hookUrl);
 const failures = [];
 const check = (ok, what) => {
 	console.log(`${ok ? "ok  " : "FAIL"} ${what}`);
@@ -40,6 +44,35 @@ np.received(msg("s2", ""));
 check(np.settled("s2", turn, emit, "agy") === null, "empty text withdraws a waiting suggestion");
 check(np.received({ sessionId: "s1", result: { type: "failed" } }) === null && np.received(null) === null, "malformed params are ignored");
 check(np.received(msg("other", "z")) === null, "a session never seen only waits");
+
+// --- registry LRU cap (256 entries)
+{
+	const lg = {};
+	vm.runInNewContext(REGISTRY, { globalThis: lg });
+	const lnp = lg.__nextPromptT3;
+	for (let i = 0; i < 256; i++) {
+		lnp.started(`lru-${i}`);
+		lnp.settled(`lru-${i}`, { threadId: `th-${i}`, runId: `run-${i}` }, emit, "devin");
+	}
+	// Access lru-0 via received() to refresh its recency; lru-1 becomes the oldest.
+	const touched = lnp.received(msg("lru-0", "touch"));
+	check(touched?.emitted?.text === "touch", "LRU: refreshing oldest session emits while still cached");
+	// Insert 257th session; should evict lru-1 (least recently used), keeping lru-0 and lru-256.
+	lnp.started("lru-256");
+	lnp.settled("lru-256", { threadId: "th-256", runId: "run-256" }, emit, "devin");
+	check(lnp.received(msg("lru-1", "evicted")) === null, "LRU: 257th session evicts least-recently-used entry (lru-1)");
+	check(lnp.received(msg("lru-0", "still-cached"))?.emitted?.text === "still-cached", "LRU: recently accessed session (lru-0) survives eviction");
+	check(lnp.received(msg("lru-256", "newest"))?.emitted?.text === "newest", "LRU: newest session (lru-256) is retained");
+	// Verify started()/settled() also refresh recency and cap holds across many insertions.
+	lnp.started("lru-2");
+	lnp.settled("lru-2", { threadId: "th-2", runId: "run-2" }, emit, "devin");
+	for (let i = 257; i < 310; i++) {
+		lnp.started(`lru-${i}`);
+		lnp.settled(`lru-${i}`, { threadId: `th-${i}`, runId: `run-${i}` }, emit, "devin");
+	}
+	check(lnp.received(msg("lru-3", "gone")) === null, "LRU: old sessions beyond 256 window are evicted");
+	check(lnp.received(msg("lru-2", "kept"))?.emitted?.text === "kept", "LRU: session refreshed via started()/settled() survives earlier evictions");
+}
 
 // --- synthetic bundle
 const client = `// ../../packages/effect-acp/src/client.ts
@@ -80,6 +113,17 @@ r = patchAcpAdapter(adapter);
 check(!r.applied && r.reason === "ACP client section not found", "without the ACP client the adapter is left alone");
 r = patchAcpAdapter(bundle.replace("$2", "$9"));
 check(r.applied, "bundler-renamed helpers do not matter");
+
+// --- unminified CRLF bundle
+{
+	const crlfBundle = bundle.replace(/\n/g, "\r\n");
+	const cr = patchAcpAdapter(crlfBundle);
+	check(cr.applied && cr.source.split(MARK).length - 1 === 5, `unminified CRLF bundle is patched at every anchor (${cr.reason})`);
+	check(
+		cr.applied && cr.source.includes(`if (notification.method === ${JSON.stringify(METHOD)}`) && cr.source.indexOf(METHOD) < cr.source.indexOf("const handler"),
+		"unminified CRLF bundle places tap before registered handlers",
+	);
+}
 
 // --- synthetic minified bundle (rolldown / T3 Code Nightly)
 const minBundle = `#!/usr/bin/env node
@@ -163,6 +207,139 @@ const nonMinBraceless = bundle.replace(
 r = patchAcpAdapter(nonMinBraceless);
 check(!r.applied && r.source === nonMinBraceless, "non-minified braceless if/else around settled clear is rejected unchanged");
 
+// --- comments before settled clear
+{
+	const withLineComment = bundle.replace(
+		"\tyield* set$2(activeTurn, null);\n",
+		"\t// clear active turn\n\tyield* set$2(activeTurn, null);\n",
+	);
+	check(patchAcpAdapter(withLineComment).applied, "non-minified line comment before settled clear is accepted");
+
+	const withTrailingLineComment = bundle.replace(
+		"\tif (context.input.runId) {}\n",
+		"\tif (context.input.runId) {} // trailing comment\n",
+	);
+	check(patchAcpAdapter(withTrailingLineComment).applied, "non-minified trailing line comment on previous line is accepted");
+
+	const withBlockComment = bundle.replace(
+		"\tyield* set$2(activeTurn, null);\n",
+		"\t/* multi-line\n\t   // comment inside block\n\t*/\n\tyield* set$2(activeTurn, null);\n",
+	);
+	check(patchAcpAdapter(withBlockComment).applied, "non-minified multi-line block comment before settled clear is accepted");
+
+	const withUrlString = bundle.replace(
+		"\tif (context.input.runId) {}\n",
+		'\tconst url = "https://example.com";\n\tif (context.input.runId) {}\n',
+	);
+	check(patchAcpAdapter(withUrlString).applied, "string literal with // before settled clear is accepted");
+
+	const minWithBlockComment = minBundle.replace(
+		"if(yield*ig(E,null),",
+		"/* clear */if(yield*ig(E,null),",
+	);
+	check(patchAcpAdapter(minWithBlockComment).applied, "minified block comment before settled clear is accepted");
+
+	const bracelessLineComment = bundle.replace(
+		"\tyield* set$2(activeTurn, null);\n",
+		'\tif (status === "completed") // only on completed\n\tyield* set$2(activeTurn, null);\n\telse void 0;\n',
+	);
+	r = patchAcpAdapter(bracelessLineComment);
+	check(!r.applied && r.source === bracelessLineComment, "braceless if with line comment before settled clear is still rejected");
+
+	const bracelessBlockSemi = bundle.replace(
+		"\tyield* set$2(activeTurn, null);\n",
+		'\tif (status === "completed") /* ; */\n\tyield* set$2(activeTurn, null);\n\telse void 0;\n',
+	);
+	r = patchAcpAdapter(bracelessBlockSemi);
+	check(!r.applied && r.source === bracelessBlockSemi, "braceless if with /* ; */ comment before settled clear is still rejected");
+
+	const bracelessLineCommentStarSlash = bundle.replace(
+		"\tyield* set$2(activeTurn, null);\n",
+		'\tif (status === "completed") // foo */\n\tyield* set$2(activeTurn, null);\n\telse void 0;\n',
+	);
+	r = patchAcpAdapter(bracelessLineCommentStarSlash);
+	check(!r.applied && r.source === bracelessLineCommentStarSlash, "braceless if with // ... */ comment before settled clear is still rejected");
+}
+
+// --- hook.mjs: AppleScript sanitization and cross-platform alert resolution
+check(typeof hookMod.sanitizeAppleScriptText === "function", "hook.mjs exports sanitizeAppleScriptText");
+check(typeof hookMod.resolveAlertCommand === "function", "hook.mjs exports resolveAlertCommand");
+if (typeof hookMod.sanitizeAppleScriptText === "function" && typeof hookMod.resolveAlertCommand === "function") {
+	const { sanitizeAppleScriptText, resolveAlertCommand } = hookMod;
+	const dirty = 'bad\nline\r\t\x00\x08\x0c\x1b\x7f"quoted"\\slash';
+	const clean = sanitizeAppleScriptText(dirty);
+	check(!/[\x00-\x1f\x7f]/.test(clean) && clean.includes('"quoted"\\slash'), `sanitizeAppleScriptText replaces all control chars (got ${JSON.stringify(clean)})`);
+
+	const only = (...paths) => (p) => paths.includes(p);
+	const macOsascript = resolveAlertCommand("title\n1", "reason\x00\x1b\x7f\r\nend", {
+		platform: "darwin",
+		env: {},
+		isExecutable: only("/usr/bin/osascript"),
+	});
+	check(
+		macOsascript !== null &&
+			macOsascript[0] === "/usr/bin/osascript" &&
+			macOsascript[1][0] === "-e" &&
+			!/\\u00|\\[nrtbf]/.test(macOsascript[1][1]) &&
+			macOsascript[1][1].includes("display notification"),
+		`darwin osascript fallback sanitizes control chars (${macOsascript?.[1]?.[1]})`,
+	);
+
+	const macTn = resolveAlertCommand("t", "m", {
+		platform: "darwin",
+		env: {},
+		isExecutable: only("/opt/homebrew/bin/terminal-notifier", "/usr/bin/osascript"),
+	});
+	check(
+		macTn !== null && macTn[0] === "/opt/homebrew/bin/terminal-notifier" && macTn[1].includes("-group"),
+		"darwin prefers terminal-notifier when available",
+	);
+
+	const linuxPath = resolveAlertCommand("t", "m", {
+		platform: "linux",
+		env: { PATH: "/custom/bin:/usr/local/bin" },
+		isExecutable: only("/custom/bin/notify-send", "/opt/homebrew/bin/terminal-notifier", "/usr/bin/osascript"),
+	});
+	check(
+		linuxPath !== null && linuxPath[0] === "/custom/bin/notify-send" && linuxPath[1][0] === "t" && linuxPath[1][1] === "m",
+		"linux uses notify-send from PATH and never macOS tools",
+	);
+
+	const linuxFallback = resolveAlertCommand("t", "m", {
+		platform: "linux",
+		env: { PATH: "/empty" },
+		isExecutable: only("/usr/bin/notify-send"),
+	});
+	check(
+		linuxFallback !== null && linuxFallback[0] === "/usr/bin/notify-send",
+		"linux falls back to /usr/bin/notify-send when not on PATH",
+	);
+
+	const linuxNone = resolveAlertCommand("t", "m", {
+		platform: "linux",
+		env: { PATH: "/empty" },
+		isExecutable: only("/opt/homebrew/bin/terminal-notifier", "/usr/bin/osascript"),
+	});
+	check(linuxNone === null, "linux without notify-send skips alert cleanly instead of spawning macOS tools");
+
+	const winNone = resolveAlertCommand("t", "m", {
+		platform: "win32",
+		env: { PATH: "C:\\Windows" },
+		isExecutable: only("/opt/homebrew/bin/terminal-notifier", "/usr/bin/osascript", "/usr/bin/notify-send"),
+	});
+	check(winNone === null, "win32 without NEXT_PROMPT_NOTIFIER skips alert cleanly");
+
+	const winOverride = resolveAlertCommand("t", "m", {
+		platform: "win32",
+		env: { NEXT_PROMPT_NOTIFIER: "C:\\notify.exe" },
+		isExecutable: () => false,
+	});
+	check(
+		winOverride !== null && winOverride[0] === "C:\\notify.exe" && winOverride[1][0] === "t" && winOverride[1][1] === "m",
+		"NEXT_PROMPT_NOTIFIER override works on win32",
+	);
+}
+
 // --- Windows CRLF stderr sanitization in validatePatchedModule
 check(typeof extractSyntaxError === "function", "extractSyntaxError helper is exported");
 if (typeof extractSyntaxError === "function") {
@@ -194,7 +371,7 @@ if (typeof extractSyntaxError === "function") {
 		let hookCrashed = false;
 		let crashDetail = "";
 		try {
-			execFileSync(process.execPath, ["--import", `file://${SRC}/t3-adapter/hook.mjs`, binPath], {
+			execFileSync(process.execPath, ["--import", hookUrl, binPath], {
 				env,
 				stdio: ["ignore", "pipe", "pipe"],
 				timeout: 5000,

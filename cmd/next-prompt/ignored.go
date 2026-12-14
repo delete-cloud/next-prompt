@@ -115,15 +115,7 @@ func (a app) writeIgnoredFile(sids map[string]bool, offset int64) error {
 }
 
 func (a app) openIgnoredLock() (*os.File, error) {
-	f, err := os.OpenFile(a.path(".next-prompt-ignored.lock"), os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return nil, err
-	}
-	if err := flock(f, lockExclusive); err != nil {
-		f.Close()
-		return nil, err
-	}
-	return f, nil
+	return a.acquireLock(".next-prompt-ignored.lock")
 }
 
 // scanIgnoredFromOffset reads events.jsonl from offset to EOF on an already-locked descriptor

@@ -5,6 +5,7 @@
 // Imports the .ts source directly, which needs Node's built-in type stripping (Node 22.18+ / 23.6+).
 // Runs on macOS, Linux and Windows; the core stub is a Node script, so no shell is needed.
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve as resolvePath, win32 } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -24,38 +25,100 @@ const skip = (label) => console.log(`SKIP [paseo] ${label}`);
 const stubJs = `"use strict";
 const fs = require("node:fs");
 const path = require("node:path");
+const { spawn } = require("node:child_process");
 const dir = process.env.NP_STUB_DIR;
 const mode = fs.readFileSync(path.join(dir, "mode"), "utf8").trim();
-if (mode === "answer") {
-	process.stdin.resume();
-	process.stdin.on("end", () => process.stdout.write('{"type":"clear","session":"s1"}\\n'));
+const args = process.platform === "win32"
+	? [path.basename(process.argv[1]), ...process.argv.slice(2)]
+	: process.argv.slice(2);
+const shimKeys = Object.keys(process.env).filter((k) => /^(?:NEXT_PROMPT_SHIM|NP_SHADOW_SHIM)$/i.test(k));
+const writeAtomic = (name, value) => {
+	const tmp = path.join(dir, name + "." + process.pid + ".tmp");
+	fs.writeFileSync(tmp, value);
+	fs.renameSync(tmp, path.join(dir, name));
+};
+const writePid = () => writeAtomic("pid", String(process.pid));
+if (mode === "answer" || mode === "suggestion" || mode === "record") {
+	if (args[0] === "accepted") {
+		writeAtomic("recorded.json", JSON.stringify({ args, stdin: "", shimKeys }));
+		writePid();
+	} else {
+		let stdin = "";
+		process.stdin.setEncoding("utf8");
+		process.stdin.on("data", (c) => { stdin += c; });
+		process.stdin.on("end", () => {
+			writeAtomic("recorded.json", JSON.stringify({ args, stdin, shimKeys }));
+			if (mode === "answer") process.stdout.write('{"type":"clear","session":"s1"}\\n');
+			else if (mode === "suggestion") process.stdout.write('{"type":"suggestion","session":"s1","text":"run tests","id":"stop-9","ms":42,"model_id":"m1"}\\n');
+		});
+		writePid();
+	}
+} else if (mode === "malformed") {
+	process.stdout.write("not-valid-json\\n");
+	writePid();
+} else if (mode === "unknown-type") {
+	process.stdout.write('{"type":"other","session":"s1"}\\n');
+	writePid();
+} else if (mode === "empty-exit") {
+	writePid();
 } else if (mode === "hang") {
 	setTimeout(() => {}, 30000);
+	writePid();
 } else if (mode === "ignore") {
 	process.on("SIGTERM", () => {});
 	setTimeout(() => {}, 30000);
+	writePid();
+} else if (mode === "hang-group" || mode === "ignore-group") {
+	if (mode === "ignore-group") process.on("SIGTERM", () => {});
+	const childCode = (mode === "ignore-group" ? 'process.on("SIGTERM", () => {});' : "") +
+		'const fs = require("node:fs"); const p = require("node:path");' +
+		'const tmp = p.join(process.env.NP_STUB_DIR, "gpid.tmp");' +
+		'fs.writeFileSync(tmp, String(process.pid));' +
+		'fs.renameSync(tmp, p.join(process.env.NP_STUB_DIR, "grandchild_pid"));' +
+		'setTimeout(() => {}, 30000);';
+	const gc = spawn(process.execPath, ["-e", childCode], { stdio: "ignore", env: process.env });
+	const waitGc = () => {
+		if (fs.existsSync(path.join(dir, "grandchild_pid"))) {
+			writePid();
+		} else {
+			setTimeout(waitGc, 10);
+		}
+	};
+	waitGc();
+	setTimeout(() => {}, 30000);
 } else {
 	process.exitCode = 2;
+	writePid();
 }
-fs.writeFileSync(path.join(dir, "pid"), String(process.pid));
 `;
 if (WIN) {
 	// Windows cannot spawn a .cmd/.bat without a shell (Node >= 20.12 rejects it with EINVAL), and turn.ts
-	// spawns without one. So the core is node.exe itself: turnEnded runs `<core> turn`, and with the working
-	// directory set to the stub directory, `node.exe turn` runs the stub saved as ./turn.
-	writeFileSync(join(dir, "turn"), stubJs);
+	// spawns without one. So the core is node.exe itself: turnEnded runs `<core> turn`, turnStarted runs
+	// `<core> turn-start`, accepted runs `<core> accepted <id> --via paseo`, and with cwd set to dir,
+	// node.exe runs the stub saved under each subcommand name.
+	for (const sub of ["turn", "turn-start", "accepted"]) writeFileSync(join(dir, sub), stubJs);
 	process.chdir(dir);
 	process.env.NEXT_PROMPT_BIN = process.execPath;
 } else {
 	// `exec` keeps the pid, so the pid the stub writes is the child turnEnded spawned.
 	writeFileSync(join(dir, "stub.cjs"), stubJs);
 	const stub = join(dir, "core");
-	writeFileSync(stub, `#!/bin/sh\nexec "${process.execPath}" "${join(dir, "stub.cjs")}"\n`);
+	writeFileSync(stub, `#!/bin/sh\nexec "${process.execPath}" "${join(dir, "stub.cjs")}" "$@"\n`);
 	chmodSync(stub, 0o755);
 	process.env.NEXT_PROMPT_BIN = stub;
 }
 process.env.NP_STUB_DIR = dir;
-const { readTurns, resolveCoreCommand, turnEnded } = await import(pathToFileURL(join(repo, "paseo-plugin/server/turn.ts")).href);
+const turnTsUrl = pathToFileURL(join(repo, "paseo-plugin/server/turn.ts")).href;
+const serverTsUrl = pathToFileURL(join(repo, "paseo-plugin/index.server.ts")).href;
+const clientTsxUrl = pathToFileURL(join(repo, "paseo-plugin/index.client.tsx")).href;
+const suggestionsVirtualUrl =
+	"data:text/javascript," +
+	encodeURIComponent(
+		'export const suggestionFeed = { name: "next-prompt.feed" };\n' +
+			'export const suggestionAccepted = { name: "next-prompt.accepted" };\n',
+	);
+const turnMod = await import(turnTsUrl);
+const { readTurns, resolveCoreCommand, turnEnded, turnStarted, accepted } = turnMod;
 
 const alive = (pid) => {
 	if (Number.isNaN(pid)) return false;
@@ -79,6 +142,8 @@ const turn = { source: "paseo", sid: "s1", outcome: "completed", assistant: "don
 async function run(mode, timeoutMs, abortAfterStart) {
 	writeFileSync(join(dir, "mode"), mode);
 	rmSync(join(dir, "pid"), { force: true });
+	rmSync(join(dir, "grandchild_pid"), { force: true });
+	rmSync(join(dir, "recorded.json"), { force: true });
 	const controller = new AbortController();
 	const started = Date.now();
 	const pending = turnEnded(turn, timeoutMs, controller.signal).then(
@@ -90,9 +155,15 @@ async function run(mode, timeoutMs, abortAfterStart) {
 	const result = await pending;
 	// Read the pid only once it exists; a stub killed before writing it is reported, not thrown.
 	const pid = existsSync(join(dir, "pid")) ? Number(readFileSync(join(dir, "pid"), "utf8")) : NaN;
+	const grandchildPid = existsSync(join(dir, "grandchild_pid")) ? Number(readFileSync(join(dir, "grandchild_pid"), "utf8")) : NaN;
 	check(started_ || !Number.isNaN(pid), `${mode}: the core stub started`);
-	return { ...result, pid, elapsed: Date.now() - started };
+	return { ...result, pid, grandchildPid, elapsed: Date.now() - started };
 }
+const killBestEffort = (pid) => {
+	if (!Number.isNaN(pid) && alive(pid)) {
+		try { process.kill(pid, "SIGKILL"); } catch {}
+	}
+};
 
 try {
 	const entries = [
@@ -106,6 +177,74 @@ try {
 	check(readTurns(entries, "t1") === null, "an older turn's end is dropped once a newer turn is in the timeline");
 	const latest = readTurns(entries, "t2");
 	check(latest?.prompt === "steer" && latest?.reply === "steered", "a steering message in the same turn keeps that turn current");
+
+	// readTurns edge cases: tool-call splitting, reasoning preservation, turnId: null, >4-turn windowing
+	{
+		const toolEntries = [
+			{ turnId: "t1", item: { type: "assistant_message", text: "orphan before user" } },
+			{ turnId: "t1", item: { type: "user_message", text: "  fix bug  " } },
+			{ turnId: "t1", item: { type: "assistant_message", text: "checking files" } },
+			{ turnId: "t1", item: { type: "tool_call", text: "read_file" } },
+			{ turnId: "t1", item: { type: "assistant_message", text: "part 1 " } },
+			{ turnId: "t1", item: { type: "reasoning", text: "internal thought" } },
+			{ turnId: "t1", item: { type: "assistant_message", text: "part 2" } },
+		];
+		const res = readTurns(toolEntries, "t1");
+		check(
+			res?.prompt === "fix bug" && res?.reply === "part 1 part 2" && res?.history.length === 2,
+			`readTurns splits on tool_call, ignores leading non-user items, and preserves text across reasoning (got ${JSON.stringify(res)})`,
+		);
+
+		const trailingToolEntries = [
+			{ turnId: "t1", item: { type: "user_message", text: "run" } },
+			{ turnId: "t1", item: { type: "assistant_message", text: "final before tool" } },
+			{ turnId: "t1", item: { type: "tool_call" } },
+		];
+		check(
+			readTurns(trailingToolEntries, "t1")?.reply === "final before tool",
+			"readTurns keeps last non-empty assistant segment when a trailing tool call adds an empty segment",
+		);
+
+		check(readTurns([], null) === null, "readTurns returns null on empty timeline with turnId: null");
+		check(readTurns([{ turnId: "t1", item: { type: "assistant_message", text: "only assistant" } }], null) === null, "readTurns returns null when no user_message exists");
+		const nullIdTurn = readTurns(entries, null);
+		check(
+			nullIdTurn?.prompt === "steer" && nullIdTurn?.reply === "steered",
+			"readTurns with turnId: null picks the latest turn",
+		);
+
+		const sixTurns = [];
+		for (let i = 1; i <= 6; i++) {
+			sixTurns.push({ turnId: `t${i}`, item: { type: "user_message", text: `u${i}` } });
+			sixTurns.push({ turnId: `t${i}`, item: { type: "assistant_message", text: `a${i}` } });
+		}
+		const windowed = readTurns(sixTurns, "t6");
+		check(
+			windowed?.prompt === "u6" &&
+				windowed?.reply === "a6" &&
+				windowed?.history.length === 8 &&
+				windowed.history[0].content === "u3" &&
+				windowed.history[7].content === "a6",
+			`readTurns windows history to the last 4 turns (${JSON.stringify(windowed?.history?.map((h) => h.content))})`,
+		);
+	}
+
+	// coreEnv(): strips NEXT_PROMPT_SHIM and NP_SHADOW_SHIM without mutating input (case-insensitive on win32)
+	check(typeof turnMod.coreEnv === "function", "turn.ts exports coreEnv");
+	if (typeof turnMod.coreEnv === "function") {
+		const unixInput = { KEEP: "yes", NEXT_PROMPT_SHIM: "1", NP_SHADOW_SHIM: "1" };
+		const unixOut = turnMod.coreEnv(unixInput, "darwin");
+		check(
+			!("NEXT_PROMPT_SHIM" in unixOut) && !("NP_SHADOW_SHIM" in unixOut) && unixOut.KEEP === "yes" && unixInput.NEXT_PROMPT_SHIM === "1",
+			"coreEnv (unix) deletes NEXT_PROMPT_SHIM and NP_SHADOW_SHIM from cloned env without mutating input",
+		);
+		const winInput = { KEEP: "yes", next_prompt_shim: "1", Next_Prompt_Shim: "2", np_shadow_shim: "1", NP_SHADOW_SHIM: "2" };
+		const winOut = turnMod.coreEnv(winInput, "win32");
+		check(
+			Object.keys(winOut).length === 1 && winOut.KEEP === "yes" && winInput.next_prompt_shim === "1",
+			`coreEnv (win32) strips NEXT_PROMPT_SHIM and NP_SHADOW_SHIM case-insensitively (${JSON.stringify(Object.keys(winOut))})`,
+		);
+	}
 
 	// resolveCoreCommand: which core CLI the plugin runs, without touching the real filesystem. The platform
 	// argument selects the path rules, so the Unix and Windows rules are both checked on every host.
@@ -264,6 +403,63 @@ try {
 	let r = await run("answer", 5000, false);
 	check(r.value?.type === "clear", "a core answer resolves turnEnded");
 
+	// turnEnded suggestion parsing + malformed/unknown/empty responses + shim env stripping in spawned child
+	{
+		const prevShim = process.env.NEXT_PROMPT_SHIM;
+		const prevLegacyShim = process.env.NP_SHADOW_SHIM;
+		process.env.NEXT_PROMPT_SHIM = "1";
+		process.env.NP_SHADOW_SHIM = "1";
+		try {
+			r = await run("suggestion", 5000, false);
+			check(
+				r.value?.type === "suggestion" && r.value.text === "run tests" && r.value.id === "stop-9" && r.value.ms === 42 && r.value.model_id === "m1",
+				`turnEnded parses suggestion CoreMessage (${JSON.stringify(r.value)})`,
+			);
+			const rec = JSON.parse(readFileSync(join(dir, "recorded.json"), "utf8"));
+			check(
+				rec.args[0] === "turn" && rec.shimKeys.length === 0,
+				`turnEnded child does not inherit NEXT_PROMPT_SHIM / NP_SHADOW_SHIM (saw ${JSON.stringify(rec.shimKeys)})`,
+			);
+
+			// turnStarted()
+			writeFileSync(join(dir, "mode"), "record");
+			rmSync(join(dir, "recorded.json"), { force: true });
+			turnStarted({ source: "codex", sid: "agent-ts", cwd: "/tmp/proj", ts: 123.5, host: { host: "paseo" } });
+			const tsDone = await waitFor(() => existsSync(join(dir, "recorded.json")), 3000);
+			const tsRec = tsDone ? JSON.parse(readFileSync(join(dir, "recorded.json"), "utf8")) : null;
+			const tsPayload = tsRec?.stdin ? JSON.parse(tsRec.stdin) : null;
+			check(
+				tsDone && tsRec.args[0] === "turn-start" && tsPayload?.sid === "agent-ts" && tsPayload?.source === "codex" && tsRec.shimKeys.length === 0,
+				`turnStarted sends JSON payload to turn-start without shim env (${JSON.stringify(tsRec)})`,
+			);
+
+			// accepted()
+			writeFileSync(join(dir, "mode"), "record");
+			rmSync(join(dir, "recorded.json"), { force: true });
+			accepted("sug-42");
+			const accDone = await waitFor(() => existsSync(join(dir, "recorded.json")), 3000);
+			const accRec = accDone ? JSON.parse(readFileSync(join(dir, "recorded.json"), "utf8")) : null;
+			check(
+				accDone && JSON.stringify(accRec.args) === JSON.stringify(["accepted", "sug-42", "--via", "paseo"]) && accRec.shimKeys.length === 0,
+				`accepted invokes core with accepted <id> --via paseo without shim env (${JSON.stringify(accRec)})`,
+			);
+		} finally {
+			if (prevShim === undefined) delete process.env.NEXT_PROMPT_SHIM;
+			else process.env.NEXT_PROMPT_SHIM = prevShim;
+			if (prevLegacyShim === undefined) delete process.env.NP_SHADOW_SHIM;
+			else process.env.NP_SHADOW_SHIM = prevLegacyShim;
+		}
+
+		r = await run("malformed", 5000, false);
+		check(r.error instanceof SyntaxError, `turnEnded rejects malformed JSON (${r.error?.message})`);
+
+		r = await run("unknown-type", 5000, false);
+		check(r.error?.message === "not a core message", `turnEnded rejects non-core JSON message (${r.error?.message})`);
+
+		r = await run("empty-exit", 5000, false);
+		check(r.error?.message === "predictor exited without an answer", `turnEnded rejects premature EOF (${r.error?.message})`);
+	}
+
 	r = await run("hang", 20000, true);
 	check(r.error?.message === "prediction aborted", `abort rejects (${r.error?.message})`);
 	check(await waitFor(() => !alive(r.pid), 2000), "abort terminates the core process");
@@ -274,10 +470,23 @@ try {
 
 	if (WIN) {
 		skip("a core ignoring SIGTERM is killed with SIGKILL: Windows has no SIGTERM to ignore; kill() is TerminateProcess");
+		skip("detached process-group grandchild termination: Unix process groups only");
 	} else {
 		r = await run("ignore", 1000, false);
 		check(r.error?.message === "prediction timed out", "timeout rejects when the core ignores SIGTERM");
 		check(await waitFor(() => !alive(r.pid), 3000), "a core ignoring SIGTERM is killed with SIGKILL");
+
+		r = await run("hang-group", 20000, true);
+		const abortGcDead = await waitFor(() => !alive(r.pid) && !alive(r.grandchildPid), 2000);
+		check(r.error?.message === "prediction aborted" && abortGcDead, `abort terminates entire Unix process group including grandchild (pid=${r.pid}, gc=${r.grandchildPid})`);
+		killBestEffort(r.grandchildPid);
+		killBestEffort(r.pid);
+
+		r = await run("ignore-group", 800, false);
+		const killGcDead = await waitFor(() => !alive(r.pid) && !alive(r.grandchildPid), 3000);
+		check(r.error?.message === "prediction timed out" && killGcDead, `timeout SIGKILL escalation terminates entire Unix process group including grandchild (pid=${r.pid}, gc=${r.grandchildPid})`);
+		killBestEffort(r.grandchildPid);
+		killBestEffort(r.pid);
 	}
 
 	const aborted = new AbortController();
@@ -317,6 +526,278 @@ try {
 	}
 	if (installed) skip(`turnEnded without a binary: next-prompt is installed system-wide at ${installed}`);
 	else check(r.error?.message === NOT_FOUND, `turnEnded rejects when no core binary exists (${r.error?.message ?? r.value?.type})`);
+
+	// --- Mock-context tests for paseo-plugin/index.server.ts and paseo-plugin/index.client.tsx
+	const loaderHook = registerHooks({
+		resolve(specifier, context, nextResolve) {
+			if (context.parentURL === serverTsUrl || context.parentURL === clientTsxUrl) {
+				if (specifier === "./server/turn") return { url: turnTsUrl, shortCircuit: true };
+				if (specifier === "./shared/suggestions") return { url: suggestionsVirtualUrl, shortCircuit: true };
+			}
+			return nextResolve(specifier, context);
+		},
+		load(url, context, nextLoad) {
+			if (url === clientTsxUrl) {
+				const raw = readFileSync(join(repo, "paseo-plugin/index.client.tsx"), "utf8");
+				return { format: "module-typescript", source: raw, shortCircuit: true };
+			}
+			return nextLoad(url, context);
+		},
+	});
+	try {
+		const { default: contributeServer } = await import(serverTsUrl);
+		const { default: contributeClient } = await import(clientTsxUrl);
+
+		// index.server.ts mock tests
+		{
+			const handlers = new Map();
+			const hooks = new Map();
+			const mockServer = {
+				handle(contract, handler) {
+					handlers.set(contract.name, handler);
+				},
+				addHook(name, handler) {
+					hooks.set(name, handler);
+				},
+			};
+			const cleanupServer = contributeServer(mockServer);
+
+			check(hooks.has("agent.close.after"), "index.server.ts registers agent.close.after hook");
+			check(hooks.has("agent.archive.after"), "index.server.ts registers agent.archive.after hook");
+
+			// agent.open.before injects NEXT_PROMPT_SHIM=1
+			const openRes = await hooks.get("agent.open.before")({ request: { env: { FOO: "bar" } } });
+			check(openRes.env.FOO === "bar" && openRes.env.NEXT_PROMPT_SHIM === "1", "agent.open.before sets NEXT_PROMPT_SHIM=1 while preserving existing env");
+
+			// suggestionFeed with pre-aborted signal must not push or register listener
+			const feedHandler = handlers.get("next-prompt.feed");
+			const preAborted = new AbortController();
+			preAborted.abort();
+			const preAbortedEvents = [];
+			feedHandler({}, { push: async (ev) => { preAbortedEvents.push(ev); }, signal: preAborted.signal });
+			check(preAbortedEvents.length === 0, "suggestionFeed does not push snapshot when signal is already aborted");
+
+			// Live subscriber receives snapshot and subsequent events
+			const liveSub = new AbortController();
+			const liveEvents = [];
+			feedHandler({}, { push: async (ev) => { liveEvents.push(ev); }, signal: liveSub.signal });
+			check(liveEvents.length === 1 && liveEvents[0].type === "snapshot" && liveEvents[0].items.length === 0, "live suggestionFeed subscriber gets initial empty snapshot");
+
+			// Full turn.before -> turn.after -> suggestion -> show
+			const agentA = { id: "a1", workspaceId: "w1", cwd: "/tmp/a1", provider: "codex/gpt-5", background: false };
+			const mkPaseo = (entries, delayMs = 0) => ({
+				agents: {
+					ref: () => ({
+						timeline: {
+							refetch: async () => {
+								if (delayMs > 0) await sleep(delayMs);
+								return { entries };
+							},
+						},
+					}),
+				},
+			});
+			const turnEntries = [
+				{ turnId: "turn-1", item: { type: "user_message", text: "build it" } },
+				{ turnId: "turn-1", item: { type: "assistant_message", text: "built" } },
+			];
+
+			writeFileSync(join(dir, "mode"), "suggestion");
+			rmSync(join(dir, "recorded.json"), { force: true });
+			await hooks.get("agent.turn.before")({ agent: agentA, turnId: "turn-1" });
+			await hooks.get("agent.turn.after")(
+				{ agent: agentA, turnId: "turn-1", outcome: { kind: "completed" } },
+				{ paseo: mkPaseo(turnEntries) },
+			);
+			const showEv = liveEvents.find((e) => e.type === "show" && e.item.agentId === "a1");
+			check(showEv?.item?.text === "run tests" && showEv?.item?.id === "stop-9", "agent.turn.after publishes suggestion to suggestionFeed");
+			check(preAbortedEvents.length === 0, "pre-aborted suggestionFeed subscriber never receives later show events (no listener leak)");
+
+			// agent.close.after aborts in-flight prediction, clears current suggestion, and cleans generation/startedAt
+			if (hooks.has("agent.close.after")) {
+				writeFileSync(join(dir, "mode"), "hang");
+				rmSync(join(dir, "pid"), { force: true });
+				const hangingAfter = hooks.get("agent.turn.after")(
+					{ agent: agentA, turnId: "turn-1", outcome: { kind: "completed" } },
+					{ paseo: mkPaseo(turnEntries) },
+				);
+				await waitFor(() => existsSync(join(dir, "pid")), 3000);
+				const hangPid = Number(readFileSync(join(dir, "pid"), "utf8"));
+				await hooks.get("agent.close.after")({ agent: agentA });
+				await hangingAfter;
+				const closedKilled = await waitFor(() => !alive(hangPid), 2000);
+				killBestEffort(hangPid);
+				const clearAfterClose = liveEvents.some((e) => e.type === "clear" && e.agentId === "a1");
+				const snapEvents = [];
+				const snapCtrl = new AbortController();
+				feedHandler({}, { push: async (ev) => { snapEvents.push(ev); }, signal: snapCtrl.signal });
+				snapCtrl.abort();
+				check(
+					closedKilled && clearAfterClose && snapEvents[0]?.items?.length === 0,
+					"agent.close.after aborts in-flight prediction, emits clear, and removes suggestion from current map",
+				);
+
+				// Verify startedAt was deleted on close: next turn.after without turn.before sends no stale started_at
+				writeFileSync(join(dir, "mode"), "suggestion");
+				rmSync(join(dir, "recorded.json"), { force: true });
+				await hooks.get("agent.turn.after")(
+					{ agent: agentA, turnId: "turn-1", outcome: { kind: "completed" } },
+					{ paseo: mkPaseo(turnEntries) },
+				);
+				const recAfterClose = JSON.parse(readFileSync(join(dir, "recorded.json"), "utf8"));
+				const payloadAfterClose = JSON.parse(recAfterClose.stdin);
+				check(payloadAfterClose.started_at === undefined, `agent.close.after clears startedAt (got ${payloadAfterClose.started_at})`);
+			}
+
+			// agent.archive.after aborts in-flight refetch/prediction and clears suggestion
+			if (hooks.has("agent.archive.after")) {
+				const agentB = { id: "a2", workspaceId: "w1", cwd: "/tmp/a2", provider: "claude/sonnet", background: false };
+				writeFileSync(join(dir, "mode"), "suggestion");
+				await hooks.get("agent.turn.before")({ agent: agentB, turnId: "t1" });
+				await hooks.get("agent.turn.after")(
+					{ agent: agentB, turnId: "t1", outcome: { kind: "completed" } },
+					{ paseo: mkPaseo(turnEntries) },
+				);
+				// Start a slow refetch and archive mid-refetch
+				const slowRefetchAfter = hooks.get("agent.turn.after")(
+					{ agent: agentB, turnId: "t1", outcome: { kind: "completed" } },
+					{ paseo: mkPaseo(turnEntries, 80) },
+				);
+				await sleep(20);
+				await hooks.get("agent.archive.after")({ agent: agentB, archivedAt: "2026-12-14T00:00:00Z" });
+				await slowRefetchAfter;
+				const snapAfterArchive = [];
+				const snapCtrl2 = new AbortController();
+				feedHandler({}, { push: async (ev) => { snapAfterArchive.push(ev); }, signal: snapCtrl2.signal });
+				snapCtrl2.abort();
+				check(
+					!snapAfterArchive[0]?.items?.some((it) => it.agentId === "a2"),
+					"agent.archive.after clears suggestion and cancels in-flight refetch without re-showing",
+				);
+			}
+
+			// Generation staleness: turn.before during refetch prevents stale turn.after from showing
+			{
+				const agentC = { id: "a3", workspaceId: "w1", cwd: "/tmp/a3", provider: "codex/gpt-5", background: false };
+				writeFileSync(join(dir, "mode"), "suggestion");
+				await hooks.get("agent.turn.before")({ agent: agentC, turnId: "t1" });
+				const staleAfter = hooks.get("agent.turn.after")(
+					{ agent: agentC, turnId: "t1", outcome: { kind: "completed" } },
+					{ paseo: mkPaseo(turnEntries, 80) },
+				);
+				await sleep(20);
+				await hooks.get("agent.turn.before")({ agent: agentC, turnId: "t2" });
+				await staleAfter;
+				const snapStale = [];
+				const snapCtrl3 = new AbortController();
+				feedHandler({}, { push: async (ev) => { snapStale.push(ev); }, signal: snapCtrl3.signal });
+				snapCtrl3.abort();
+				check(
+					!snapStale[0]?.items?.some((it) => it.agentId === "a3"),
+					"generation bump from newer agent.turn.before drops stale turn.after result",
+				);
+			}
+
+			// suggestionAccepted RPC delegates to accepted()
+			{
+				writeFileSync(join(dir, "mode"), "record");
+				rmSync(join(dir, "recorded.json"), { force: true });
+				const rpcOut = await handlers.get("next-prompt.accepted")({ id: "rpc-sug-7" });
+				const got = await waitFor(() => existsSync(join(dir, "recorded.json")), 3000);
+				const rec = got ? JSON.parse(readFileSync(join(dir, "recorded.json"), "utf8")) : null;
+				check(
+					rpcOut?.ok === true && got && JSON.stringify(rec.args) === JSON.stringify(["accepted", "rpc-sug-7", "--via", "paseo"]),
+					"suggestionAccepted RPC calls core accepted and returns { ok: true }",
+				);
+			}
+
+			liveSub.abort();
+			cleanupServer();
+		}
+
+		// index.client.tsx mock tests
+		{
+			let feedCallback = null;
+			let stopped = false;
+			const activePills = new Map();
+			const rpcCalls = [];
+			const composers = new Map();
+			const getComposer = (agentId) => {
+				if (!composers.has(agentId)) {
+					const state = { prompt: "", focused: 0, setPrompt(v) { state.prompt = v; }, insertText(v) { state.prompt += v; }, async focus() { state.focused++; } };
+					composers.set(agentId, state);
+				}
+				return composers.get(agentId);
+			};
+			const mockClient = {
+				addComposerPill(cfg) {
+					const entry = { cfg, removed: false, remove() { entry.removed = true; activePills.delete(cfg.agentId); } };
+					activePills.set(cfg.agentId, entry);
+					return entry;
+				},
+				composers({ agentId }) {
+					return [getComposer(agentId)];
+				},
+				async rpc(contract, input) {
+					rpcCalls.push({ name: contract.name, input });
+					return { ok: true };
+				},
+				subscribe(_contract, _input, cb) {
+					feedCallback = cb;
+					return () => { stopped = true; };
+				},
+			};
+			const cleanupClient = contributeClient(mockClient);
+
+			// Show, press on empty composer, double-press dedupe, insertText when user typed
+			feedCallback({ type: "show", item: { agentId: "ag1", workspaceId: "ws1", text: "run tests", id: "id-1" } });
+			check(activePills.get("ag1")?.cfg.button.label === "run tests", "index.client.tsx adds composer pill on show");
+			await activePills.get("ag1").cfg.button.behavior.onPress();
+			check(
+				getComposer("ag1").prompt === "run tests" && getComposer("ag1").focused === 1 && rpcCalls.length === 1 && rpcCalls[0].input.id === "id-1",
+				"pressing pill sets empty composer prompt, focuses, and reports accepted once",
+			);
+			await activePills.get("ag1").cfg.button.behavior.onPress();
+			check(rpcCalls.length === 1, "pressing same visible pill again deduplicates accepted RPC");
+
+			getComposer("ag1").prompt = "please ";
+			await activePills.get("ag1").cfg.button.behavior.onPress();
+			check(getComposer("ag1").prompt === "please run tests", "pressing pill with existing typed text inserts at cursor instead of overwriting");
+
+			// Snapshot keeping the same pill preserves dedupe without recreating pill
+			const pillBeforeSnap = activePills.get("ag1");
+			feedCallback({ type: "snapshot", items: [{ agentId: "ag1", workspaceId: "ws1", text: "run tests", id: "id-1" }] });
+			check(activePills.get("ag1") === pillBeforeSnap, "snapshot with unchanged suggestion keeps existing pill");
+			await activePills.get("ag1").cfg.button.behavior.onPress();
+			check(rpcCalls.length === 1, "snapshot with unchanged suggestion keeps accepted dedupe");
+
+			// Clear removes pill AND removes its id from accepted Set (prevents unbounded growth)
+			feedCallback({ type: "clear", agentId: "ag1" });
+			check(!activePills.has("ag1") && pillBeforeSnap.removed, "clear removes composer pill");
+			feedCallback({ type: "show", item: { agentId: "ag1", workspaceId: "ws1", text: "run tests", id: "id-1" } });
+			await activePills.get("ag1").cfg.button.behavior.onPress();
+			check(rpcCalls.length === 2, "clear removes cleared pill id from accepted Set so state does not leak");
+
+			// FIFO bound (500 entries) caps accepted Set even if >500 agents keep pills open simultaneously
+			const beforeBulk = rpcCalls.length;
+			for (let i = 0; i < 501; i++) {
+				const aid = `bulk-${i}`;
+				feedCallback({ type: "show", item: { agentId: aid, workspaceId: "ws1", text: `p${i}`, id: `bulk-id-${i}` } });
+				await activePills.get(aid).cfg.button.behavior.onPress();
+			}
+			check(rpcCalls.length === beforeBulk + 501, "bulk accept reports each distinct suggestion once");
+			// Most recent (bulk-500) is still deduplicated; oldest (bulk-0) was evicted by 500-entry FIFO cap.
+			await activePills.get("bulk-500").cfg.button.behavior.onPress();
+			check(rpcCalls.length === beforeBulk + 501, "accepted FIFO cap retains most recent 500 ids");
+			await activePills.get("bulk-0").cfg.button.behavior.onPress();
+			check(rpcCalls.length === beforeBulk + 502, "accepted FIFO cap evicts oldest id once >500 entries accumulate");
+
+			cleanupClient();
+			check(stopped && activePills.size === 0, "client cleanup stops subscription and removes all active pills");
+		}
+	} finally {
+		loaderHook.deregister();
+	}
 } catch (error) {
 	// A lookup that throws where a path was expected stops the run; report it as a failure, not just a stack.
 	check(false, `unexpected error: ${error?.stack ?? error}`);

@@ -27,104 +27,6 @@ type hostHook struct {
 	source, path string
 }
 
-const windowsLongPathThreshold = 248
-
-func isASCIIAlpha(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
-}
-
-// cleanWindowsPath normalizes a Windows path string (converting '/' to '\', collapsing redundant
-// separators, and resolving '.' and '..' segments) without relying on runtime.GOOS.
-func cleanWindowsPath(p string) string {
-	if strings.HasPrefix(p, `\\?\`) || strings.HasPrefix(p, `\\.\`) || strings.HasPrefix(p, `\??\`) {
-		return p
-	}
-	s := strings.ReplaceAll(p, "/", `\`)
-	var prefix, rest string
-	switch {
-	case strings.HasPrefix(s, `\\`):
-		after := s[2:]
-		i := strings.IndexByte(after, '\\')
-		if i <= 0 {
-			return s
-		}
-		host := after[:i]
-		afterHost := after[i+1:]
-		if afterHost == "" {
-			return s
-		}
-		j := strings.IndexByte(afterHost, '\\')
-		var share string
-		if j < 0 {
-			share = afterHost
-			rest = ""
-		} else if j == 0 {
-			return s
-		} else {
-			share = afterHost[:j]
-			rest = afterHost[j+1:]
-		}
-		prefix = `\\` + host + `\` + share
-	case len(s) >= 3 && isASCIIAlpha(s[0]) && s[1] == ':' && s[2] == '\\':
-		prefix = s[:2]
-		rest = s[3:]
-	default:
-		return s
-	}
-	var parts []string
-	for _, seg := range strings.Split(rest, `\`) {
-		switch seg {
-		case "", ".":
-			continue
-		case "..":
-			if len(parts) > 0 {
-				parts = parts[:len(parts)-1]
-			}
-		default:
-			parts = append(parts, seg)
-		}
-	}
-	if len(parts) == 0 {
-		return prefix + `\`
-	}
-	return prefix + `\` + strings.Join(parts, `\`)
-}
-
-// toWindowsLongPath prefixes cleaned absolute Windows paths at or above 248 bytes
-// with \\?\ or \\?\UNC\ for direct Win32 API calls that do not auto-normalize MAX_PATH.
-func toWindowsLongPath(path string) string {
-	if strings.HasPrefix(path, `\\?\`) || strings.HasPrefix(path, `\\.\`) || strings.HasPrefix(path, `\??\`) {
-		return path
-	}
-	clean := cleanWindowsPath(path)
-	if len(clean) < windowsLongPathThreshold {
-		if len(path) >= windowsLongPathThreshold {
-			return clean
-		}
-		return path
-	}
-	if strings.HasPrefix(clean, `\\`) {
-		after := clean[2:]
-		i := strings.IndexByte(after, '\\')
-		if i > 0 && i+1 < len(after) && after[i+1] != '\\' {
-			return `\\?\UNC\` + after
-		}
-		return path
-	}
-	if len(clean) >= 3 && isASCIIAlpha(clean[0]) && clean[1] == ':' && clean[2] == '\\' {
-		return `\\?\` + clean
-	}
-	return path
-}
-
-func samePath(a, b string) bool {
-	ca, cb := filepath.Clean(a), filepath.Clean(b)
-	if runtime.GOOS == "windows" {
-		return strings.EqualFold(ca, cb)
-	}
-	return ca == cb
-}
-
 func (a app) windowsAppData() string {
 	appData := strings.TrimSpace(os.Getenv("APPDATA"))
 	if appData == "" {
@@ -424,22 +326,11 @@ func decodeInstallConfig(path string, data []byte) (record, error) {
 }
 
 func (a app) lockInstallConfig(path string) (*os.File, error) {
-	if err := a.ensureDirs(); err != nil {
-		return nil, err
-	}
 	key := filepath.Clean(path)
 	if resolved, err := filepath.EvalSymlinks(path); err == nil {
 		key = resolved
 	}
-	lock, err := os.OpenFile(a.path(".next-prompt-host-"+sha1Hex(key)[:12]+".lock"), os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return nil, err
-	}
-	if err := flock(lock, lockExclusive); err != nil {
-		_ = lock.Close()
-		return nil, err
-	}
-	return lock, nil
+	return a.acquireLock(".next-prompt-host-" + sha1Hex(key)[:12] + ".lock")
 }
 
 func installBackupName(path string) string {

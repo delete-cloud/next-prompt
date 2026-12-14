@@ -52,6 +52,7 @@ func (a app) recallHistory(parent context.Context, source, sid string, before *f
 	}
 	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	sync := exec.CommandContext(ctx, bin, "sync", "--session", sid, "--source", sourceName, "--format", "json")
+	hideChildWindow(sync)
 	sync.Dir = a.home
 	syncErr := sync.Run()
 	deadline := ctx.Err()
@@ -67,6 +68,7 @@ func (a app) recallHistory(parent context.Context, source, sid string, before *f
 	ctx, cancel = context.WithTimeout(parent, 10*time.Second)
 	defer cancel()
 	show := exec.CommandContext(ctx, bin, "session", "show", "--source", sourceName, "--source-id", sid, "--messages", "--format", "json")
+	hideChildWindow(show)
 	show.Dir = a.home
 	output, err := show.Output()
 	if ctx.Err() != nil {
@@ -149,6 +151,7 @@ func gitState(parent context.Context, cwd string) string {
 	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", "-C", cwd, "status", "--short", "--branch")
+	hideChildWindow(cmd)
 	// Git status may refresh the index. Context gathering only needs its output.
 	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0")
 	output, err := cmd.Output()

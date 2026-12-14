@@ -7,9 +7,23 @@ import { posix, win32 } from "node:path";
  * The predictor core is reached through its installed CLI. This file is the wire to it: the three messages of its protocol that an adapter sends (turn_started, turn_ended,
  * accepted), and the two it answers with (suggestion, clear).
  */
+const SHIM_ENV_RE = /^(?:NEXT_PROMPT_SHIM|NP_SHADOW_SHIM)$/i;
+
 // Agents this plugin launches carry NEXT_PROMPT_SHIM; the core itself must not inherit it.
-function coreEnv(): NodeJS.ProcessEnv {
-  return { ...process.env, NEXT_PROMPT_SHIM: "1" };
+export function coreEnv(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = { ...env };
+  if (platform === "win32") {
+    for (const key of Object.keys(out)) {
+      if (SHIM_ENV_RE.test(key)) delete out[key];
+    }
+  } else {
+    delete out.NEXT_PROMPT_SHIM;
+    delete out.NP_SHADOW_SHIM;
+  }
+  return out;
 }
 
 const NOT_FOUND =
@@ -222,25 +236,34 @@ export function turnEnded(turn: TurnEnded, timeoutMs = 20000, signal?: AbortSign
     });
     let out = "";
     let settled = false;
-    const terminate = () => {
-      if (child.exitCode !== null || child.killed) return;
-      try {
-        // Windows has no SIGTERM to ignore: kill() is TerminateProcess there, so no escalation is needed.
-        child.kill(WINDOWS ? undefined : "SIGTERM");
-      } catch {
-        return;
+    let terminated = false;
+    const signalChild = (sig?: NodeJS.Signals): boolean => {
+      if (!WINDOWS && child.pid) {
+        try {
+          process.kill(-child.pid, sig);
+          return true;
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException | null)?.code;
+          if (code !== "ESRCH" && code !== "EPERM") return false;
+        }
       }
+      try {
+        return child.kill(sig);
+      } catch {
+        return false;
+      }
+    };
+    const terminate = () => {
+      if (terminated || child.exitCode !== null || child.killed) return;
+      terminated = true;
+      // Windows has no SIGTERM to ignore: kill() is TerminateProcess there, so no escalation is needed.
+      if (!signalChild(WINDOWS ? undefined : "SIGTERM")) return;
       if (WINDOWS) return;
       const killer = setTimeout(() => {
-        if (child.exitCode === null) {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // already exited
-          }
-        }
+        if (child.exitCode === null) signalChild("SIGKILL");
       }, 500);
       killer.unref();
+      child.once("exit", () => clearTimeout(killer));
     };
     const onAbort = () => {
       terminate();

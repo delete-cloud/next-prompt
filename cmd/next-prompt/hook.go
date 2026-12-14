@@ -384,12 +384,18 @@ func (a app) startWorker(j job) error {
 // spawnWorkerFn is a test seam over app.spawnWorker (a test binary must not spawn itself).
 var spawnWorkerFn = app.spawnWorker
 
+func (a app) openWorkerLog() (*os.File, error) {
+	path := a.path("worker.log")
+	trimLogFile(path, logFileMaxBytes, logFileKeepBytes)
+	return os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0600)
+}
+
 func (a app) spawnWorker(path string) error {
 	self, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	log, err := os.OpenFile(a.path("worker.log"), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0600)
+	log, err := a.openWorkerLog()
 	if err != nil {
 		return err
 	}

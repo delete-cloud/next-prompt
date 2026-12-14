@@ -76,18 +76,7 @@ func windowsLauncher(exe, command string) []byte {
 }
 
 func (a app) lockRuntime() (*os.File, error) {
-	if err := a.ensureDirs(); err != nil {
-		return nil, err
-	}
-	lock, err := os.OpenFile(a.path(".next-prompt-runtime.lock"), os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return nil, err
-	}
-	if err := flock(lock, lockExclusive); err != nil {
-		_ = lock.Close()
-		return nil, err
-	}
-	return lock, nil
+	return a.acquireLock(".next-prompt-runtime.lock")
 }
 
 func (a app) materializeRuntime(exe string) error {

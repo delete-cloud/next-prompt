@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -55,13 +56,39 @@ func (a app) paste(maxAge float64, source string) (int, error) {
 		found = true
 		cmd := exec.Command(exe, tool[1:]...)
 		cmd.Stdin = strings.NewReader(str(pred["text"]))
-		// Clipboard owners may fork and keep their output handles open.
-		cmd.Stderr = os.Stderr
-		if err := cmd.Run(); err != nil {
-			lastErr = fmt.Errorf("%s: %w", tool[0], err)
+		// Clipboard owners may fork background daemons holding open output handles.
+		// Never pass os.Stderr (which hangs callers capturing stderr) or a pipe (which
+		// hangs cmd.Run); capture diagnostics in an unlinked temp file when available.
+		var stderrFile *os.File
+		if tmp, tmpErr := os.CreateTemp("", "next-prompt-clip-*"); tmpErr == nil {
+			_ = os.Remove(tmp.Name())
+			stderrFile = tmp
+			cmd.Stderr = tmp
+		}
+		runErr := cmd.Run()
+		var stderrMsg string
+		if stderrFile != nil {
+			if runErr != nil {
+				if _, seekErr := stderrFile.Seek(0, io.SeekStart); seekErr == nil {
+					if raw, readErr := io.ReadAll(io.LimitReader(stderrFile, 512)); readErr == nil {
+						stderrMsg = strings.TrimSpace(string(raw))
+					}
+				}
+			}
+			_ = stderrFile.Close()
+		}
+		if runErr != nil {
+			if stderrMsg != "" {
+				lastErr = fmt.Errorf("%s: %w: %s", tool[0], runErr, stderrMsg)
+			} else {
+				lastErr = fmt.Errorf("%s: %w", tool[0], runErr)
+			}
 			continue
 		}
 		fmt.Println("copied to clipboard (auto-paste is macOS-only)")
+		if err := a.accepted(str(pred["stop_id"]), "paste", ""); err != nil {
+			return 1, err
+		}
 		return 0, nil
 	}
 	if found && lastErr != nil {

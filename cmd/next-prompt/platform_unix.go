@@ -30,8 +30,6 @@ func flock(f *os.File, mode int) error {
 	}
 }
 
-func eventOpenFlags(flags int) int { return flags }
-
 func readFileShareDelete(path string) ([]byte, error) { return os.ReadFile(path) }
 
 func replaceFile(src, dst string) error { return os.Rename(src, dst) }
@@ -56,6 +54,8 @@ func checkExecutableAccess(path string) error {
 func detachProcess(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 }
+
+func hideChildWindow(*exec.Cmd) {}
 
 func execPassthrough(argv []string) int {
 	err := syscall.Exec(argv[0], argv, os.Environ())

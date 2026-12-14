@@ -674,3 +674,53 @@ func TestCallReusesTCPConnectionWithConnectTimeout(t *testing.T) {
 		t.Fatalf("redirect with ConnectTimeout = %v, want HTTP 302 error (no redirect following)", err)
 	}
 }
+
+func TestNormalizeConnectTimeoutFloorAndPoolBound(t *testing.T) {
+	cases := []struct {
+		in   time.Duration
+		want time.Duration
+	}{
+		{-5 * time.Millisecond, 0},
+		{0, 0},
+		{1 * time.Nanosecond, 100 * time.Millisecond},
+		{500 * time.Microsecond, 100 * time.Millisecond},
+		{1 * time.Millisecond, 100 * time.Millisecond},
+		{9 * time.Millisecond, 100 * time.Millisecond},
+		{50 * time.Millisecond, 100 * time.Millisecond},
+		{99 * time.Millisecond, 100 * time.Millisecond},
+		{100 * time.Millisecond, 100 * time.Millisecond},
+		{800 * time.Millisecond, 800 * time.Millisecond},
+		{1550 * time.Millisecond, 1500 * time.Millisecond},
+		{5 * time.Second, 5 * time.Second},
+	}
+	for _, tc := range cases {
+		if got := normalizeConnectTimeout(tc.in); got != tc.want {
+			t.Errorf("normalizeConnectTimeout(%v) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+
+	clientMu.RLock()
+	before := len(timeoutClients)
+	_, hadFloor := timeoutClients[100*time.Millisecond]
+	clientMu.RUnlock()
+
+	floorClient := clientFor(100 * time.Millisecond)
+	for i := 1; i < 100; i++ {
+		for _, d := range []time.Duration{time.Duration(i) * time.Microsecond, time.Duration(i) * time.Millisecond} {
+			if got := clientFor(d); got != floorClient {
+				t.Fatalf("clientFor(%v) returned a distinct *http.Client; want shared 100ms floor client", d)
+			}
+		}
+	}
+
+	clientMu.RLock()
+	after := len(timeoutClients)
+	clientMu.RUnlock()
+	wantMax := before
+	if !hadFloor {
+		wantMax++
+	}
+	if after > wantMax {
+		t.Fatalf("timeoutClients grew from %d to %d entries for sub-100ms durations, want at most %d", before, after, wantMax)
+	}
+}

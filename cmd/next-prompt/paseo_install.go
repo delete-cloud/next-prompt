@@ -38,16 +38,6 @@ func (a app) isOwnedPaseoEntry(entry record) bool {
 	return false
 }
 
-func sameResolvedPath(a, b string) bool {
-	ca, cb := filepath.Clean(a), filepath.Clean(b)
-	if ca == cb {
-		return true
-	}
-	ra, errA := filepath.EvalSymlinks(ca)
-	rb, errB := filepath.EvalSymlinks(cb)
-	return errA == nil && errB == nil && ra == rb
-}
-
 func (a app) paseoReferencesManagedRuntime() (bool, error) {
 	path := a.paseoConfigPath()
 	data, err := os.ReadFile(path)

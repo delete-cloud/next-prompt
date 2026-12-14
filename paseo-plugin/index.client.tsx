@@ -1,14 +1,28 @@
 import type { PluginButtonRegistration, PluginClientContext } from "@getpaseo/plugin/client";
 import { suggestionAccepted, suggestionFeed, type Suggestion } from "./shared/suggestions";
 
+const MAX_ACCEPTED = 500;
+
 export default function contribute(client: PluginClientContext) {
   const pills = new Map<string, { id: string; registration: PluginButtonRegistration }>();
   const accepted = new Set<string>(); // reported once per suggestion, however often it is pressed
 
+  const markAccepted = (id: string) => {
+    accepted.add(id);
+    while (accepted.size > MAX_ACCEPTED) {
+      const oldest = accepted.values().next().value;
+      if (oldest === undefined) break;
+      accepted.delete(oldest);
+    }
+  };
+
   // The core's `clear`.
   const clear = (agentId: string) => {
-    pills.get(agentId)?.registration.remove();
+    const existing = pills.get(agentId);
+    if (!existing) return;
+    existing.registration.remove();
     pills.delete(agentId);
+    accepted.delete(existing.id);
   };
 
   // The core's `suggestion`: a button above that agent's composer, with the suggestion as its label.
@@ -36,7 +50,7 @@ export default function contribute(client: PluginClientContext) {
             else composer.insertText(text);
             // The button stays until the core clears it, so it can be used again.
             if (!accepted.has(id)) {
-              accepted.add(id);
+              markAccepted(id);
               void client.rpc(suggestionAccepted, { id }).catch(() => {});
             }
             await composer.focus();
@@ -62,5 +76,6 @@ export default function contribute(client: PluginClientContext) {
   return () => {
     stop();
     for (const agentId of [...pills.keys()]) clear(agentId);
+    accepted.clear();
   };
 }

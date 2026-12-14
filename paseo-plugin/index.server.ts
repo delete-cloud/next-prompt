@@ -26,10 +26,11 @@ export default function contribute(server: PluginServerContext) {
   };
 
   server.handle(suggestionFeed, (_input, { push, signal }) => {
+    if (signal.aborted) return;
     const send = (event: FeedEvent) => void push(event).catch(() => {});
-    void push({ type: "snapshot", items: [...current.values()] }).catch(() => {});
     listeners.add(send);
     signal.addEventListener("abort", () => listeners.delete(send), { once: true });
+    void push({ type: "snapshot", items: [...current.values()] }).catch(() => {});
   });
 
   // app -> core
@@ -66,11 +67,15 @@ export default function contribute(server: PluginServerContext) {
   server.addHook("agent.turn.after", async (event, { paseo }) => {
     const { agent, outcome } = event;
     if (agent.background) return;
-    const gen = generation.get(agent.id) ?? 0;
+    let gen = generation.get(agent.id);
+    if (gen === undefined) {
+      gen = 1;
+      generation.set(agent.id, gen);
+    }
     const page = await paseo.agents
       .ref(agent.id)
       .timeline.refetch({ direction: "tail", limit: 4, wholeTurns: true });
-    if ((generation.get(agent.id) ?? 0) !== gen) return;
+    if (generation.get(agent.id) !== gen) return;
     const turn = readTurns(page.entries as never, event.turnId);
     if (!turn) return; // a newer turn replaced this one; its own start and end are what count
     inFlight.get(agent.id)?.abort();
@@ -97,7 +102,7 @@ export default function contribute(server: PluginServerContext) {
     } finally {
       if (inFlight.get(agent.id) === controller) inFlight.delete(agent.id);
     }
-    if (controller.signal.aborted || (generation.get(agent.id) ?? 0) !== gen) return; // the user already sent something else
+    if (controller.signal.aborted || generation.get(agent.id) !== gen) return; // the user already sent something else or the agent closed
     if (message.type === "suggestion") {
       console.log(`suggestion for ${agent.id} in ${message.ms ?? "?"}ms via ${message.model_id ?? "?"}`);
       show({ agentId: agent.id, workspaceId: agent.workspaceId, text: message.text, id: message.id });
@@ -106,9 +111,22 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
+  const cleanupAgent = async ({ agent }: { agent: { id: string } }) => {
+    inFlight.get(agent.id)?.abort();
+    inFlight.delete(agent.id);
+    clear(agent.id);
+    generation.delete(agent.id);
+    startedAt.delete(agent.id);
+  };
+  server.addHook("agent.close.after", cleanupAgent);
+  server.addHook("agent.archive.after", cleanupAgent);
+
   return () => {
     for (const controller of inFlight.values()) controller.abort();
     inFlight.clear();
+    current.clear();
+    generation.clear();
+    startedAt.clear();
     listeners.clear();
   };
 }

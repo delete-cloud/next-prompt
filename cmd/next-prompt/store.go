@@ -18,7 +18,13 @@ const (
 	eventTail = 4_000_000
 	// Events newer than a stop are at the end of the log; this covers far more than one prediction's lifetime.
 	staleTail = 400_000
+	// Cap diagnostic log files so long-running installs cannot grow errors.log or worker.log unboundedly.
+	logFileMaxBytes  = 1 << 20
+	logFileKeepBytes = 256 << 10
 )
+
+// createPrivateTempFileFn is a test seam over createPrivateTempFile.
+var createPrivateTempFileFn = createPrivateTempFile
 
 type app struct {
 	home string
@@ -56,15 +62,61 @@ func (a app) ensureDirs() error {
 	return nil
 }
 
+// trimOpenLogFile trims an exclusively locked open log file in place to at most keepBytes
+// (aligned to a line boundary when possible) if its size exceeds maxBytes.
+func trimOpenLogFile(f *os.File, maxBytes, keepBytes int64) {
+	info, err := f.Stat()
+	if err != nil || info.Size() <= maxBytes {
+		return
+	}
+	tail, err := readTail(f, keepBytes)
+	if err != nil {
+		return
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return
+	}
+	n, err := f.Write(tail)
+	if err != nil {
+		return
+	}
+	_ = f.Truncate(int64(n))
+}
+
+// trimLogFile trims path in place under an exclusive lock when its size exceeds maxBytes.
+func trimLogFile(path string, maxBytes, keepBytes int64) {
+	info, err := os.Stat(path)
+	if err != nil || info.Size() <= maxBytes {
+		return
+	}
+	f, err := os.OpenFile(path, os.O_RDWR, 0600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	if flock(f, lockExclusive) != nil {
+		return
+	}
+	trimOpenLogFile(f, maxBytes, keepBytes)
+}
+
 func (a app) logError(where string, err error) {
 	if err == nil || a.ensureDirs() != nil {
 		return
 	}
-	f, openErr := os.OpenFile(a.path("errors.log"), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0600)
-	if openErr == nil {
-		defer f.Close()
-		fmt.Fprintf(f, "%s %s %q\n", time.Now().Format("2006-01-02T15:04:05"), where, err.Error())
+	f, openErr := os.OpenFile(a.path("errors.log"), os.O_RDWR|os.O_CREATE, 0600)
+	if openErr != nil {
+		return
 	}
+	defer f.Close()
+	if flock(f, lockExclusive) != nil {
+		return
+	}
+	trimOpenLogFile(f, logFileMaxBytes, logFileKeepBytes)
+	if _, seekErr := f.Seek(0, io.SeekEnd); seekErr != nil {
+		return
+	}
+	fmt.Fprintf(f, "%s %s %q\n", time.Now().Format("2006-01-02T15:04:05"), where, err.Error())
 }
 
 func exists(path string) bool {
@@ -77,7 +129,15 @@ func stripUTF8BOM(data []byte) []byte {
 }
 
 func stagedFile(path string, data []byte, mode os.FileMode) (string, error) {
-	f, err := os.CreateTemp(filepath.Dir(path), ".next-prompt.tmp-*")
+	var (
+		f   *os.File
+		err error
+	)
+	if mode&0077 == 0 {
+		f, err = createPrivateTempFileFn(filepath.Dir(path), ".next-prompt.tmp-")
+	} else {
+		f, err = os.CreateTemp(filepath.Dir(path), ".next-prompt.tmp-*")
+	}
 	if err != nil {
 		return "", err
 	}
@@ -197,9 +257,6 @@ func pick(r record, names ...string) any {
 
 func stringOr(v any, fallback string) string {
 	if truthy(v) {
-		if b, ok := v.(bool); ok && b {
-			return "True"
-		}
 		return fmt.Sprint(v)
 	}
 	return fallback
@@ -376,8 +433,26 @@ func readRecords(f *os.File, tail int64) ([]record, error) {
 	return events, nil
 }
 
+func (a app) acquireLock(name string) (*os.File, error) {
+	if err := a.ensureDirs(); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(a.path(name), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err := flock(f, lockExclusive); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
 func (a app) openLog(name string, flags, lock int) (*os.File, error) {
-	f, err := os.OpenFile(a.path(name), eventOpenFlags(flags), 0600)
+	if flags&os.O_APPEND != 0 {
+		return nil, errors.New("openLog: O_APPEND is incompatible with tail repair and Windows file locking")
+	}
+	f, err := os.OpenFile(a.path(name), flags, 0600)
 	if err != nil {
 		return nil, err
 	}
@@ -523,17 +598,11 @@ func (a app) updateConfig(key string, value any) error {
 }
 
 func (a app) mutateConfig(mutate func(configuration) error) error {
-	if err := a.ensureDirs(); err != nil {
-		return err
-	}
-	lock, err := os.OpenFile(a.path(".next-prompt-config.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	lock, err := a.acquireLock(".next-prompt-config.lock")
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
-	if err := flock(lock, lockExclusive); err != nil {
-		return err
-	}
 	cfg, err := a.loadConfig()
 	if err != nil {
 		return err
@@ -541,22 +610,14 @@ func (a app) mutateConfig(mutate func(configuration) error) error {
 	if err := mutate(cfg); err != nil {
 		return err
 	}
-	f, err := createPrivateTempFile(a.data, ".config-")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	encoder := json.NewEncoder(f)
+	var encoded bytes.Buffer
+	encoder := json.NewEncoder(&encoded)
 	encoder.SetEscapeHTML(false)
 	encoder.SetIndent("", " ")
-	err = encoder.Encode(cfg)
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
+	if err := encoder.Encode(cfg); err != nil {
 		return err
 	}
-	return replaceFile(f.Name(), a.path("config.json"))
+	return atomicFile(a.path("config.json"), encoded.Bytes(), 0600)
 }
 
 func ignoredSessions(events []record) map[string]bool {

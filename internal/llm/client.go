@@ -82,13 +82,10 @@ func normalizeConnectTimeout(d time.Duration) time.Duration {
 	if d <= 0 {
 		return 0
 	}
-	if d >= time.Second {
-		return d.Truncate(100 * time.Millisecond)
+	if d < 100*time.Millisecond {
+		return 100 * time.Millisecond
 	}
-	if d >= 10*time.Millisecond {
-		return d.Truncate(10 * time.Millisecond)
-	}
-	return d
+	return d.Truncate(100 * time.Millisecond)
 }
 
 // clientFor returns a pooled *http.Client whose *http.Transport is reused across

@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -31,18 +32,6 @@ func flock(f *os.File, mode int) error {
 		return fmt.Errorf("invalid file lock mode %d", mode)
 	}
 	return windows.LockFileEx(windows.Handle(f.Fd()), flags, 0, ^uint32(0), ^uint32(0), &windows.Overlapped{})
-}
-
-func eventOpenFlags(flags int) int {
-	// On Windows, Go's syscall.Open strips GENERIC_WRITE (FILE_WRITE_DATA) whenever
-	// O_APPEND is set without O_TRUNC, which causes File.Truncate (used for tail repair
-	// and write rollback) to fail with ERROR_ACCESS_DENIED. All event-log writers hold
-	// an exclusive LockFileEx lock and seek explicitly in writeEvents, so open R/W
-	// without O_APPEND.
-	if flags&os.O_APPEND != 0 {
-		return flags&^os.O_APPEND&^os.O_WRONLY | os.O_RDWR
-	}
-	return flags
 }
 
 func isWindowsTransientShareErr(err error) bool {
@@ -144,6 +133,7 @@ func createPrivateFileExclusive(path string) (*os.File, error) {
 			TrusteeValue: windows.TrusteeValueFromSID(user.User.Sid),
 		},
 	}}, nil)
+	runtime.KeepAlive(user)
 	if err != nil {
 		return nil, err
 	}
@@ -152,14 +142,22 @@ func createPrivateFileExclusive(path string) (*os.File, error) {
 		return nil, err
 	}
 	if err := sd.SetDACL(acl, true, false); err != nil {
+		runtime.KeepAlive(acl)
 		return nil, err
 	}
 	if err := sd.SetControl(windows.SE_DACL_PROTECTED, windows.SE_DACL_PROTECTED); err != nil {
+		runtime.KeepAlive(acl)
+		return nil, err
+	}
+	relSD, err := sd.ToSelfRelative()
+	runtime.KeepAlive(sd)
+	if err != nil {
+		runtime.KeepAlive(acl)
 		return nil, err
 	}
 	sa := &windows.SecurityAttributes{
 		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
-		SecurityDescriptor: sd,
+		SecurityDescriptor: relSD,
 	}
 	namePtr, err := windows.UTF16PtrFromString(windowsLongPath(path))
 	if err != nil {
@@ -174,6 +172,8 @@ func createPrivateFileExclusive(path string) (*os.File, error) {
 		windows.FILE_ATTRIBUTE_NORMAL,
 		0,
 	)
+	runtime.KeepAlive(acl)
+	runtime.KeepAlive(relSD)
 	if err != nil {
 		return nil, err
 	}
@@ -237,6 +237,14 @@ func detachProcess(cmd *exec.Cmd) {
 		CreationFlags: windows.CREATE_NEW_PROCESS_GROUP | windows.DETACHED_PROCESS,
 		HideWindow:    true,
 	}
+}
+
+func hideChildWindow(cmd *exec.Cmd) {
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.CreationFlags |= windows.CREATE_NO_WINDOW
+	cmd.SysProcAttr.HideWindow = true
 }
 
 func execPassthrough(argv []string) int {
