@@ -3,6 +3,7 @@ package eval
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"regexp"
 	"slices"
@@ -46,12 +47,101 @@ func unjudgeable(reason string) bool {
 	return slices.Contains([]string{"none", "empty", "api_error", "daily_cap", "truncated", "no_assistant", "stale"}, reason)
 }
 
+func canonicalEndpoint(raw string) string {
+	sanitized := engine.SanitizeBaseURL(raw)
+	if sanitized == "<invalid-url>" {
+		return ""
+	}
+	u, err := url.Parse(sanitized)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if (u.Scheme == "https" && port == "443") || (u.Scheme == "http" && port == "80") {
+		port = ""
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if port != "" {
+		u.Host = host + ":" + port
+	} else {
+		u.Host = host
+	}
+	u.Path = strings.TrimRight(u.Path, "/")
+	return u.String()
+}
+
+func splitJudgeEndpoint(id string) (baseID, endpoint string, hasEP bool) {
+	for _, marker := range []string{"@https://", "@http://", "@<invalid-url>"} {
+		if idx := strings.Index(id, marker); idx >= 0 {
+			return id[:idx], id[idx+1:], true
+		}
+	}
+	return id, "", false
+}
+
+func canonicalJudgeEntry(id string, cfg store.Configuration) string {
+	prefix, _, hasPrefix := strings.Cut(strings.TrimSuffix(id, ":nothink"), ":")
+	_, knownProvider := llm.Providers[prefix]
+	if !hasPrefix || !knownProvider {
+		if base := store.Env("BASE_URL"); base != "" {
+			if ep := canonicalEndpoint(base); ep != "" {
+				return "custom:" + id + "@" + ep
+			}
+			return "custom:" + id + "@<invalid-url>"
+		}
+		return "magpie:" + id
+	}
+	var configuredBase string
+	if target, err := engine.ConfiguredTarget(id, cfg); err == nil {
+		configuredBase = target.BaseURL
+	}
+	effEP := canonicalEndpoint(engine.EffectiveTargetBaseURL(prefix, configuredBase))
+	if prefix == "custom" {
+		if effEP != "" {
+			return id + "@" + effEP
+		}
+		return id
+	}
+	defEP := canonicalEndpoint(llm.Providers[prefix].BaseURL)
+	if effEP != "" && effEP != defEP {
+		return id + "@" + effEP
+	}
+	return id
+}
+
+func judgeCacheKey(chain []string, cfg store.Configuration) string {
+	out := make([]string, 0, len(chain))
+	for _, raw := range chain {
+		id := store.Trim(raw)
+		if id == "" {
+			continue
+		}
+		out = append(out, canonicalJudgeEntry(id, cfg))
+	}
+	return strings.Join(out, ",")
+}
+
 func canonicalJudge(key string) string {
 	ids := store.CommaList(key)
 	for i, id := range ids {
-		provider, _, hasPrefix := strings.Cut(strings.TrimSuffix(id, ":nothink"), ":")
+		baseID, endpoint, hasEP := splitJudgeEndpoint(id)
+		provider, _, hasPrefix := strings.Cut(strings.TrimSuffix(baseID, ":nothink"), ":")
 		if _, known := llm.Providers[provider]; !hasPrefix || !known {
-			ids[i] = "magpie:" + id
+			if !hasEP {
+				baseID = "magpie:" + baseID
+			}
+		}
+		if hasEP {
+			if norm := canonicalEndpoint(endpoint); norm != "" {
+				endpoint = norm
+			}
+			ids[i] = baseID + "@" + endpoint
+		} else {
+			ids[i] = baseID
 		}
 	}
 	return strings.Join(ids, ",")
@@ -72,16 +162,24 @@ func judgeContexts(events []store.Record) map[string]judgeContext {
 	contexts := make(map[string]judgeContext)
 	prompts := make(map[string]string)
 	for _, e := range events {
-		sid := store.Str(e["sid"])
+		key := engine.RecordSessionKey(e)
 		switch e["kind"] {
 		case "prompt":
-			prompts[sid] = store.Str(e["prompt"])
+			if key != "" {
+				prompts[key] = store.Str(e["prompt"])
+			}
 		case "start":
-			delete(prompts, sid)
+			if key != "" {
+				delete(prompts, key)
+			}
 		case "stop":
-			contexts[store.Str(e["stop_id"])] = judgeContext{prompts[sid], store.Str(e["assistant"])}
-			if !engine.NonSupersedingStop(e) && !store.Truthy(e["continuation"]) {
-				delete(prompts, sid)
+			var userPrompt string
+			if key != "" {
+				userPrompt = prompts[key]
+			}
+			contexts[store.Str(e["stop_id"])] = judgeContext{userPrompt, store.Str(e["assistant"])}
+			if key != "" && !engine.NonSupersedingStop(e) && !store.Truthy(e["continuation"]) {
+				delete(prompts, key)
 			}
 		}
 	}
@@ -130,7 +228,7 @@ func judgeNew(a store.App, items []judgeItem, cfg store.Configuration, judges ma
 	if err != nil {
 		return 0, err
 	}
-	key := strings.Join(chain, ",")
+	key := judgeCacheKey(chain, cfg)
 	for id, verdict := range LoadJudges(latest, key) {
 		judges[id] = verdict
 	}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -159,6 +160,47 @@ func readSecretPrompt(in io.Reader, reader *bufio.Reader, out io.Writer, label, 
 		return "", err
 	}
 	return val, nil
+}
+
+func sameRawJSON(a json.RawMessage, aPresent bool, b json.RawMessage, bPresent bool) bool {
+	if aPresent != bPresent {
+		return false
+	}
+	if !aPresent {
+		return true
+	}
+	var ca, cb bytes.Buffer
+	if json.Compact(&ca, a) == nil && json.Compact(&cb, b) == nil {
+		return bytes.Equal(ca.Bytes(), cb.Bytes())
+	}
+	return bytes.Equal(bytes.TrimSpace(a), bytes.TrimSpace(b))
+}
+
+func resolveSetupModelSelection(provider, choice string, shown []llm.Model) ([]string, error) {
+	items := store.CommaList(choice)
+	if len(items) == 0 {
+		return nil, errors.New("model ID is required")
+	}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		if len(shown) > 0 {
+			base, noThink := strings.CutSuffix(item, ":nothink")
+			if idx, convErr := strconv.Atoi(base); convErr == nil && idx >= 1 && idx <= len(shown) {
+				id := provider + ":" + shown[idx-1].ID
+				if noThink && !strings.HasSuffix(id, ":nothink") {
+					id += ":nothink"
+				}
+				out = append(out, id)
+				continue
+			}
+		}
+		qualified, err := qualifySetupModels(provider, item)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, qualified...)
+	}
+	return out, nil
 }
 
 func qualifySetupModels(provider, raw string) ([]string, error) {
@@ -523,6 +565,13 @@ func configureSetupCredentials(provider string, providerDef llm.Provider, opts s
 		}
 	}
 
+	// Bind saved credentials for built-in providers to the approved endpoint URL so a later
+	// *_BASE_URL override cannot redirect the saved key across origins (and a key approved
+	// for an env-overridden origin is not sent to the built-in default when env is unset).
+	if provider != "custom" && entry.APIKey != "" && entry.BaseURL == "" && newEffectiveURL != "" {
+		entry.BaseURL = newEffectiveURL
+	}
+
 	// Refuse to silently forward any built-in provider's ambient env key (including OLLAMA_API_KEY)
 	// to a foreign origin.
 	return checkAmbientKeyOrigin(provider, entry.APIKey, newEffectiveURL)
@@ -530,6 +579,7 @@ func configureSetupCredentials(provider string, providerDef llm.Provider, opts s
 
 func selectSetupModels(provider string, opts setupOptions, entry engine.ProviderConfig, candidateCfg store.Configuration, preloadedMagpie []llm.Model, out io.Writer, promptLine func(string, string) (string, error), interactive bool) ([]string, error) {
 	modelSpec := store.Trim(opts.model)
+	var models []string
 	if modelSpec == "" {
 		if !interactive {
 			return nil, errors.New("--model is required in non-interactive mode (e.g. --model deepseek/deepseek-flash:nothink)")
@@ -570,15 +620,17 @@ func selectSetupModels(provider string, opts setupOptions, entry engine.Provider
 		if err != nil {
 			return nil, err
 		}
-		if idx, convErr := strconv.Atoi(choice); convErr == nil && idx >= 1 && idx <= len(shown) {
-			modelSpec = shown[idx-1].ID
-		} else {
-			modelSpec = choice
+		var selErr error
+		models, selErr = resolveSetupModelSelection(provider, choice, shown)
+		if selErr != nil {
+			return nil, selErr
 		}
-	}
-	models, err := qualifySetupModels(provider, modelSpec)
-	if err != nil {
-		return nil, err
+	} else {
+		var qualErr error
+		models, qualErr = qualifySetupModels(provider, modelSpec)
+		if qualErr != nil {
+			return nil, qualErr
+		}
 	}
 	for _, id := range models {
 		target, err := engine.ConfiguredTarget(id, candidateCfg)
@@ -597,6 +649,9 @@ func selectSetupModels(provider string, opts setupOptions, entry engine.Provider
 			}
 		}
 		if err := checkAmbientKeyOrigin(mp, target.APIKey, effURL); err != nil {
+			return nil, err
+		}
+		if _, _, _, err := llm.Resolve(target); err != nil {
 			return nil, err
 		}
 	}
@@ -668,12 +723,18 @@ func runSetup(a store.App, opts setupOptions, in io.Reader, out io.Writer, inter
 		return err
 	}
 
-	// Snapshot the selected provider's existing config for CAS conflict detection on save.
+	// Snapshot the selected provider and model config for CAS conflict detection on save.
 	initialEntry, initialPresent, err := engine.LoadProviderEntry(provider, cfg)
 	if err != nil {
 		return err
 	}
+	initialModelRaw, initialModelPresent := cfg["model"]
+	initialModelRaw = bytes.Clone(initialModelRaw)
 	prevEffectiveURL := effectiveBaseURL(provider, initialEntry)
+	prevKeyOriginURL := initialEntry.BaseURL
+	if prevKeyOriginURL == "" {
+		prevKeyOriginURL = providerDef.BaseURL
+	}
 	entry := initialEntry
 
 	// 2. Resolve endpoint/protocol first so origin changes are detected before credentials.
@@ -681,7 +742,8 @@ func runSetup(a store.App, opts setupOptions, in io.Reader, out io.Writer, inter
 	if err != nil {
 		return err
 	}
-	originChanged := prevEffectiveURL != "" && newEffectiveURL != "" && !engine.SameOrigin(prevEffectiveURL, newEffectiveURL)
+	keyOriginChanged := initialEntry.APIKey != "" && prevKeyOriginURL != "" && newEffectiveURL != "" && !engine.SameOrigin(prevKeyOriginURL, newEffectiveURL)
+	originChanged := (prevEffectiveURL != "" && newEffectiveURL != "" && !engine.SameOrigin(prevEffectiveURL, newEffectiveURL)) || keyOriginChanged
 	if err := configureSetupCredentials(provider, providerDef, opts, &entry, originChanged, explicitCredChoice, interactive, newEffectiveURL, in, reader, out, promptLine); err != nil {
 		return err
 	}
@@ -719,6 +781,10 @@ func runSetup(a store.App, opts setupOptions, in io.Reader, out io.Writer, inter
 		}
 		if curPresent != initialPresent || curEntry != initialEntry {
 			return fmt.Errorf("concurrent edit to provider %q detected; rerun setup", provider)
+		}
+		curModelRaw, curModelPresent := latest["model"]
+		if !sameRawJSON(initialModelRaw, initialModelPresent, curModelRaw, curModelPresent) {
+			return errors.New("concurrent edit to model configuration detected; rerun setup")
 		}
 		rawModels, err := json.Marshal(models)
 		if err != nil {
@@ -763,7 +829,7 @@ func describeProviderTarget(provider string, cfg store.Configuration) string {
 	case target.APIKey != "":
 		keyState = "config"
 	default:
-		if envName, _ := engine.DetectEnvAPIKey(provider); envName != "" {
+		if envName, _ := engine.DetectEnvAPIKey(provider); envName != "" && (target.BaseURL == "" || engine.SameOrigin(baseURL, def.BaseURL)) {
 			keyState = "env:" + envName
 		} else if def.DefaultAPIKey != "" {
 			keyState = "default"

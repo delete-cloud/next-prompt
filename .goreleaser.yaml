@@ -35,6 +35,8 @@ archives:
       - LICENSE
       - README.md
       - CHANGELOG.md
+      - docs/*.md
+      - docs/assets/*
 
 checksum:
   name_template: checksums.txt

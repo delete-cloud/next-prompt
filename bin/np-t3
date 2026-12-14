@@ -51,7 +51,10 @@ version() { /usr/bin/defaults read "$APP/Contents/Info" CFBundleVersion 2>/dev/n
 hook_url() {
 	printf '%s' "$HOOK_MJS" | /usr/bin/sed -e 's/%/%25/g' -e 's/#/%23/g' -e 's/?/%3F/g' -e 's/ /%20/g'
 }
-t3() { "$BIN" --import "file://$(hook_url)" "$ENTRY" "$@"; }
+t3() {
+	_hook_import="file://$(hook_url)"
+	exec "$BIN" --import "$_hook_import" "$ENTRY" "$@"
+}
 
 case "${1:-}" in
 service)
@@ -77,7 +80,8 @@ service)
 	default_host=$(/usr/sbin/scutil --get ComputerName 2>/dev/null || /bin/hostname -s 2>/dev/null || echo "Mac")
 	export T3CODE_ENVIRONMENT_LABEL="${NP_T3_LABEL:-$default_host · next-prompt}"
 	cd "$HOME" || exit 1
-	t3 serve --port "$PORT" --host 127.0.0.1 "$HOME" &
+	hook_import="file://$(hook_url)"
+	(exec "$BIN" --import "$hook_import" "$ENTRY" serve --port "$PORT" --host 127.0.0.1 "$HOME") &
 	child=$!
 	sleeper=""
 	trap '[ -n "$sleeper" ] && kill "$sleeper" 2>/dev/null; kill "$child" 2>/dev/null; [ -n "$sleeper" ] && wait "$sleeper" 2>/dev/null; wait "$child" 2>/dev/null; exit 0' TERM INT HUP

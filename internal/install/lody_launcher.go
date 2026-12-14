@@ -64,7 +64,7 @@ func fileSHA256(path string) (string, error) {
 
 func nativeEntryMatchesShim(path string, spec LodyLauncherSpec) (bool, error) {
 	if spec.ShimSHA256 == "" && spec.PendingShimSHA256 == "" {
-		return true, nil
+		return false, fmt.Errorf("launcher metadata for %s is missing shim_sha256", path)
 	}
 	sum, err := fileSHA256(path)
 	if err != nil {
@@ -150,12 +150,24 @@ func wrapNativeLody(exe string, entry LodyEntry) (string, error) {
 			return "", fmt.Errorf("verify launcher %s: %w", path, err)
 		}
 		if !matches {
-			// Lody repaired or replaced the executable in place: discard stale shim metadata and backup,
-			// then wrap the new binary cleanly as the fresh original.
-			if backup, berr := regularEntry(original); berr == nil && !os.SameFile(source, backup) {
-				if err := os.Remove(original); err != nil && !errors.Is(err, os.ErrNotExist) {
-					return "", err
+			// Only treat a mismatched target as a Lody in-place repair if it is a
+			// positively verified valid Windows PE executable; otherwise fail closed
+			// and preserve the existing backup and sidecar untouched.
+			if err := verifyValidLodyReplacement(path); err != nil {
+				return "", fmt.Errorf("conflict: %s does not match installed launcher and is not a valid PE replacement (preserving backup %s): %w", path, original, err)
+			}
+			origInfo, origErr := os.Lstat(original)
+			if origErr == nil {
+				if !origInfo.Mode().IsRegular() {
+					return "", fmt.Errorf("conflict: backup %s is not a regular file", original)
 				}
+				if !os.SameFile(source, origInfo) {
+					if err := os.Remove(original); err != nil && !errors.Is(err, os.ErrNotExist) {
+						return "", err
+					}
+				}
+			} else if !errors.Is(origErr, os.ErrNotExist) {
+				return "", origErr
 			}
 			if err := os.Remove(sidecar); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return "", err
@@ -175,17 +187,34 @@ func wrapNativeLody(exe string, entry LodyEntry) (string, error) {
 				current = nil
 			}
 		}
-	} else if lodyMarker(path, lodyLauncherMark) {
-		// Restore a legacy shell wrapper before replacing it with a native one.
-		if _, err := regularEntry(original); err != nil {
-			return "", fmt.Errorf("legacy launcher original: %w", err)
+	} else {
+		wrapped, werr := isTextLodyLauncher(path)
+		if werr != nil {
+			return "", fmt.Errorf("inspect %s: %w", path, werr)
 		}
-		if _, err := restoreLody(path); err != nil {
-			return "", err
+		if wrapped {
+			// Restore a legacy shell wrapper before replacing it with a native one.
+			if _, err := regularEntry(original); err != nil {
+				return "", fmt.Errorf("legacy launcher original: %w", err)
+			}
+			if _, err := restoreLody(path); err != nil {
+				return "", err
+			}
+			source, err = regularEntry(path)
+			if err != nil {
+				return "", err
+			}
+		} else if origInfo, origErr := os.Lstat(original); origErr == nil {
+			if !origInfo.Mode().IsRegular() || !os.SameFile(source, origInfo) {
+				return "", fmt.Errorf("conflict: backup %s already exists for %s without launcher metadata %s; inspect and resolve before wrapping", original, path, sidecar)
+			}
+		} else if !errors.Is(origErr, os.ErrNotExist) {
+			return "", origErr
 		}
-		source, err = regularEntry(path)
-		if err != nil {
-			return "", err
+	}
+	if current == nil {
+		if err := verifyValidLodyReplacement(path); err != nil {
+			return "", fmt.Errorf("refusing to wrap anomalous executable %s: %w", path, err)
 		}
 	}
 	metadata, err := json.Marshal(spec)
@@ -284,15 +313,18 @@ func restoreNativeLody(path string, spec LodyLauncherSpec) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	original, origErr := regularEntry(spec.Real)
+	original, origErr := os.Lstat(spec.Real)
 	if errors.Is(origErr, os.ErrNotExist) {
 		// Interrupted restore after renaming original back but before deleting sidecar:
-		// if path is no longer our shim, finish cleanup cleanly so uninstall is idempotent.
+		// if path is no longer our shim and is a valid PE binary, finish cleanup cleanly so uninstall is idempotent.
 		matches, err := nativeEntryMatchesShim(path, spec)
 		if err != nil {
 			return "", fmt.Errorf("verify launcher %s: %w", path, err)
 		}
 		if !matches {
+			if err := verifyValidLodyReplacement(path); err != nil {
+				return "", fmt.Errorf("conflict: %s does not match launcher and is not a valid PE executable while %s is missing: %w", path, spec.Real, err)
+			}
 			return "original restored", os.Remove(sidecar)
 		}
 		return "", fmt.Errorf("launcher original: %w", origErr)
@@ -300,14 +332,20 @@ func restoreNativeLody(path string, spec LodyLauncherSpec) (string, error) {
 	if origErr != nil {
 		return "", fmt.Errorf("launcher original: %w", origErr)
 	}
+	if !original.Mode().IsRegular() {
+		return "", fmt.Errorf("conflict: launcher original %s is not a regular file", spec.Real)
+	}
 	if !os.SameFile(current, original) {
 		matches, err := nativeEntryMatchesShim(path, spec)
 		if err != nil {
 			return "", fmt.Errorf("verify launcher %s: %w", path, err)
 		}
 		if !matches {
-			// Lody repaired or replaced the executable in place: preserve the repaired binary
-			// and clean up only our stale backup and sidecar metadata.
+			// Lody repaired or replaced the executable in place: only remove stale backup
+			// and sidecar after positively verifying path is a valid Windows PE binary.
+			if err := verifyValidLodyReplacement(path); err != nil {
+				return "", fmt.Errorf("conflict: %s does not match installed launcher and is not a valid PE replacement (preserving backup %s): %w", path, spec.Real, err)
+			}
 			if err := os.Remove(spec.Real); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return "", err
 			}
@@ -315,6 +353,9 @@ func restoreNativeLody(path string, spec LodyLauncherSpec) (string, error) {
 		}
 	}
 	if os.SameFile(current, original) {
+		if err := verifyValidLodyReplacement(path); err != nil {
+			return "", fmt.Errorf("conflict: %s is anomalous while backup %s shares inode (preserving backup): %w", path, spec.Real, err)
+		}
 		// Renaming hard links to the same inode can leave both paths intact.
 		if err := os.Remove(spec.Real); err != nil {
 			return "", err

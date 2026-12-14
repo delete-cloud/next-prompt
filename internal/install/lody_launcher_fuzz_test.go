@@ -41,12 +41,12 @@ func FuzzLodyLauncherWrapRestoreModel(f *testing.F) {
 		path := filepath.Join(bin, "devin.exe")
 		original := OriginalACPPath(path)
 		sidecar := path + LodyLauncherSuffix
-		testutil.PutInstallFixture(t, exe, "shim v0", 0755)
-		testutil.PutInstallFixture(t, path, "agent v0", 0755)
+		testutil.PutInstallFixture(t, exe, "MZ\x90\x00shim v0", 0755)
+		testutil.PutInstallFixture(t, path, "MZ\x90\x00agent v0", 0755)
 
-		agent, agentMode := "agent v0", os.FileMode(0755) // newest agent Lody installed
-		shim, launcher := "shim v0", ""                   // current shim, shim in place when wrapped
-		wrapped, backupFresh := false, false              // backupFresh: backup still equals agent
+		agent, agentMode := "MZ\x90\x00agent v0", os.FileMode(0755) // newest agent Lody installed
+		shim, launcher := "MZ\x90\x00shim v0", ""                   // current shim, shim in place when wrapped
+		wrapped, backupFresh := false, false                        // backupFresh: backup still equals agent
 
 		read := func(p string) string { return string(testutil.MustReadRuntimeFile(t, p)) }
 		check := func(step int, op string) {
@@ -111,7 +111,7 @@ func FuzzLodyLauncherWrapRestoreModel(f *testing.F) {
 				wrapped = false
 				check(i, "restore")
 			case 2: // Lody installs a new agent build in place
-				agent = fmt.Sprintf("agent v%d", i+1)
+				agent = fmt.Sprintf("MZ\x90\x00agent v%d", i+1)
 				agentMode = []os.FileMode{0755, 0700, 0750}[int(b>>3)%3]
 				// A fresh file, as a download would be, so the new mode applies.
 				if err := os.Remove(path); err != nil {
@@ -126,7 +126,7 @@ func FuzzLodyLauncherWrapRestoreModel(f *testing.F) {
 					check(i, "lody update")
 				}
 			case 3: // next-prompt upgrade (the launcher updates on the next wrap)
-				shim = fmt.Sprintf("shim v%d", i+1)
+				shim = fmt.Sprintf("MZ\x90\x00shim v%d", i+1)
 				testutil.PutInstallFixture(t, exe, shim, 0755)
 			case 4: // restore interrupted after moving the backup back
 				if !wrapped || !backupFresh {

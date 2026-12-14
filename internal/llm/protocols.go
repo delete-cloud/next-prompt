@@ -194,7 +194,10 @@ type generationResponse struct {
 	IncompleteDetails struct{ Reason string } `json:"incomplete_details"`
 	Content           []textBlock
 	Choices           []struct {
-		Message      *struct{ Content *string }
+		Message *struct {
+			Content *string
+			Refusal *string
+		}
 		FinishReason string `json:"finish_reason"`
 	}
 	Output []struct {
@@ -269,33 +272,63 @@ func (r generationResponse) validate(target Target) error {
 			return fmt.Errorf("llm %s: empty chat completion response (no choices)", target.Provider)
 		}
 		first := r.Choices[0]
-		if first.FinishReason == "" && (first.Message == nil || first.Message.Content == nil || *first.Message.Content == "") {
-			return fmt.Errorf("llm %s: empty chat choice (missing message and finish_reason)", target.Provider)
+		hasText := first.Message != nil && first.Message.Content != nil && strings.TrimSpace(*first.Message.Content) != ""
+		hasRefusal := first.Message != nil && first.Message.Refusal != nil && strings.TrimSpace(*first.Message.Refusal) != ""
+		if !hasText && !hasRefusal {
+			if first.FinishReason == "" {
+				return fmt.Errorf("llm %s: empty chat choice (missing message and finish_reason)", target.Provider)
+			}
+			if first.FinishReason != "length" && first.FinishReason != "content_filter" {
+				return fmt.Errorf("llm %s: empty chat completion text (finish_reason=%q)", target.Provider, first.FinishReason)
+			}
 		}
 	case Messages:
 		hasBlock := false
+		hasText := false
 		for _, b := range r.Content {
 			if b.Type != "" {
 				hasBlock = true
-				break
+			}
+			if b.Type == "text" && strings.TrimSpace(b.Text) != "" {
+				hasText = true
 			}
 		}
 		if !hasBlock && r.StopReason == "" {
 			return fmt.Errorf("llm %s: empty messages response", target.Provider)
+		}
+		if !hasText && r.StopReason != "max_tokens" && r.StopReason != "refusal" {
+			return fmt.Errorf("llm %s: empty messages response text (stop_reason=%q)", target.Provider, r.StopReason)
 		}
 	case Responses:
 		if r.Status == "failed" || r.Status == "cancelled" {
 			return fmt.Errorf("llm %s: response status %s", target.Provider, r.Status)
 		}
 		hasOutput := false
+		hasText := false
+		hasRefusal := false
 		for _, item := range r.Output {
 			if item.Type != "" {
 				hasOutput = true
-				break
+			}
+			if item.Type != "message" {
+				continue
+			}
+			for _, block := range item.Content {
+				if block.Type == "output_text" && strings.TrimSpace(block.Text) != "" {
+					hasText = true
+				}
+				if block.Type == "refusal" {
+					hasRefusal = true
+				}
 			}
 		}
 		if !hasOutput && r.Status == "" {
 			return fmt.Errorf("llm %s: empty responses payload", target.Provider)
+		}
+		allowedEmpty := r.Status == "incomplete" &&
+			(r.IncompleteDetails.Reason == "max_output_tokens" || r.IncompleteDetails.Reason == "content_filter")
+		if !hasText && !hasRefusal && !allowedEmpty {
+			return fmt.Errorf("llm %s: empty responses output (status=%q)", target.Provider, r.Status)
 		}
 	case Gemini:
 		if len(r.Candidates) == 0 {
@@ -307,13 +340,20 @@ func (r generationResponse) validate(target Target) error {
 		first := r.Candidates[0]
 		hasText := false
 		for _, part := range first.Content.Parts {
-			if !part.Thought && part.Text != "" {
+			if !part.Thought && strings.TrimSpace(part.Text) != "" {
 				hasText = true
 				break
 			}
 		}
-		if first.FinishReason == "" && !hasText && r.PromptFeedback.BlockReason == "" {
-			return fmt.Errorf("llm %s: empty gemini candidate (missing text and finish_reason)", target.Provider)
+		if !hasText && r.PromptFeedback.BlockReason == "" {
+			if first.FinishReason == "" {
+				return fmt.Errorf("llm %s: empty gemini candidate (missing text and finish_reason)", target.Provider)
+			}
+			switch first.FinishReason {
+			case "MAX_TOKENS", "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY":
+			default:
+				return fmt.Errorf("llm %s: empty gemini candidate text (finishReason=%q)", target.Provider, first.FinishReason)
+			}
 		}
 	}
 	return nil

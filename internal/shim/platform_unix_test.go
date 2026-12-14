@@ -3,8 +3,13 @@
 package shim
 
 import (
+	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -53,6 +58,83 @@ func TestStdioProxyKillsChildIgnoringSIGTERM(t *testing.T) {
 	if code != 128+int(syscall.SIGPIPE) {
 		t.Fatalf("exit code = %d, want %d", code, 128+int(syscall.SIGPIPE))
 	}
+}
+
+func TestStdioProxyExitsBoundedlyWhenGrandchildInheritsStdout(t *testing.T) {
+	t.Run("grandchild_holding_stdout_does_not_hang_proxy", func(t *testing.T) {
+		dir := t.TempDir()
+		pidFile := filepath.Join(dir, "sleeper.pid")
+		script := filepath.Join(dir, "fork-sleeper.sh")
+		body := fmt.Sprintf("#!/bin/sh\necho before-exit\nsleep 30 </dev/null 2>/dev/null &\necho $! > %q\necho final-line\nexit 7\n", pidFile)
+		if err := os.WriteFile(script, []byte(body), 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			raw, err := os.ReadFile(pidFile)
+			if err != nil {
+				return
+			}
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && pid > 0 {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		})
+
+		var outMu sync.Mutex
+		var outBuf bytes.Buffer
+		done := make(chan int, 1)
+		start := time.Now()
+		go func() {
+			done <- runStdioProxyWithAbort("test-proxy", []string{"/bin/sh", script}, func([]byte) {}, func(line []byte) error {
+				outMu.Lock()
+				outBuf.Write(line)
+				outMu.Unlock()
+				return nil
+			}, func() {}, func() {}, nil)
+		}()
+
+		select {
+		case code := <-done:
+			elapsed := time.Since(start)
+			if elapsed > 1500*time.Millisecond {
+				t.Fatalf("proxy waited too long on grandchild holding stdout: %s (code=%d)", elapsed, code)
+			}
+			if code != 7 {
+				t.Fatalf("exit code = %d, want 7", code)
+			}
+			// Reading outBuf directly after runStdioProxyWithAbort returns also checks under -race
+			// that the stdout pump goroutine fully exited before return.
+			got := outBuf.String()
+			if !strings.Contains(got, "before-exit\n") || !strings.Contains(got, "final-line\n") {
+				t.Fatalf("buffered child output lost during bounded drain: %q", got)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("runStdioProxyWithAbort hung indefinitely while grandchild inherited stdout")
+		}
+	})
+
+	t.Run("normal_fast_exit_loses_zero_bytes_and_preserves_exit_code", func(t *testing.T) {
+		for _, wantCode := range []int{0, 42} {
+			t.Run(fmt.Sprintf("exit_%d", wantCode), func(t *testing.T) {
+				script := filepath.Join(t.TempDir(), "burst.sh")
+				body := fmt.Sprintf("#!/bin/sh\ni=1\nwhile [ $i -le 200 ]; do\n  echo \"line-$i\"\n  i=$((i + 1))\ndone\nexit %d\n", wantCode)
+				if err := os.WriteFile(script, []byte(body), 0700); err != nil {
+					t.Fatal(err)
+				}
+				var got bytes.Buffer
+				code := runStdioProxyWithAbort("test-proxy", []string{"/bin/sh", script}, func([]byte) {}, func(line []byte) error {
+					got.Write(line)
+					return nil
+				}, func() {}, func() {}, nil)
+				if code != wantCode {
+					t.Fatalf("exit code = %d, want %d", code, wantCode)
+				}
+				lines := strings.Split(strings.TrimSuffix(got.String(), "\n"), "\n")
+				if len(lines) != 200 || lines[0] != "line-1" || lines[199] != "line-200" {
+					t.Fatalf("expected 200 intact lines (line-1..line-200), got %d lines (first=%q last=%q)", len(lines), lines[0], lines[len(lines)-1])
+				}
+			})
+		}
+	})
 }
 
 func TestACPManagedVersionRunnerAndOriginal(t *testing.T) {

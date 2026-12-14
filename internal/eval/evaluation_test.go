@@ -89,8 +89,9 @@ func TestJudgeConcurrentCacheAndLegacyKey(t *testing.T) {
 	events := []store.Record{
 		{"kind": "prompt", "sid": "session", "prompt": "initiator"},
 		{"kind": "stop", "sid": "session", "stop_id": "turn", "assistant": "reply"},
-		{"kind": "judge", "jv": 2, "stop_id": "turn", "judge": "auto/gpt-6-luna", "text": "already graded", "verdict": "PARTIAL"},
-		{"kind": "judge", "jv": 1, "stop_id": "turn", "judge": "auto/gpt-6-luna", "text": "native answer", "verdict": "DIFFERENT"},
+		{"kind": "judge", "jv": 2, "stop_id": "turn", "judge": "auto/gpt-6-luna", "text": "legacy default", "verdict": "PARTIAL"},
+		{"kind": "judge", "jv": 2, "stop_id": "turn", "judge": "magpie:auto/gpt-6-luna@" + canonicalEndpoint(server.URL), "text": "already graded", "verdict": "PARTIAL"},
+		{"kind": "judge", "jv": 1, "stop_id": "turn", "judge": "magpie:auto/gpt-6-luna@" + canonicalEndpoint(server.URL), "text": "native answer", "verdict": "DIFFERENT"},
 	}
 	if err := a.Append(events...); err != nil {
 		t.Fatal(err)
@@ -98,6 +99,10 @@ func TestJudgeConcurrentCacheAndLegacyKey(t *testing.T) {
 	past, err := a.Events(0)
 	if err != nil {
 		t.Fatal(err)
+	}
+	// Legacy bare judge key still resolves to default magpie:auto/gpt-6-luna.
+	if got := LoadJudges(past, "magpie:auto/gpt-6-luna"); got[JudgeID{"turn", "legacy default"}] != "PARTIAL" {
+		t.Fatalf("legacy bare key did not match default magpie: %v", got)
 	}
 	old := JudgeID{"turn", "already graded"}
 	native := JudgeID{"turn", "native answer"}
@@ -127,10 +132,11 @@ func TestJudgeConcurrentCacheAndLegacyKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	latest := rows[len(rows)-1]
+	wantJudgeKey := "magpie:auto/gpt-6-luna@" + canonicalEndpoint(server.URL)
 	if requests.Load() != 1 || len(rawEvents) != len(events) || len(evalRows) != 1 || len(rows) != len(events)+1 ||
-		latest["judge_model"] != "served" || latest["judge"] != "magpie:auto/gpt-6-luna" || latest["ctx"] != true {
-		t.Fatalf("requests = %d, raw = %d, eval = %d, total = %d, last = %+v",
-			requests.Load(), len(rawEvents), len(evalRows), len(rows), latest)
+		latest["judge_model"] != "served" || latest["judge"] != wantJudgeKey || latest["ctx"] != true {
+		t.Fatalf("requests = %d, raw = %d, eval = %d, total = %d, last = %+v (want judge=%q)",
+			requests.Load(), len(rawEvents), len(evalRows), len(rows), latest, wantJudgeKey)
 	}
 	if got := LoadJudges(rows, "openai:auto/gpt-6-luna"); len(got) != 0 {
 		t.Fatalf("judge from another provider was reused: %v", got)

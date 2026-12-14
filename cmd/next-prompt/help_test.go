@@ -152,3 +152,99 @@ func TestE2ECommandHelpAndErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestSuggestionMaxAgeValidation(t *testing.T) {
+	data := filepath.Join(t.TempDir(), "absent")
+	t.Setenv("NEXT_PROMPT_HOME", data)
+	for _, cmd := range []string{"last", "paste"} {
+		for _, bad := range []string{"NaN", "Inf", "+Inf", "-Inf", "0", "-1", "-0.5"} {
+			t.Run(cmd+"_"+bad, func(t *testing.T) {
+				code, out := runRuntimeCLI(t, cmd, "--max-age", bad)
+				if code != 2 || !strings.Contains(out, "--max-age must be a finite positive number") {
+					t.Fatalf("%s --max-age %s = (code %d, %q), want exit 2 with finite positive error", cmd, bad, code, out)
+				}
+			})
+		}
+	}
+	if _, err := os.Stat(data); !os.IsNotExist(err) {
+		t.Fatalf("invalid --max-age touched the data directory: %v", err)
+	}
+}
+
+func TestGoreleaserArchiveIncludesDocsAndAssets(t *testing.T) {
+	repoRoot := filepath.Join("..", "..")
+	raw, err := os.ReadFile(filepath.Join(repoRoot, ".goreleaser.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Parse entries under archives -> files.
+	var patterns []string
+	inArchives := false
+	inFiles := false
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") {
+			inArchives = trimmed == "archives:"
+			inFiles = false
+			continue
+		}
+		if inArchives && trimmed == "files:" {
+			inFiles = true
+			continue
+		}
+		if inFiles {
+			if strings.HasPrefix(trimmed, "- ") {
+				entry := strings.Trim(strings.TrimSpace(strings.TrimPrefix(trimmed, "- ")), `"'`)
+				patterns = append(patterns, entry)
+			} else if strings.HasSuffix(trimmed, ":") {
+				inFiles = false
+			}
+		}
+	}
+	if len(patterns) == 0 {
+		t.Fatal("failed to parse archives.files from .goreleaser.yaml")
+	}
+
+	matched := make(map[string]int)
+	for _, pat := range patterns {
+		hits, err := filepath.Glob(filepath.Join(repoRoot, filepath.FromSlash(pat)))
+		if err != nil {
+			t.Fatalf("invalid glob %q: %v", pat, err)
+		}
+		if len(hits) == 0 {
+			t.Errorf("archives.files pattern %q matched no files", pat)
+		}
+		for _, h := range hits {
+			rel, err := filepath.Rel(repoRoot, h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			matched[filepath.ToSlash(rel)]++
+		}
+	}
+
+	wantFiles := []string{
+		"LICENSE",
+		"README.md",
+		"CHANGELOG.md",
+		"docs/AGENT_SETUP.md",
+		"docs/ARCHITECTURE.md",
+		"docs/HOSTS.md",
+		"docs/REFERENCE.md",
+		"docs/assets/logo-dark.svg",
+		"docs/assets/logo-light.svg",
+		"docs/assets/preview-dark.svg",
+		"docs/assets/preview-light.svg",
+	}
+	for _, want := range wantFiles {
+		if matched[want] == 0 {
+			t.Errorf(".goreleaser.yaml archives.files missing %q (patterns=%v)", want, patterns)
+		}
+		if matched[want] > 1 {
+			t.Errorf(".goreleaser.yaml archives.files matched %q %d times (overlapping globs: %v)", want, matched[want], patterns)
+		}
+	}
+}

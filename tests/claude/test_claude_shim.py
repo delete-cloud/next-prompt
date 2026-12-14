@@ -444,7 +444,7 @@ class ClaudeShimTests(unittest.TestCase):
         self.assertTrue(self.receive(lines, "probe")["after_native"])
         self.assertEqual(self.finish(proc, lines), [])
         self.assertEqual(proc.stderr.read(), b"")
-        self.assertIn("is a directory", (self.data / "errors.log").read_text())
+        self.assertIn("is not a regular file", (self.data / "errors.log").read_text())
 
     def assert_resolves_to(self, path, extra=None):
         proc, lines = self.spawn(["--version"], extra)

@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/delete-cloud/next-prompt/internal/install"
@@ -55,8 +56,15 @@ func parseACP(f *flag.FlagSet, args []string) ([]string, error) {
 			break
 		}
 		if name == "always" {
-			// The original launcher treats any appearance of --always as enabled.
-			value = "true"
+			if !inline {
+				value = "true"
+			} else {
+				parsed, err := strconv.ParseBool(value)
+				if err != nil {
+					return nil, fmt.Errorf("invalid boolean value %q for %s: %w", value, opt, err)
+				}
+				value = strconv.FormatBool(parsed)
+			}
 		} else if !inline {
 			if len(args) < 2 {
 				if f.Name() == "np-acp" {

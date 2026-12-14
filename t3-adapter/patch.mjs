@@ -23,14 +23,38 @@ const CLIENT = "// ../../packages/effect-acp/src/client.ts";
 export const METHOD = "_lody/session/prompt_suggestion";
 export const MARK = "next-prompt:t3-adapter";
 
-// Per ACP session: the turn that just completed ({threadId, runId, emit, driver}) and a suggestion that came
-// before T3 Code settled that turn. A returned Effect (from the adapter's emitProviderEvent) is for the caller to run.
+// Per ACP connection (WeakMap keyed by adapter/connection scope) and per ACP session (256-entry LRU Map):
+// the turn that just completed ({threadId, runId, emit, driver}) and a suggestion that came before T3 Code
+// settled that turn. A returned Effect (from the adapter's emitProviderEvent) is for the caller to run.
 export const REGISTRY = `
 /* ${MARK}: registry for next-prompt suggestions (see next-prompt/t3-adapter). */
 globalThis.__nextPromptT3 ??= (() => {
 	const MAX_SESSIONS = 256;
-	const sessions = new Map();
-	const touch = (id, s) => {
+	const META_SCOPE = Symbol("next-prompt:scope");
+	const scopes = new WeakMap();
+	const isScope = (v) => v !== null && (typeof v === "object" || typeof v === "function");
+	const resolveScope = (v) => {
+		if (!isScope(v)) return null;
+		const fromMeta = v._meta;
+		if (isScope(fromMeta)) {
+			if (isScope(fromMeta[META_SCOPE])) return fromMeta[META_SCOPE];
+			if (isScope(fromMeta.lody) && isScope(fromMeta.lody[META_SCOPE])) return fromMeta.lody[META_SCOPE];
+		}
+		if (isScope(v[META_SCOPE])) return v[META_SCOPE];
+		if (isScope(v.lody) && isScope(v.lody[META_SCOPE])) return v.lody[META_SCOPE];
+		return v;
+	};
+	const sessionsFor = (rawScope) => {
+		const scope = resolveScope(rawScope);
+		if (scope === null) return null;
+		let sessions = scopes.get(scope);
+		if (sessions === undefined) {
+			sessions = new Map();
+			scopes.set(scope, sessions);
+		}
+		return sessions;
+	};
+	const touch = (sessions, id, s) => {
 		sessions.delete(id);
 		sessions.set(id, s);
 		while (sessions.size > MAX_SESSIONS) {
@@ -40,29 +64,44 @@ globalThis.__nextPromptT3 ??= (() => {
 		}
 		return s;
 	};
-	const state = (id) => {
+	const state = (sessions, id) => {
 		const s = sessions.get(id);
-		return touch(id, s === undefined ? { settled: null, pending: null } : s);
+		return touch(sessions, id, s === undefined ? { settled: null, pending: null } : s);
 	};
 	const emit = (s, text) => s.settled.emit({ type: "prompt_suggestion.updated", driver: s.settled.driver, threadId: s.settled.threadId, runId: s.settled.runId, text });
 	return {
-		started(id) {
-			if (typeof id === "string") touch(id, { settled: null, pending: null });
+		meta(base, scope) {
+			const lody = { promptSuggestions: { version: 1 } };
+			const out = { ...base, lody };
+			if (isScope(scope)) {
+				Object.defineProperty(out, META_SCOPE, { value: scope });
+				Object.defineProperty(lody, META_SCOPE, { value: scope });
+			}
+			return out;
 		},
-		settled(id, turn, emitProviderEvent, driver) {
+		started(scope, id) {
+			if (typeof id !== "string") return;
+			const sessions = sessionsFor(scope);
+			if (sessions !== null) touch(sessions, id, { settled: null, pending: null });
+		},
+		settled(scope, id, turn, emitProviderEvent, driver) {
 			if (typeof id !== "string") return null;
-			const s = state(id);
+			const sessions = sessionsFor(scope);
+			if (sessions === null) return null;
+			const s = state(sessions, id);
 			const pending = s.pending;
 			s.pending = null;
 			s.settled = turn === null ? null : { ...turn, emit: emitProviderEvent, driver };
 			return s.settled !== null && pending !== null ? emit(s, pending) : null;
 		},
-		received(params) {
+		received(scope, params) {
 			const sessionId = params !== null && typeof params === "object" ? params.sessionId : undefined;
 			const result = params !== null && typeof params === "object" ? params.result : undefined;
 			if (typeof sessionId !== "string" || result === null || typeof result !== "object" || result.type !== "completed") return null;
+			const sessions = sessionsFor(scope);
+			if (sessions === null) return null;
 			const text = typeof result.text === "string" ? result.text.trim() : "";
-			const s = state(sessionId);
+			const s = state(sessions, sessionId);
 			if (text.length === 0) { s.pending = null; return null; }
 			if (s.settled !== null) return emit(s, text);
 			s.pending = text;
@@ -85,6 +124,18 @@ const sectionOf = (source, marker) => {
 };
 
 const escapeRe = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+const CLIENT_CAPS_RE =
+	/\binitialize(?:\s*:\s*(?:\(?([\w$]+)\)?\s*=>|function\s*\(\s*([\w$]+)\s*\)\s*\{)|\s*\(\s*([\w$]+)\s*\)\s*\{)[\s\S]{0,240}?\b([\w$]+)\s*=\s*([\w$]+)\.clientCapabilities\s*\?\?\s*\{\s*\}/g;
+
+function findClientCapabilitiesVar(text) {
+	const matches = [];
+	for (const m of text.matchAll(CLIENT_CAPS_RE)) {
+		const reqVar = m[1] || m[2] || m[3];
+		if (reqVar === m[5]) matches.push(m[4]);
+	}
+	return matches.length === 1 ? matches[0] : null;
+}
 
 const isMinifiedAcpAdapterSource = (source) =>
 	source.includes("AcpAdapterV2") && source.includes("clientCapabilitiesMeta");
@@ -290,18 +341,22 @@ function patchMinifiedAcpAdapter(source, fail) {
 		source,
 		/(case(?:`ExtNotification`|"ExtNotification"|'ExtNotification'):\{\s*)((?:let|const)\s+[\w$]+=[\w$]+\.get\(([\w$]+)\.method\);)/,
 	);
+	const clientCapsVar =
+		received === null ? null : findClientCapabilitiesVar(source.slice(received.index, Math.min(source.length, received.index + 16000)));
 
 	const missing = [];
 	if (capability === null) missing.push("capability");
 	if (started === null) missing.push("started");
 	if (settledHeader === null) missing.push("settled");
 	if (received === null) missing.push("received");
+	if (received !== null && clientCapsVar === null) missing.push("clientCapabilities");
 	if (missing.length > 0) return fail(`anchors not found: ${missing.join(", ")}`);
 
 	const [, flavor] = capability;
 	const [, refSet, activeTurn, turnCtx, startedTail, driver] = started;
 	const [, ctx, statusVar] = settledHeader;
 	const [, caseHead, getStmt, notif] = received;
+	if (clientCapsVar === notif) return fail("clientCapabilities variable shadowed by notification parameter");
 
 	const finWindow = source.slice(settledHeader.index, Math.min(source.length, settledHeader.index + 8000));
 	const stopAt = finWindow.indexOf("scheduleDeferredFinalize");
@@ -323,7 +378,7 @@ function patchMinifiedAcpAdapter(source, fail) {
 
 	const tag = `/* ${MARK} */`;
 	const settledExpr =
-		`{${tag}const __np=globalThis.__nextPromptT3?.settled(${ctx}.nativeThreadId,` +
+		`{${tag}const __np=globalThis.__nextPromptT3?.settled(emitProviderEvent,${ctx}.nativeThreadId,` +
 		`${statusVar}==="completed"&&${ctx}.input.runId!=null?{threadId:${ctx}.input.threadId,runId:${ctx}.input.runId}:null,` +
 		`emitProviderEvent,${driver});if(__np)yield*__np;}`;
 
@@ -341,12 +396,12 @@ function patchMinifiedAcpAdapter(source, fail) {
 		{
 			at: capability.index,
 			remove: capability[0].length,
-			insert: `_meta:{...${flavor}.clientCapabilitiesMeta,lody:{promptSuggestions:{version:1}}}${tag}`,
+			insert: `_meta:globalThis.__nextPromptT3?globalThis.__nextPromptT3.meta(${flavor}.clientCapabilitiesMeta,emitProviderEvent):{...${flavor}.clientCapabilitiesMeta,lody:{promptSuggestions:{version:1}}}${tag}`,
 		},
 		{
 			at: startedInsertAt,
 			remove: 0,
-			insert: `globalThis.__nextPromptT3?.started(${turnCtx}.nativeThreadId);${tag}`,
+			insert: `globalThis.__nextPromptT3?.started(emitProviderEvent,${turnCtx}.nativeThreadId);${tag}`,
 		},
 		{
 			at: settledHeader.index + settledClear.index,
@@ -358,7 +413,7 @@ function patchMinifiedAcpAdapter(source, fail) {
 			remove: received[0].length,
 			insert:
 				`${caseHead}if(${notif}.method===${JSON.stringify(METHOD)}&&globalThis.__nextPromptT3){${tag}` +
-				`const __np=globalThis.__nextPromptT3.received(${notif}.params);if(__np)return __np;}${getStmt}`,
+				`const __np=globalThis.__nextPromptT3.received(${clientCapsVar},${notif}.params);if(__np)return __np;}${getStmt}`,
 		},
 	];
 	let out = source;
@@ -391,8 +446,11 @@ export function patchAcpAdapter(source) {
 		settled: once(adapter, /^([ \t]*)yield\* [\w$]+\(activeTurn, null\);\r?\n/m),
 		received: once(client, /^([ \t]*case "ExtNotification": \{\r?\n)([ \t]*)const handler = extNotificationHandlers\.get\(notification\.method\);\r?\n/m),
 	};
+	const clientCapsVar = anchors.received === null ? null : findClientCapabilitiesVar(client.slice(anchors.received.index));
 	const missing = Object.entries(anchors).filter(([, m]) => m === null).map(([name]) => name);
+	if (anchors.received !== null && clientCapsVar === null) missing.push("clientCapabilities");
 	if (missing.length > 0) return fail(`anchors not found: ${missing.join(", ")}`);
+	if (clientCapsVar === "notification") return fail("clientCapabilities variable shadowed by notification parameter");
 	const { capability, started, settled, received } = anchors;
 	// The settled line must sit in finalizeTurn, after settledStatus, with the names the insert uses in scope.
 	const finalize = adapter.indexOf("const finalizeTurn = ");
@@ -410,19 +468,19 @@ export function patchAcpAdapter(source) {
 		{
 			at: capability.index,
 			remove: capability[0].length,
-			insert: `_meta: { ...flavor.clientCapabilitiesMeta, lody: { promptSuggestions: { version: 1 } } } ${tag}`,
+			insert: `_meta: globalThis.__nextPromptT3 ? globalThis.__nextPromptT3.meta(flavor.clientCapabilitiesMeta, emitProviderEvent) : { ...flavor.clientCapabilitiesMeta, lody: { promptSuggestions: { version: 1 } } } ${tag}`,
 		},
 		{
 			at: started.index + started[0].length,
 			remove: 0,
-			insert: `${started[1]}globalThis.__nextPromptT3?.started(context.nativeThreadId); ${tag}\n`,
+			insert: `${started[1]}globalThis.__nextPromptT3?.started(emitProviderEvent, context.nativeThreadId); ${tag}\n`,
 		},
 		{
 			at: settled.index + settled[0].length,
 			remove: 0,
 			insert:
 				`${settled[1]}{ ${tag}\n` +
-				`${settled[1]}\tconst __np = globalThis.__nextPromptT3?.settled(context.nativeThreadId, settledStatus === "completed" && context.input.runId != null ? { threadId: context.input.threadId, runId: context.input.runId } : null, emitProviderEvent, driver);\n` +
+				`${settled[1]}\tconst __np = globalThis.__nextPromptT3?.settled(emitProviderEvent, context.nativeThreadId, settledStatus === "completed" && context.input.runId != null ? { threadId: context.input.threadId, runId: context.input.runId } : null, emitProviderEvent, driver);\n` +
 				`${settled[1]}\tif (__np) yield* __np;\n` +
 				`${settled[1]}}\n`,
 		},
@@ -434,7 +492,7 @@ export function patchAcpAdapter(source) {
 	const indent = received[2];
 	const tap =
 		`${indent}if (notification.method === ${JSON.stringify(METHOD)} && globalThis.__nextPromptT3) { ${tag}\n` +
-		`${indent}\tconst __np = globalThis.__nextPromptT3.received(notification.params);\n` +
+		`${indent}\tconst __np = globalThis.__nextPromptT3.received(${clientCapsVar}, notification.params);\n` +
 		`${indent}\tif (__np) return __np;\n` +
 		`${indent}}\n`;
 	const at = received.index + received[1].length;

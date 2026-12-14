@@ -40,18 +40,22 @@ func reportPairsWithIgnored(events []store.Record, since float64, ignored map[st
 		if ignored[sid] || store.IsOrchestrated(store.Object(e["host"])) {
 			continue
 		}
+		key := engine.RecordSessionKey(e)
+		if key == "" {
+			continue
+		}
 		switch e["kind"] {
 		case "stop":
 			if !engine.NonSupersedingStop(e) {
-				open[sid] = e
+				open[key] = e
 			}
 		case "start":
-			if stop := open[sid]; stop != nil {
+			if stop := open[key]; stop != nil {
 				answered[store.Str(stop["stop_id"])] = true
 			}
 		case "prompt":
-			if stop := open[sid]; stop != nil {
-				delete(open, sid)
+			if stop := open[key]; stop != nil {
+				delete(open, key)
 				if store.Number(stop["ts"], 0) >= since {
 					id := store.Str(stop["stop_id"])
 					pairs = append(pairs, reportPair{stop, e, preds[id], alts[id]})
@@ -408,7 +412,7 @@ func Report(a store.App, days float64, show int, all, grade bool) error {
 		return err
 	}
 	pairs, dangling := reportPairsWithIgnored(events, store.Timestamp(time.Now())-days*86400, ignored)
-	judges := LoadJudges(merged, strings.Join(engine.JudgeChain(cfg), ","))
+	judges := LoadJudges(merged, judgeCacheKey(engine.JudgeChain(cfg), cfg))
 	if grade {
 		var items []judgeItem
 		for _, pair := range pairs {

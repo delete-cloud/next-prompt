@@ -204,9 +204,16 @@ func askModelAbort(parent context.Context, model string, cfg store.Configuration
 }
 
 func SessionCacheKey(sid string) string {
+	return SessionCacheKeyFor("", sid)
+}
+
+func SessionCacheKeyFor(source, sid string) string {
 	sid = store.Trim(sid)
-	if sid == "" || sid == "unknown" {
+	if sid == "" || strings.EqualFold(sid, "unknown") {
 		return "next-prompt:global"
+	}
+	if src := NormalizeSource(source); src != "" {
+		return "next-prompt:" + src + ":" + sid
 	}
 	return "next-prompt:" + sid
 }
@@ -246,7 +253,7 @@ func predictWithCacheAbort(parent context.Context, parts contextParts, cacheKey,
 			CacheKey:    cacheKey,
 			MaxTokens:   1024,
 		}, budget, attempts, shouldAbort)
-		if errors.Is(err, store.ErrPolicySuppressed) {
+		if errors.Is(err, store.ErrPolicySuppressed) || (shouldAbort != nil && shouldAbort()) {
 			return store.Record{"text": nil, "filter": "policy_suppressed"}
 		}
 		if err != nil {

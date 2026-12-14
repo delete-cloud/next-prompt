@@ -219,14 +219,84 @@ func stripHookGroups(groups []any) []any {
 	return out
 }
 
+func stripAGYHookSection(cfg store.Record, key string) error {
+	raw, exists := cfg[key]
+	if !exists || raw == nil {
+		return nil
+	}
+	if list := store.List(raw); list != nil {
+		for _, entry := range list {
+			if store.Object(entry) == nil {
+				return fmt.Errorf("%s contains non-object hook entry; refusing to overwrite", key)
+			}
+		}
+		kept := stripHookGroups(list)
+		if len(kept) == 0 {
+			delete(cfg, key)
+		} else {
+			cfg[key] = kept
+		}
+		return nil
+	}
+	section := store.Object(raw)
+	if section == nil {
+		return fmt.Errorf("%s must be a JSON object or array", key)
+	}
+	for event, val := range section {
+		if val == nil {
+			continue
+		}
+		if list := store.List(val); list != nil {
+			kept := stripHookGroups(list)
+			if len(kept) == 0 {
+				delete(section, event)
+			} else {
+				section[event] = kept
+			}
+			continue
+		}
+		if sub := store.Object(val); sub != nil {
+			if OwnedHook(sub["command"]) {
+				delete(section, event)
+			}
+			continue
+		}
+		if event == "Stop" || event == "UserPromptSubmit" {
+			return fmt.Errorf("%s.%s must be an array", key, event)
+		}
+	}
+	if len(section) == 0 {
+		delete(cfg, key)
+	}
+	return nil
+}
+
 func rewriteHooks(cfg store.Record, host, exe string, remove bool) error {
 	command := FormatHookCommand(exe, host, runtime.GOOS)
 	hook := store.Record{"type": "command", "command": command, "timeout": 10}
 	if host == "agy" {
-		delete(cfg, "np-shadow")
-		delete(cfg, "next-prompt")
+		for _, key := range []string{"np-shadow", "next-prompt", "hooks"} {
+			if err := stripAGYHookSection(cfg, key); err != nil {
+				return err
+			}
+		}
 		if !remove {
-			cfg["next-prompt"] = store.Record{"Stop": []store.Record{hook}}
+			section := store.Object(cfg["next-prompt"])
+			if section == nil {
+				if cfg["next-prompt"] != nil {
+					return errors.New("next-prompt must be a JSON object")
+				}
+				section = store.Record{}
+				cfg["next-prompt"] = section
+			}
+			var stop []any
+			if section["Stop"] != nil {
+				stop = store.List(section["Stop"])
+				if stop == nil {
+					return errors.New("next-prompt.Stop must be an array")
+				}
+			}
+			section["Stop"] = append(stop, hook)
 		}
 		return nil
 	}

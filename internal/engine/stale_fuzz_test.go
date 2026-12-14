@@ -51,7 +51,7 @@ func FuzzStaleCheckMatchesFullScan(f *testing.F) {
 		for i := 0; i < int(before); i++ {
 			e := pad()
 			if rng.Intn(8) == 0 { // the same session's earlier history
-				e["sid"], e["ts"] = "s1", now-float64(1+rng.Intn(600))
+				e["source"], e["sid"], e["ts"] = "claude", "s1", now-float64(1+rng.Intn(600))
 			}
 			events = append(events, e)
 		}
@@ -64,7 +64,7 @@ func FuzzStaleCheckMatchesFullScan(f *testing.F) {
 		for i := 0; i <= int(after); i++ {
 			if i == followAt {
 				kind := []string{"prompt", "start", "stop"}[rng.Intn(3)]
-				e := store.Record{"v": 1, "kind": kind, "sid": "s1", "ts": now + float64(1+rng.Intn(30))}
+				e := store.Record{"v": 1, "kind": kind, "source": "claude", "sid": "s1", "ts": now + float64(1+rng.Intn(30))}
 				if kind == "stop" {
 					switch rng.Intn(4) {
 					case 0:
