@@ -120,11 +120,31 @@ func messageRecords(values []any, host bool) []store.Record {
 // RecallHistoryFn is a test seam over RecallHistory.
 var RecallHistoryFn = RecallHistory
 
+// NormalizeSource canonicalizes a source identifier for cross-event session matching.
+func NormalizeSource(source string) string {
+	return strings.ToLower(strings.TrimSpace(source))
+}
+
+// SessionKey returns the composite (source, sid) identity for cross-turn session correlation.
+// Missing or "unknown" session IDs return "" so unrelated turns never correlate across sessions.
+func SessionKey(source, sid string) string {
+	sid = store.Trim(sid)
+	if sid == "" || strings.EqualFold(sid, "unknown") {
+		return ""
+	}
+	return NormalizeSource(source) + "\x00" + sid
+}
+
+// RecordSessionKey returns the composite (source, sid) key for an event record.
+func RecordSessionKey(e store.Record) string {
+	return SessionKey(store.Str(e["source"]), store.Str(e["sid"]))
+}
+
 // SessionHistory reads the session's messages from the configured providers. A provider error is
 // logged unless shouldAbort reports a policy change or ctx was cancelled, in which case the lookup
 // stops without writing anything.
 func SessionHistory(a store.App, ctx context.Context, cfg store.Configuration, source, sid string, before *float64, shouldAbort func() bool) (string, []store.Record) {
-	if sid == "" || sid == "unknown" {
+	if SessionKey(source, sid) == "" {
 		return "hook", nil
 	}
 	for _, provider := range HistoryOrder(cfg) {
@@ -184,8 +204,12 @@ type contextTurn struct {
 }
 
 func HistoryTurns(stop store.Record, events []store.Record) (turns []contextTurn, lastPrompt string) {
+	stopKey := RecordSessionKey(stop)
+	if stopKey == "" {
+		return nil, ""
+	}
 	for _, e := range events {
-		if store.Str(e["sid"]) != store.Str(stop["sid"]) || store.Number(e["ts"], 0) > store.Number(stop["ts"], 0) {
+		if RecordSessionKey(e) != stopKey || store.Number(e["ts"], 0) > store.Number(stop["ts"], 0) {
 			continue
 		}
 		switch e["kind"] {
@@ -256,14 +280,49 @@ func promptsFromTurns(turns []contextTurn) []string {
 	return prompts
 }
 
-func StyleSeed(a store.App) []string {
-	var seed []string
-	if data, err := os.ReadFile(a.Path("style_seed.json")); err == nil {
-		if json.Unmarshal(data, &seed) != nil {
-			return nil
-		}
+func seedEntriesFromStrings(seed []string) []StyleSeedEntry {
+	if len(seed) == 0 {
+		return nil
 	}
-	return seed
+	out := make([]StyleSeedEntry, len(seed))
+	for i, s := range seed {
+		out[i] = StyleSeedEntry{Text: s}
+	}
+	return out
+}
+
+func StyleSeedEntries(a store.App) []StyleSeedEntry {
+	data, err := os.ReadFile(a.Path("style_seed.json"))
+	if err != nil {
+		return nil
+	}
+	var legacy []string
+	if json.Unmarshal(data, &legacy) == nil {
+		return seedEntriesFromStrings(legacy)
+	}
+	var wrapped struct {
+		Entries []StyleSeedEntry `json:"entries"`
+		Samples []string         `json:"samples"`
+	}
+	if json.Unmarshal(data, &wrapped) != nil {
+		return nil
+	}
+	if len(wrapped.Entries) > 0 {
+		return wrapped.Entries
+	}
+	return seedEntriesFromStrings(wrapped.Samples)
+}
+
+func StyleSeed(a store.App) []string {
+	entries := StyleSeedEntries(a)
+	if len(entries) == 0 {
+		return nil
+	}
+	out := make([]string, len(entries))
+	for i, e := range entries {
+		out[i] = e.Text
+	}
+	return out
 }
 
 const (
@@ -292,6 +351,10 @@ func isCleanStyleSample(p string) bool {
 }
 
 func collectStyleSamples(events []store.Record, seed []string, ignored map[string]bool, beforeTs float64, inclusive bool) []string {
+	return collectStyleSamplesEntries(events, seedEntriesFromStrings(seed), ignored, beforeTs, inclusive, false)
+}
+
+func collectStyleSamplesEntries(events []store.Record, seed []StyleSeedEntry, ignored map[string]bool, beforeTs float64, inclusive, strictSeedCutoff bool) []string {
 	var samples []string
 	seen := make(map[string]bool)
 	add := func(prompt string) {
@@ -318,7 +381,18 @@ func collectStyleSamples(events []store.Record, seed []string, ignored map[strin
 		}
 	}
 	for _, c := range seed {
-		add(c)
+		if c.SID != "" && ignored[c.SID] {
+			continue
+		}
+		if strictSeedCutoff && c.TS <= 0 {
+			continue
+		}
+		if beforeTs > 0 && c.TS > 0 {
+			if inclusive && c.TS > beforeTs || !inclusive && c.TS >= beforeTs {
+				continue
+			}
+		}
+		add(c.Text)
 	}
 	return samples
 }
@@ -342,15 +416,19 @@ func stableStyleSamples(events []store.Record, seed []string, ignored map[string
 }
 
 func stableStyleSamplesAt(events []store.Record, seed []string, ignored map[string]bool, anchorTs, stopTS float64) []string {
+	return stableStyleSamplesAtEntries(events, seedEntriesFromStrings(seed), ignored, anchorTs, stopTS, false)
+}
+
+func stableStyleSamplesAtEntries(events []store.Record, seed []StyleSeedEntry, ignored map[string]bool, anchorTs, stopTS float64, strictSeedCutoff bool) []string {
 	if anchorTs > 0 {
 		dayStart := localDayStart(anchorTs)
 		if dayStart > 0 {
-			if frozen := collectStyleSamples(events, seed, ignored, dayStart, false); len(frozen) >= 5 {
+			if frozen := collectStyleSamplesEntries(events, seed, ignored, dayStart, false, strictSeedCutoff); len(frozen) >= 5 {
 				return frozen
 			}
 		}
 	}
-	return collectStyleSamples(events, seed, ignored, stopTS, true)
+	return collectStyleSamplesEntries(events, seed, ignored, stopTS, true, strictSeedCutoff)
 }
 
 type PrefixPin struct {
@@ -390,15 +468,15 @@ func renderedTurnAnchor(t renderedTurn) string {
 }
 
 func latestPrefixPin(stop store.Record, events []store.Record) PrefixPin {
-	sid := store.Str(stop["sid"])
-	if sid == "" || sid == "unknown" {
+	stopKey := RecordSessionKey(stop)
+	if stopKey == "" {
 		return PrefixPin{}
 	}
 	stopID := store.Str(stop["stop_id"])
 	stopTS := store.Number(stop["ts"], 0)
 	for i := len(events) - 1; i >= 0; i-- {
 		e := events[i]
-		if e["kind"] != "prediction" || store.Str(e["sid"]) != sid {
+		if e["kind"] != "prediction" || RecordSessionKey(e) != stopKey {
 			continue
 		}
 		if stopID != "" && store.Str(e["stop_id"]) == stopID {
@@ -670,10 +748,18 @@ func mergeTranscriptTurns(turns []contextTurn, transcript []string) []contextTur
 }
 
 func BuildContextPartsWithPin(stop store.Record, transcript []string, events, messages []store.Record, seed []string, git string, ignored map[string]bool, pinOverride *PrefixPin) contextParts {
-	return buildContextParts(stop, nil, transcript, events, messages, seed, git, ignored, pinOverride)
+	return buildContextPartsEntries(stop, nil, transcript, events, messages, seedEntriesFromStrings(seed), git, ignored, pinOverride, false)
+}
+
+func BuildContextPartsForReplay(stop store.Record, events, messages []store.Record, seed []StyleSeedEntry, ignored map[string]bool, pinOverride *PrefixPin) contextParts {
+	return buildContextPartsEntries(stop, nil, nil, events, messages, seed, "", ignored, pinOverride, true)
 }
 
 func buildContextParts(stop store.Record, prior, transcript []string, events, messages []store.Record, seed []string, git string, ignored map[string]bool, pinOverride *PrefixPin) contextParts {
+	return buildContextPartsEntries(stop, prior, transcript, events, messages, seedEntriesFromStrings(seed), git, ignored, pinOverride, false)
+}
+
+func buildContextPartsEntries(stop store.Record, prior, transcript []string, events, messages []store.Record, seed []StyleSeedEntry, git string, ignored map[string]bool, pinOverride *PrefixPin, strictSeedCutoff bool) contextParts {
 	turns, lastPrompt := HistoryTurns(stop, events)
 	if len(prior) > 0 {
 		var fromPrior []contextTurn
@@ -737,7 +823,7 @@ func buildContextParts(stop store.Record, prior, transcript []string, events, me
 	}
 
 	var cacheBlocks []string
-	if samples := stableStyleSamplesAt(events, seed, ignored, styleDay, stopTS); len(samples) > 0 {
+	if samples := stableStyleSamplesAtEntries(events, seed, ignored, styleDay, stopTS, strictSeedCutoff); len(samples) > 0 {
 		cacheBlocks = append(cacheBlocks, "<style_samples note=\"this user's own past short messages, unrelated sessions\">\n"+
 			strings.Join(samples, "\n")+"\n</style_samples>")
 	}

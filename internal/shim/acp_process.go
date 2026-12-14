@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"sync"
 	"time"
 
 	"github.com/delete-cloud/next-prompt/internal/platform"
@@ -36,6 +37,23 @@ const (
 	proxyDisconnectGrace = 150 * time.Millisecond
 	proxyDisconnectKill  = 350 * time.Millisecond
 )
+
+var proxyExitStdoutDrain = 300 * time.Millisecond
+
+func proxyChildExitCode(label string, err error, finish func()) int {
+	if err == nil {
+		return 0
+	}
+	var exited *exec.ExitError
+	if !errors.As(err, &exited) {
+		fmt.Fprintln(os.Stderr, label+":", err)
+		return 1
+	}
+	if code, ok := platform.SignalExitStatus(exited, finish); ok {
+		return code
+	}
+	return exited.ExitCode()
+}
 
 func proxyACP(a store.App, source string, argv []string, host store.Record) int {
 	proxy := newACPProxyWithHost(a, source, os.Stdout, host)
@@ -83,6 +101,11 @@ func runStdioProxyWithAbort(label string, argv []string, input func([]byte), out
 	}
 	_ = agentStdout.Close()
 	defer platform.StartPipeSignalGuard()()
+	stopSignals := sync.OnceFunc(func() {
+		signal.Stop(signals)
+		close(signals)
+	})
+	defer stopSignals()
 	go func() {
 		for sig := range signals {
 			platform.ForwardProxySignal(cmd.Process, sig)
@@ -101,43 +124,62 @@ func runStdioProxyWithAbort(label string, argv []string, input func([]byte), out
 	go func() {
 		pumpDone <- pumpACPLines(fromAgent, output)
 	}()
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- cmd.Wait()
+	}()
 	var outputErr error
+	var waitErr error
 	pumpExited := false
+	childExited := false
 	select {
 	case outputErr = <-pumpDone:
 		pumpExited = true
 	case outputErr = <-asyncErr:
+	case waitErr = <-waitCh:
+		childExited = true
 	}
-	eof()
-	waitCh := make(chan error, 1)
-	if outputErr == nil {
-		go func() { waitCh <- cmd.Wait() }()
+	if childExited {
+		stopSignals()
 		select {
-		case err = <-waitCh:
-			signal.Stop(signals)
-			close(signals)
-			if err == nil {
-				return 0
+		case outputErr = <-pumpDone:
+			pumpExited = true
+		default:
+			drain := time.NewTimer(proxyExitStdoutDrain)
+			select {
+			case outputErr = <-pumpDone:
+				pumpExited = true
+			case outputErr = <-asyncErr:
+			case <-drain.C:
 			}
-			var exited *exec.ExitError
-			if !errors.As(err, &exited) {
-				fmt.Fprintln(os.Stderr, label+":", err)
-				return 1
-			}
-			if code, ok := platform.SignalExitStatus(exited, finish); ok {
+			drain.Stop()
+		}
+		if !pumpExited {
+			_ = fromAgent.Close()
+			<-pumpDone
+		}
+		_ = toAgent.Close()
+		eof()
+		if outputErr != nil {
+			if code, ok := platform.BrokenPipeExitCode(outputErr); ok {
 				return code
 			}
-			return exited.ExitCode()
+		}
+		return proxyChildExitCode(label, waitErr, finish)
+	}
+	eof()
+	if outputErr == nil {
+		select {
+		case waitErr = <-waitCh:
+			stopSignals()
+			return proxyChildExitCode(label, waitErr, finish)
 		case outputErr = <-asyncErr:
 			// Async delivery failed after clean stdout EOF while the child remained alive;
 			// fall through to the disconnect teardown reusing waitCh.
 		}
-	} else {
-		go func() { waitCh <- cmd.Wait() }()
 	}
 	_ = fromAgent.Close()
 	_ = toAgent.Close()
-	var waitErr error
 	select {
 	case waitErr = <-waitCh:
 	case <-time.After(proxyDisconnectGrace):
@@ -152,8 +194,7 @@ func runStdioProxyWithAbort(label string, argv []string, input func([]byte), out
 	if !pumpExited {
 		<-pumpDone
 	}
-	signal.Stop(signals)
-	close(signals)
+	stopSignals()
 	if waitErr == nil {
 		if code, ok := platform.BrokenPipeExitCode(outputErr); ok {
 			return code

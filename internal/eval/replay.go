@@ -115,7 +115,7 @@ func Replay(a store.App, options ReplayOptions) error {
 			return err
 		}
 	}
-	judges := LoadJudges(merged, strings.Join(engine.JudgeChain(cfg), ","))
+	judges := LoadJudges(merged, judgeCacheKey(engine.JudgeChain(cfg), cfg))
 	if options.Judge {
 		var items []judgeItem
 		for _, turn := range turns {
@@ -344,16 +344,18 @@ func validateReplayMessages(messages []store.Record, stop store.Record, history 
 	nextFull := engine.ComparablePrompt(nextClean)
 	nextKey := store.RunePrefix(nextFull, 60)
 
-	sid := store.Str(stop["sid"])
+	stopKey := engine.RecordSessionKey(stop)
 	var lastPrompt string
 	var lastPromptTS float64
-	for _, e := range history {
-		if store.Str(e["sid"]) != sid || store.Number(e["ts"], 0) > stopTS {
-			continue
-		}
-		if e["kind"] == "prompt" {
-			lastPrompt = engine.CleanPrompt(store.Str(e["prompt"]))
-			lastPromptTS = store.Number(e["ts"], 0)
+	if stopKey != "" {
+		for _, e := range history {
+			if engine.RecordSessionKey(e) != stopKey || store.Number(e["ts"], 0) > stopTS {
+				continue
+			}
+			if e["kind"] == "prompt" {
+				lastPrompt = engine.CleanPrompt(store.Str(e["prompt"]))
+				lastPromptTS = store.Number(e["ts"], 0)
+			}
 		}
 	}
 	lastClean := engine.CleanPrompt(engine.Clip(lastPrompt, 3000, 1000))
@@ -484,7 +486,7 @@ func runReplay(a store.App, events []store.Record, cfg store.Configuration, pair
 	fmt.Printf("replaying %d turns x %d models = %d requests\n", len(todo), len(models), len(todo)*len(models))
 	var turns []replayTurn
 	ctx := context.Background()
-	seed := engine.StyleSeed(a)
+	seed := engine.StyleSeedEntries(a)
 	pins := make(map[string]engine.PrefixPin)
 	stopPos := make(map[string]int, len(events))
 	for idx, e := range events {
@@ -515,10 +517,14 @@ func runReplay(a store.App, events []store.Record, cfg store.Configuration, pair
 				reader = "hook"
 			}
 		}
-		pin := pins[sid]
-		ctxParts := engine.BuildContextPartsWithPin(stop, nil, history, messages, seed, "", ignored, &pin)
+		sessionKey := engine.SessionKey(source, sid)
+		var pin engine.PrefixPin
+		if sessionKey != "" {
+			pin = pins[sessionKey]
+		}
+		ctxParts := engine.BuildContextPartsForReplay(stop, history, messages, seed, ignored, &pin)
 		ctxChars := utf8.RuneCountInString(ctxParts.Combined())
-		cacheKey := engine.SessionCacheKey(sid)
+		cacheKey := engine.SessionCacheKeyFor(source, sid)
 		assistant := store.Str(stop["assistant"])
 		preds := make([]store.Record, len(models))
 		var workers sync.WaitGroup
@@ -530,10 +536,10 @@ func runReplay(a store.App, events []store.Record, cfg store.Configuration, pair
 			}(i, model)
 		}
 		workers.Wait()
-		if ctxParts.PrefixAnchor != "" {
+		if sessionKey != "" && ctxParts.PrefixAnchor != "" {
 			for _, pred := range preds {
 				if f := store.Str(pred["filter"]); f != "api_error" && !engine.IsNonModelFilter(f) {
-					pins[sid] = engine.PrefixPin{Anchor: ctxParts.PrefixAnchor, TS: when, StyleDay: ctxParts.StyleDay}
+					pins[sessionKey] = engine.PrefixPin{Anchor: ctxParts.PrefixAnchor, TS: when, StyleDay: ctxParts.StyleDay}
 					break
 				}
 			}

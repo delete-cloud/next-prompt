@@ -138,3 +138,71 @@ func TestManagedACPLauncherRouting(t *testing.T) {
 		t.Fatalf("arguments were not routed to original: %+v, %v, %v", opts, rest, err)
 	}
 }
+
+func TestACPShimAlwaysFlagStrictBool(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		args       []string
+		wantAlways bool
+		wantRest   []string
+		wantErr    bool
+	}{
+		{
+			name:       "bare_always",
+			args:       []string{"--always", "acp"},
+			wantAlways: true,
+			wantRest:   []string{"acp"},
+		},
+		{
+			name:       "always_true",
+			args:       []string{"--always=true", "acp"},
+			wantAlways: true,
+			wantRest:   []string{"acp"},
+		},
+		{
+			name:       "always_false",
+			args:       []string{"--always=false", "acp"},
+			wantAlways: false,
+			wantRest:   []string{"acp"},
+		},
+		{
+			name:       "always_override_to_false",
+			args:       []string{"--always", "--always=false", "acp"},
+			wantAlways: false,
+			wantRest:   []string{"acp"},
+		},
+		{
+			name:    "always_maybe_rejected",
+			args:    []string{"--always=maybe", "acp"},
+			wantErr: true,
+		},
+		{
+			name:    "always_empty_rejected",
+			args:    []string{"--always=", "acp"},
+			wantErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var opts acpOptions
+			f := flag.NewFlagSet("acp-shim", flag.ContinueOnError)
+			opts.bind(f)
+			rest, err := parseACP(f, tc.args)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("parseACP(%v) succeeded with always=%v, want error", tc.args, opts.always)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseACP(%v) unexpected error: %v", tc.args, err)
+			}
+			if opts.always != tc.wantAlways || !slices.Equal(rest, tc.wantRest) {
+				t.Fatalf("parseACP(%v) = always:%v rest:%v, want always:%v rest:%v", tc.args, opts.always, rest, tc.wantAlways, tc.wantRest)
+			}
+		})
+	}
+
+	if code := RunACPCommand("acp-shim", []string{"--always=maybe", "--real", "/nonexistent"}); code != 2 {
+		t.Fatalf("RunACPCommand(acp-shim --always=maybe) = %d, want 2", code)
+	}
+}

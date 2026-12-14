@@ -89,8 +89,65 @@ func saveSample(a store.App, source, event string, payload store.Record) {
 	_ = encoder.Encode(shrinkSample(payload))
 }
 
-func duplicate(a store.App, sid, event, content string) bool {
-	key := store.SHA1Hex(sid + "|" + event + "|" + store.SHA1Hex(content))
+func payloadEventID(payload store.Record) string {
+	v := store.Pick(payload,
+		"hook_event_id", "hookEventId",
+		"event_id", "eventId",
+		"message_id", "messageId",
+		"turn_id", "turnId",
+		"promptId", "prompt_id",
+		"uuid",
+		"executionNum",
+	)
+	if v == nil {
+		return ""
+	}
+	return store.Trim(fmt.Sprint(v))
+}
+
+// latestHookBoundaries scans the recent event tail for (source, sid) and returns:
+//   - stopAnchor: the latest non-superseding stop identity (so a prompt after a stop never
+//     collides with the previous turn's prompt)
+//   - promptAnchor: the latest non-late prompt/start identity (so a stop after a new prompt
+//     never collides with the previous turn's stop even with identical reply text)
+func latestHookBoundaries(a store.App, source, sid string) (stopAnchor, promptAnchor string) {
+	sessionKey := SessionKey(source, sid)
+	if sessionKey == "" {
+		return "", ""
+	}
+	events, err := a.Events(store.StaleTail)
+	if err != nil {
+		return "", ""
+	}
+	for i := len(events) - 1; i >= 0 && (stopAnchor == "" || promptAnchor == ""); i-- {
+		e := events[i]
+		if RecordSessionKey(e) != sessionKey {
+			continue
+		}
+		switch e["kind"] {
+		case "stop":
+			if stopAnchor == "" && !NonSupersedingStop(e) {
+				if id := store.Str(e["stop_id"]); id != "" {
+					stopAnchor = id
+				} else {
+					stopAnchor = fmt.Sprintf("s:%.9f", store.Number(e["ts"], 0))
+				}
+			}
+		case "prompt":
+			if promptAnchor == "" && !store.Truthy(e["late"]) {
+				promptAnchor = fmt.Sprintf("p:%.9f", store.Number(e["ts"], 0))
+			}
+		case "start":
+			if promptAnchor == "" {
+				promptAnchor = fmt.Sprintf("t:%.9f", store.Number(e["ts"], 0))
+			}
+		}
+	}
+	return stopAnchor, promptAnchor
+}
+
+func duplicate(a store.App, source, sid, event, scope, content string) bool {
+	key := store.SHA1Hex(NormalizeSource(source) + "|" + sid + "|" + event + "|" + scope + "|" + store.SHA1Hex(content))
 	path := a.Path(filepath.Join("dedupe", key))
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err == nil {
@@ -260,10 +317,26 @@ func handleHook(a store.App, source, requestedEvent string, input *os.File) erro
 	}
 	now := store.Timestamp(time.Now())
 	turn := store.Record{"source": source, "sid": sid, "cwd": cwd, "host": host, "ts": now}
+	eventID := payloadEventID(payload)
+	var boundariesLoaded bool
+	var stopAnchor, promptAnchor string
+	loadBoundaries := func() {
+		if !boundariesLoaded {
+			stopAnchor, promptAnchor = latestHookBoundaries(a, source, sid)
+			boundariesLoaded = true
+		}
+	}
+	promptDuplicate := func(text string) bool {
+		if eventID != "" {
+			return duplicate(a, source, sid, "prompt", "id:"+eventID, "")
+		}
+		loadBoundaries()
+		return duplicate(a, source, sid, "prompt", "b:"+stopAnchor, text)
+	}
 
 	if event == "prompt" {
 		prompt := store.Str(store.Pick(payload, "prompt", "user_prompt", "userPrompt"))
-		if store.Trim(prompt) == "" || duplicate(a, sid, "prompt", prompt) {
+		if store.Trim(prompt) == "" || promptDuplicate(prompt) {
 			return nil
 		}
 		turn["prompt"] = prompt
@@ -279,17 +352,29 @@ func handleHook(a store.App, source, requestedEvent string, input *os.File) erro
 	reason := store.Pick(payload, "reason", "terminationReason")
 	late := store.Str(payload["lastUserInput"])
 	if strings.EqualFold(store.Str(reason), "shutdown") && store.Trim(assistant) == "" {
-		if store.Trim(late) != "" && !duplicate(a, sid, "prompt", late) {
+		if store.Trim(late) != "" && !promptDuplicate(late) {
 			turn["prompt"] = late
 			_, err := TurnStarted(a, turn)
 			return err
 		}
 		return nil
 	}
-	if duplicate(a, sid, "stop", assistant+store.StringOr(store.Pick(payload, "promptId", "turn_id", "executionNum"), "")) {
+	isContinuation := store.Truthy(store.Pick(payload, "stop_hook_active", "stopHookActive", "continuationActive"))
+	stopEvent := "stop"
+	if isContinuation {
+		stopEvent = "stop_cont"
+	}
+	var stopDup bool
+	if eventID != "" {
+		stopDup = duplicate(a, source, sid, stopEvent, "id:"+eventID, "")
+	} else {
+		loadBoundaries()
+		stopDup = duplicate(a, source, sid, stopEvent, "b:"+promptAnchor, assistant)
+	}
+	if stopDup {
 		return nil
 	}
-	if store.Truthy(store.Pick(payload, "stop_hook_active", "stopHookActive", "continuationActive")) {
+	if isContinuation {
 		stop := turnBase(turn)
 		stop["kind"], stop["ts"], stop["stop_id"] = "stop", now, stopID(source, sid, now)
 		stop["skip"], stop["reason"] = "continuation", reason
@@ -303,7 +388,7 @@ func handleHook(a store.App, source, requestedEvent string, input *os.File) erro
 			outcome = "cancelled"
 		}
 	}
-	if late != "" && !duplicate(a, sid, "prompt", late) {
+	if late != "" && !promptDuplicate(late) {
 		turn["prompt"] = late
 	}
 	turn["assistant"], turn["reason"], turn["outcome"] = assistant, reason, outcome

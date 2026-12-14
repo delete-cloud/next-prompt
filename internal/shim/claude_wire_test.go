@@ -987,3 +987,320 @@ func TestClaudeShimShadowNativeWriteFailureMarksUndelivered(t *testing.T) {
 		t.Fatalf("failed shadow native write wrongly recorded delivered=true: %+v", alts[0])
 	}
 }
+
+func TestClaudeShimPausedTurnStaysSuppressedAfterResume(t *testing.T) {
+	t.Run("disabled_file_removed_before_result_skips_persist_and_predict", func(t *testing.T) {
+		f := newClaudeFixture(t)
+		model := testutil.NewPolicyModel(t, "继续", false)
+		disabledPath := f.app.Path("disabled")
+		if err := os.WriteFile(disabledPath, []byte("1\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Turn 1 starts while paused (next-prompt off).
+		f.shim.readInput(claudeLine(t, store.Record{
+			"type": "user", "session_id": "S-pause", "uuid": "u-paused",
+			"message": store.Record{"content": "暂停期间的输入"},
+		}))
+
+		// User runs `next-prompt on` BEFORE Turn 1's result frame arrives.
+		if err := os.Remove(disabledPath); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, msg := range []store.Record{
+			{"type": "assistant", "session_id": "S-pause", "message": store.Record{"content": []store.Record{{"type": "text", "text": "暂停期间的回复。"}}}},
+			{"type": "result", "subtype": "success", "session_id": "S-pause", "result": "暂停期间的回复。", "user_message_uuids": []string{"u-paused"}},
+		} {
+			if err := f.shim.writeOutput(claudeLine(t, msg)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.shim.workers.Wait()
+
+		if calls := model.Calls.Load(); calls != 0 {
+			t.Fatalf("paused turn triggered %d predictions after resume, want 0", calls)
+		}
+		events, err := f.app.Events(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(events) != 0 {
+			t.Fatalf("paused turn wrote %d events after resume, want 0: %+v", len(events), events)
+		}
+		if got := f.suggestions(t); len(got) != 0 {
+			t.Fatalf("paused turn injected suggestions after resume: %v", got)
+		}
+		// Verify wire passthrough stayed intact for Turn 1 frames.
+		f.shim.outMu.Lock()
+		wireOut := f.out.String()
+		f.shim.outMu.Unlock()
+		if !strings.Contains(wireOut, "暂停期间的回复。") {
+			t.Fatalf("wire output missing forwarded result frame: %s", wireOut)
+		}
+
+		// Subsequent Turn 2 admitted after `on` must persist and predict normally.
+		f.shim.readInput(claudeLine(t, store.Record{
+			"type": "user", "session_id": "S-pause", "uuid": "u-active",
+			"message": store.Record{"content": "恢复后的正常输入"},
+		}))
+		for _, msg := range []store.Record{
+			{"type": "assistant", "session_id": "S-pause", "message": store.Record{"content": []store.Record{{"type": "text", "text": "恢复后的回复。"}}}},
+			{"type": "result", "subtype": "success", "session_id": "S-pause", "result": "恢复后的回复。", "user_message_uuids": []string{"u-active"}},
+		} {
+			if err := f.shim.writeOutput(claudeLine(t, msg)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.shim.workers.Wait()
+
+		if calls := model.Calls.Load(); calls != 1 {
+			t.Fatalf("active turn after resume triggered %d predictions, want 1", calls)
+		}
+		if got := f.suggestions(t); len(got) != 1 || got[0] != "继续" {
+			t.Fatalf("active turn after resume suggestions = %v, want [继续]", got)
+		}
+		if kinds := strings.Join(testutil.EventKinds(t, f.app), ","); kinds != "prompt,stop,prediction" {
+			t.Fatalf("events after active turn = %s, want prompt,stop,prediction", kinds)
+		}
+	})
+
+	t.Run("disable_env_cleared_before_result_skips_persist_and_predict", func(t *testing.T) {
+		f := newClaudeFixture(t)
+		model := testutil.NewPolicyModel(t, "继续", false)
+		t.Setenv("NEXT_PROMPT_DISABLE", "1")
+
+		f.shim.readInput(claudeLine(t, store.Record{
+			"type": "user", "session_id": "S-env", "uuid": "u-env",
+			"message": store.Record{"content": "禁用环境变量期间的输入"},
+		}))
+
+		t.Setenv("NEXT_PROMPT_DISABLE", "")
+		if err := f.shim.writeOutput(claudeLine(t, store.Record{
+			"type": "result", "subtype": "success", "session_id": "S-env", "result": "回复。",
+			"user_message_uuids": []string{"u-env"},
+		})); err != nil {
+			t.Fatal(err)
+		}
+		f.shim.workers.Wait()
+
+		if calls := model.Calls.Load(); calls != 0 {
+			t.Fatalf("NEXT_PROMPT_DISABLE turn triggered %d predictions, want 0", calls)
+		}
+		if events, err := f.app.Events(0); err != nil || len(events) != 0 {
+			t.Fatalf("NEXT_PROMPT_DISABLE turn wrote events err=%v events=%+v", err, events)
+		}
+	})
+
+	t.Run("paused_turn_before_system_init_stays_suppressed_after_resume", func(t *testing.T) {
+		f := newClaudeFixture(t)
+		model := testutil.NewPolicyModel(t, "继续", false)
+		disabledPath := f.app.Path("disabled")
+		if err := os.WriteFile(disabledPath, []byte("1\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		// User frame arrives while paused and before system/init establishes s.sid.
+		f.shim.readInput(claudeLine(t, store.Record{
+			"type": "user", "uuid": "u-pre-init",
+			"message": store.Record{"content": "初始化前暂停输入"},
+		}))
+
+		if err := os.Remove(disabledPath); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, msg := range []store.Record{
+			{"type": "system", "subtype": "init", "session_id": "S-init", "cwd": f.shim.cwd},
+			{"type": "result", "subtype": "success", "session_id": "S-init", "result": "完成。", "user_message_uuids": []string{"u-pre-init"}},
+		} {
+			if err := f.shim.writeOutput(claudeLine(t, msg)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.shim.workers.Wait()
+
+		if calls := model.Calls.Load(); calls != 0 {
+			t.Fatalf("pre-init paused turn triggered %d predictions, want 0", calls)
+		}
+		if events, err := f.app.Events(0); err != nil || len(events) != 0 {
+			t.Fatalf("pre-init paused turn wrote events err=%v events=%+v", err, events)
+		}
+	})
+
+	t.Run("queued_paused_turn_then_active_turn_preserves_queue_alignment", func(t *testing.T) {
+		f := newClaudeFixture(t)
+		model := testutil.NewPolicyModel(t, "推吧", false)
+		disabledPath := f.app.Path("disabled")
+		if err := os.WriteFile(disabledPath, []byte("1\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Turn 1 admitted while paused (no UUID to test FIFO alignment).
+		f.shim.readInput(claudeLine(t, store.Record{
+			"type": "user", "session_id": "S-queue",
+			"message": store.Record{"content": "暂停输入1"},
+		}))
+		if err := os.Remove(disabledPath); err != nil {
+			t.Fatal(err)
+		}
+		// Turn 2 admitted after resume while Turn 1 is still pending.
+		f.shim.readInput(claudeLine(t, store.Record{
+			"type": "user", "session_id": "S-queue",
+			"message": store.Record{"content": "恢复输入2"},
+		}))
+
+		// First result belongs to paused Turn 1: must pop Turn 1 silently without triggering prediction.
+		if err := f.shim.writeOutput(claudeLine(t, store.Record{
+			"type": "result", "subtype": "success", "session_id": "S-queue", "result": "回复1。",
+		})); err != nil {
+			t.Fatal(err)
+		}
+		f.shim.workers.Wait()
+		if calls := model.Calls.Load(); calls != 0 {
+			t.Fatalf("paused Turn 1 triggered %d predictions, want 0", calls)
+		}
+
+		// Second result belongs to active Turn 2: must record stop and predict.
+		if err := f.shim.writeOutput(claudeLine(t, store.Record{
+			"type": "result", "subtype": "success", "session_id": "S-queue", "result": "回复2。",
+		})); err != nil {
+			t.Fatal(err)
+		}
+		f.shim.workers.Wait()
+		if calls := model.Calls.Load(); calls != 1 {
+			t.Fatalf("active Turn 2 triggered %d predictions, want 1", calls)
+		}
+		events, err := f.app.Events(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prompts := recordsOfKind(events, "prompt")
+		stops := recordsOfKind(events, "stop")
+		if len(prompts) != 1 || prompts[0]["prompt"] != "恢复输入2" {
+			t.Fatalf("expected only active Turn 2 prompt persisted, got %+v", prompts)
+		}
+		if len(stops) != 1 || stops[0]["assistant"] != "回复2。" {
+			t.Fatalf("expected only active Turn 2 stop persisted, got %+v", stops)
+		}
+	})
+}
+
+func TestClaudeShimShadowUnlinkedNativeSuggestionPassthrough(t *testing.T) {
+	t.Run("oversized_user_frame_under_shadow_forwards_native_suggestion", func(t *testing.T) {
+		f := newClaudeFixture(t)
+		testutil.NewPolicyModel(t, "模型预测", false)
+		testutil.WritePolicyConfig(t, f.app, `{"native_suggestions":{"claude":"shadow"}}`)
+
+		oversizedUser := []byte(`{"type":"user","session_id":"S","uuid":"u-big","message":{"content":[{"type":"image","data":"` +
+			strings.Repeat("X", acpMaxInspectBytes) + `"}]}}` + "\n")
+		f.shim.readInput(oversizedUser)
+		if err := f.shim.writeOutput(claudeLine(t, store.Record{
+			"type": "result", "subtype": "success", "session_id": "S", "result": "看完了。", "user_message_uuids": []string{"u-big"},
+		})); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.shim.writeOutput(claudeLine(t, store.Record{
+			"type": "prompt_suggestion", "session_id": "S", "suggestion": "原生建议-大图",
+		})); err != nil {
+			t.Fatal(err)
+		}
+		f.shim.workers.Wait()
+
+		if got := f.suggestions(t); len(got) != 1 || got[0] != "原生建议-大图" {
+			t.Fatalf("shadow mode dropped unlinked native suggestion after oversized user: got %v", got)
+		}
+		events, err := f.app.Events(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if alts := recordsOfKind(events, "prediction_alt"); len(alts) != 0 {
+			t.Fatalf("unlinked shadow native suggestion should skip prediction_alt logging, got %+v", alts)
+		}
+	})
+
+	t.Run("oversized_result_frame_under_shadow_forwards_native_suggestion", func(t *testing.T) {
+		f := newClaudeFixture(t)
+		testutil.NewPolicyModel(t, "模型预测", false)
+		testutil.WritePolicyConfig(t, f.app, `{"native_suggestions":{"claude":"shadow"}}`)
+
+		f.shim.readInput(claudeLine(t, store.Record{
+			"type": "user", "session_id": "S", "uuid": "u1", "message": store.Record{"content": "输出大结果"},
+		}))
+		bigResult := []byte(`{"type":"result","subtype":"success","session_id":"S","user_message_uuids":["u1"],"result":"` +
+			strings.Repeat("R", acpMaxInspectBytes) + `"}` + "\n")
+		if err := f.shim.writeOutput(bigResult); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.shim.writeOutput(claudeLine(t, store.Record{
+			"type": "prompt_suggestion", "session_id": "S", "suggestion": "原生建议-大结果",
+		})); err != nil {
+			t.Fatal(err)
+		}
+		f.shim.workers.Wait()
+
+		if got := f.suggestions(t); len(got) != 1 || got[0] != "原生建议-大结果" {
+			t.Fatalf("shadow mode dropped unlinked native suggestion after oversized result: got %v", got)
+		}
+		events, err := f.app.Events(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if alts := recordsOfKind(events, "prediction_alt"); len(alts) != 0 {
+			t.Fatalf("unlinked shadow native suggestion should skip prediction_alt logging, got %+v", alts)
+		}
+	})
+
+	t.Run("oversized_result_under_override_still_suppresses_native_suggestion", func(t *testing.T) {
+		f := newClaudeFixture(t)
+		testutil.NewPolicyModel(t, "模型预测", false)
+		testutil.WritePolicyConfig(t, f.app, `{"native_suggestions":{"claude":"override"}}`)
+
+		f.shim.readInput(claudeLine(t, store.Record{
+			"type": "user", "session_id": "S", "uuid": "u1", "message": store.Record{"content": "输出大结果"},
+		}))
+		bigResult := []byte(`{"type":"result","subtype":"success","session_id":"S","user_message_uuids":["u1"],"result":"` +
+			strings.Repeat("R", acpMaxInspectBytes) + `"}` + "\n")
+		if err := f.shim.writeOutput(bigResult); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.shim.writeOutput(claudeLine(t, store.Record{
+			"type": "prompt_suggestion", "session_id": "S", "suggestion": "原生建议-应抑制",
+		})); err != nil {
+			t.Fatal(err)
+		}
+		f.shim.workers.Wait()
+
+		if got := f.suggestions(t); len(got) != 0 {
+			t.Fatalf("override mode forwarded unlinked native suggestion: got %v", got)
+		}
+	})
+
+	t.Run("oversized_result_under_respect_forwards_native_suggestion", func(t *testing.T) {
+		f := newClaudeFixture(t)
+		testutil.NewPolicyModel(t, "模型预测", false)
+		testutil.WritePolicyConfig(t, f.app, `{"native_suggestions":{"claude":"respect"}}`)
+
+		f.shim.readInput(claudeLine(t, store.Record{
+			"type": "user", "session_id": "S", "uuid": "u1", "message": store.Record{"content": "输出大结果"},
+		}))
+		bigResult := []byte(`{"type":"result","subtype":"success","session_id":"S","user_message_uuids":["u1"],"result":"` +
+			strings.Repeat("R", acpMaxInspectBytes) + `"}` + "\n")
+		if err := f.shim.writeOutput(bigResult); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.shim.writeOutput(claudeLine(t, store.Record{
+			"type": "prompt_suggestion", "session_id": "S", "suggestion": "原生建议-尊重",
+		})); err != nil {
+			t.Fatal(err)
+		}
+		f.shim.workers.Wait()
+
+		if got := f.suggestions(t); len(got) != 1 || got[0] != "原生建议-尊重" {
+			t.Fatalf("respect mode failed to forward native suggestion: got %v", got)
+		}
+		if events, err := f.app.Events(0); err != nil || len(events) != 0 {
+			t.Fatalf("respect mode wrote events: err=%v events=%+v", err, events)
+		}
+	})
+}

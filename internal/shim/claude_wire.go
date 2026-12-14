@@ -19,6 +19,7 @@ type claudeTurn struct {
 	started                               float64
 	cancelled                             bool
 	oversized                             bool
+	paused                                bool
 }
 
 type claudeShim struct {
@@ -72,15 +73,22 @@ func newClaudeShim(a store.App, sid string, out io.Writer, host store.Record) *c
 		inject: true, boundary: true, ctx: ctx, cancel: cancel}
 }
 
-// currentPolicy is the claude-np policy, re-read only when config.json changes. A switch to respect
-// cancels in-flight predictions and a switch to shadow cancels override ones.
-func (s *claudeShim) currentPolicy() store.NativePolicy {
+// currentPolicyWithPaused resolves the claude-np policy together with whether the app is paused.
+// A switch to respect cancels in-flight predictions and a switch to shadow cancels override ones.
+func (s *claudeShim) currentPolicyWithPaused() (store.NativePolicy, bool) {
 	if s.app.Paused() {
 		s.predictors.Settle(store.NativeRespect)
-		return store.NativeRespect
+		return store.NativeRespect, true
 	}
 	policy, _ := store.ResolveNativePolicy(s.policy.Config(s.app), store.EntryClaudeShim, "claude", nil)
 	s.predictors.Settle(policy)
+	return policy, false
+}
+
+// currentPolicy is the claude-np policy, re-read only when config.json changes. A switch to respect
+// cancels in-flight predictions and a switch to shadow cancels override ones.
+func (s *claudeShim) currentPolicy() store.NativePolicy {
+	policy, _ := s.currentPolicyWithPaused()
 	return policy
 }
 
@@ -97,7 +105,7 @@ func (s *claudeShim) base(sid string) store.Record {
 }
 
 func (s *claudeShim) start(turn *claudeTurn, sid string) {
-	if sid == "" || turn.loggedSID == sid || turn.oversized {
+	if sid == "" || turn.loggedSID == sid || turn.oversized || turn.paused {
 		return
 	}
 	s.recordSeenTurn(turn, sid)
@@ -142,17 +150,19 @@ func (s *claudeShim) readInput(line []byte) {
 	msg := decodeACP(line)
 	switch msg["type"] {
 	case "user":
-		policy := s.currentPolicy()
+		policy, paused := s.currentPolicyWithPaused()
 		s.state.Lock()
 		defer s.state.Unlock()
 		// Turns are tracked in memory under every policy so staleness stays exact across a switch.
+		// Admission pause state is frozen so turns started while paused never persist or predict
+		// retroactively if next-prompt is resumed before result arrives.
 		turn := &claudeTurn{prompt: claudeText(msg), sid: store.Str(msg["session_id"]),
-			uuid: store.Str(msg["uuid"]), started: store.Timestamp(time.Now())}
+			uuid: store.Str(msg["uuid"]), started: store.Timestamp(time.Now()), paused: paused}
 		s.pending = append(s.pending, turn)
 		s.latest = turn
 		resolvedSID := store.StringOr(s.sid, turn.sid)
 		s.recordSeenTurn(turn, resolvedSID)
-		if policy != store.NativeRespect {
+		if !paused && policy != store.NativeRespect {
 			s.start(turn, resolvedSID)
 		}
 	case "control_request":
@@ -205,7 +215,7 @@ func (s *claudeShim) finishTurn(msg store.Record, policy store.NativePolicy) (*c
 
 	s.sid = sid
 	s.recordSeenTurn(turn, sid)
-	if policy == store.NativeRespect {
+	if turn.paused || policy == store.NativeRespect {
 		return nil, nil
 	}
 	s.start(turn, sid)
@@ -224,8 +234,8 @@ func (s *claudeShim) finishTurn(msg store.Record, policy store.NativePolicy) (*c
 }
 
 // Called with state held. It reports whether Claude's own suggestion is forwarded (always under
-// respect unlogged, for the current turn under shadow, and never under override) and returns a
-// prediction_alt record to persist only after the write outcome is known.
+// respect unlogged, for the current turn or unlinked frames under shadow, and never under
+// override) and returns a prediction_alt record to persist only after the write outcome is known.
 func (s *claudeShim) prepareNative(msg store.Record, policy store.NativePolicy) (bool, store.Record) {
 	if policy == store.NativeRespect {
 		s.nativeStop, s.nativeTurn = nil, nil
@@ -234,7 +244,7 @@ func (s *claudeShim) prepareNative(msg store.Record, policy store.NativePolicy) 
 	stop, turn := s.nativeStop, s.nativeTurn
 	text, ok := msg["suggestion"].(string)
 	if stop == nil || !ok || msg["session_id"] != stop["sid"] {
-		return false, nil
+		return policy == store.NativeShadow, nil
 	}
 	s.nativeStop, s.nativeTurn = nil, nil
 	forwarded := policy == store.NativeShadow && s.latest == turn && !turn.cancelled
@@ -307,7 +317,7 @@ func (s *claudeShim) writeOutput(line []byte) error {
 			for _, pending := range s.pending {
 				resolved := store.StringOr(s.sid, pending.sid)
 				s.recordSeenTurn(pending, resolved)
-				if policy != store.NativeRespect {
+				if !pending.paused && policy != store.NativeRespect {
 					s.start(pending, resolved)
 				}
 			}

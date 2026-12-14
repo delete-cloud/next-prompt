@@ -130,32 +130,34 @@ func IsNonModelFilter(reason string) bool {
 // currentTurnPrompt resolves the prompt that started stop from local events for the current turn,
 // falling back to host/provider messages or transcript when no prompt event was recorded for it.
 func currentTurnPrompt(stop store.Record, transcript []string, events, messages []store.Record) string {
-	sid := store.Str(stop["sid"])
+	stopKey := RecordSessionKey(stop)
 	stopID := store.Str(stop["stop_id"])
 	stopTS := store.Number(stop["ts"], 0)
 	var prompt string
 	var matched bool
-	for _, e := range events {
-		if store.Str(e["sid"]) != sid {
-			continue
-		}
-		if stopID != "" && e["kind"] == "stop" && store.Str(e["stop_id"]) == stopID {
-			break
-		}
-		if stopTS > 0 && store.Number(e["ts"], 0) > stopTS {
-			continue
-		}
-		switch e["kind"] {
-		case "prompt":
-			prompt = store.Str(e["prompt"])
-			matched = true
-		case "start":
-			prompt = ""
-			matched = false
-		case "stop":
-			if !NonSupersedingStop(e) {
+	if stopKey != "" {
+		for _, e := range events {
+			if RecordSessionKey(e) != stopKey {
+				continue
+			}
+			if stopID != "" && e["kind"] == "stop" && store.Str(e["stop_id"]) == stopID {
+				break
+			}
+			if stopTS > 0 && store.Number(e["ts"], 0) > stopTS {
+				continue
+			}
+			switch e["kind"] {
+			case "prompt":
+				prompt = store.Str(e["prompt"])
+				matched = true
+			case "start":
 				prompt = ""
 				matched = false
+			case "stop":
+				if !NonSupersedingStop(e) {
+					prompt = ""
+					matched = false
+				}
 			}
 		}
 	}
@@ -262,9 +264,13 @@ func NonSupersedingStop(e store.Record) bool {
 }
 
 func MovedOn(events []store.Record, stop store.Record) bool {
+	stopKey := RecordSessionKey(stop)
+	if stopKey == "" {
+		return false
+	}
 	for _, e := range events {
 		kind := store.Str(e["kind"])
-		if store.Str(e["sid"]) == store.Str(stop["sid"]) && !NonSupersedingStop(e) &&
+		if RecordSessionKey(e) == stopKey && !NonSupersedingStop(e) &&
 			slices.Contains([]string{"prompt", "start", "stop"}, kind) && store.Number(e["ts"], 0) > store.Number(stop["ts"], 0) {
 			return true
 		}
@@ -372,8 +378,8 @@ func SuggestWithPrior(a store.App, ctx context.Context, stop store.Record, cfg s
 		return store.ErrPolicySuppressed
 	}
 
-	ctxParts := buildContextParts(stop, prior, transcript, events, messages, StyleSeed(a), gitState(ctx, store.Str(stop["cwd"])), ignored, nil)
-	rec := predictWithCacheAbort(ctx, ctxParts, SessionCacheKey(sid), assistant, models, cfg, 15*time.Second, 1, aborted)
+	ctxParts := buildContextPartsEntries(stop, prior, transcript, events, messages, StyleSeedEntries(a), gitState(ctx, store.Str(stop["cwd"])), ignored, nil, false)
+	rec := predictWithCacheAbort(ctx, ctxParts, SessionCacheKeyFor(source, sid), assistant, models, cfg, 15*time.Second, 1, aborted)
 	if aborted() || store.Str(rec["filter"]) == "policy_suppressed" {
 		return store.ErrPolicySuppressed
 	}
@@ -395,6 +401,9 @@ func SuggestWithPrior(a store.App, ctx context.Context, stop store.Record, cfg s
 			rec["filter"] = "stale"
 			filter = "stale"
 		}
+	}
+	if aborted() {
+		return store.ErrPolicySuppressed
 	}
 	shown := false
 	notified := false
@@ -483,15 +492,15 @@ func LatestSuggestion(a store.App, maxAge float64, source string) (prediction, s
 	if err != nil {
 		return nil, nil, err
 	}
+	wantSource := NormalizeSource(source)
 	stops, latest := make(map[string]store.Record), make(map[string]float64)
 	for _, e := range events {
 		kind := store.Str(e["kind"])
-		sid := store.Str(e["sid"])
 		if kind == "stop" {
 			stops[store.Str(e["stop_id"])] = e
 		}
-		if kind == "prompt" || kind == "start" || kind == "stop" && !NonSupersedingStop(e) {
-			latest[sid] = max(latest[sid], store.Number(e["ts"], 0))
+		if key := RecordSessionKey(e); key != "" && (kind == "prompt" || kind == "start" || kind == "stop" && !NonSupersedingStop(e)) {
+			latest[key] = max(latest[key], store.Number(e["ts"], 0))
 		}
 	}
 	now := store.Timestamp(time.Now())
@@ -499,14 +508,21 @@ func LatestSuggestion(a store.App, maxAge float64, source string) (prediction, s
 		e := events[i]
 		// Intentional shadow predictions stay out of last/paste so they are never surfaced or accepted.
 		if e["kind"] != "prediction" || store.Truthy(e["filter"]) || !store.Truthy(e["text"]) || store.Truthy(e["stale"]) || store.Truthy(e["shadow"]) ||
-			(source != "" && e["source"] != source) || now-store.Number(e["ts"], 0) > maxAge {
+			(wantSource != "" && NormalizeSource(store.Str(e["source"])) != wantSource) || now-store.Number(e["ts"], 0) > maxAge {
 			continue
 		}
 		st := stops[store.Str(e["stop_id"])]
-		sid := store.Str(e["sid"])
-		if st != nil && !ignored[sid] && !store.IsOrchestrated(store.Object(st["host"])) && latest[sid] <= store.Number(st["ts"], 0) {
-			return e, st, nil
+		if st == nil {
+			continue
 		}
+		sid := store.Str(e["sid"])
+		if ignored[sid] || ignored[store.Str(st["sid"])] || store.IsOrchestrated(store.Object(st["host"])) {
+			continue
+		}
+		if key := RecordSessionKey(st); key != "" && latest[key] > store.Number(st["ts"], 0) {
+			continue
+		}
+		return e, st, nil
 	}
 	return nil, nil, nil
 }

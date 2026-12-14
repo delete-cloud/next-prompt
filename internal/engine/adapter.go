@@ -92,12 +92,18 @@ func handleAdapterEnd(a store.App, input io.Reader, sid *any, deliver DeliverMes
 		return err
 	}
 	*sid = store.StringOr(turn["sid"], "unknown")
+	if a.Paused() {
+		_, err := deliver(clear(*sid, "disabled"))
+		return err
+	}
 	if isOrchestratedAdapter(turn) {
 		_, err := deliver(clear(*sid, "orchestrated"))
 		return err
 	}
+	source := store.Str(turn["source"])
+	host := store.Object(turn["host"])
 	silent, _ := a.LoadConfig()
-	policy, _ := store.ResolveNativePolicy(silent, store.EntryAdapter, store.Str(turn["source"]), store.Object(turn["host"]))
+	policy, _ := store.ResolveNativePolicy(silent, store.EntryAdapter, source, host)
 	if policy == store.NativeRespect {
 		// Zero writes and no model call: even a failed reply is not logged.
 		_, _ = deliver(clear(*sid, "native_respected"))
@@ -126,7 +132,30 @@ func handleAdapterEnd(a store.App, input io.Reader, sid *any, deliver DeliverMes
 		_, err := deliver(clear(*sid, "native_shadow"))
 		return err
 	}
+	currentPolicy := func() store.NativePolicy {
+		liveCfg, _ := a.LoadConfig()
+		p, _ := store.ResolveNativePolicy(liveCfg, store.EntryAdapter, source, host)
+		return p
+	}
+	policyAbort := store.PredictionAbort(policy, currentPolicy)
+	shouldAbort := func() bool {
+		return a.Paused() || policyAbort()
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), adapterPredictionLimit)
 	defer cancel()
-	return Suggest(a, ctx, stop, cfg, transcript, history, DeliveryUI, deliver, nil)
+	err = Suggest(a, ctx, stop, cfg, transcript, history, DeliveryUI, deliver, shouldAbort)
+	if store.QuietPredictionError(err, shouldAbort) {
+		reason := "policy_suppressed"
+		switch {
+		case a.Paused():
+			reason = "disabled"
+		case currentPolicy() == store.NativeRespect:
+			reason = "native_respected"
+		case currentPolicy() == store.NativeShadow:
+			reason = "native_shadow"
+		}
+		_, _ = deliver(clear(*sid, reason))
+		return nil
+	}
+	return err
 }

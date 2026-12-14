@@ -185,7 +185,7 @@ func TestHandleHookDropsEmptyShutdownAndPreservesLatePrompt(t *testing.T) {
 		if len(events) != 1 || events[0]["kind"] != "stop" || events[0]["outcome"] != "failed" || events[0]["assistant"] != "final reply" {
 			t.Fatalf("expected non-empty shutdown stop recorded as failed, got %+v", events)
 		}
-		prior := store.Record{"v": 1, "kind": "stop", "ts": store.Number(events[0]["ts"], 0) - 1, "stop_id": "prev", "sid": "g4"}
+		prior := store.Record{"v": 1, "kind": "stop", "ts": store.Number(events[0]["ts"], 0) - 1, "stop_id": "prev", "source": "grok", "sid": "g4"}
 		if !MovedOn(events, prior) {
 			t.Fatal("non-empty shutdown stop should supersede prior stop in movedOn")
 		}
