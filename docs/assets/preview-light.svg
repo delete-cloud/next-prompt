@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="318" viewBox="0 0 860 318" role="img" aria-labelledby="title desc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title id="title">An editable next-prompt suggestion</title>
+  <desc id="desc">After the tests pass, ghost text suggests asking the agent to run git diff --stat and draft a commit message. Tab inserts the draft without sending it. Example metrics.</desc>
+  <defs>
+    <linearGradient id="tile" x2="0" y2="1">
+      <stop stop-color="#8466ff"/>
+      <stop offset="1" stop-color="#5033ce"/>
+    </linearGradient>
+    <linearGradient id="key" x2="0" y2="1">
+      <stop stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#f0f2f8"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="4" width="858" height="313" rx="20" fill="#d6dbe7" opacity=".52"/>
+  <rect x="1" y="1" width="858" height="313" rx="20" fill="#ffffff"/>
+  <path d="M1 62V21Q1 1 21 1h818q20 0 20 20v41Z" fill="#f6f7fb"/>
+  <path d="M1 62.5h858" stroke="#d6dbe7"/>
+  <rect x="1" y="1" width="858" height="313" rx="20" fill="none" stroke="#d6dbe7" stroke-width="1.5"/>
+
+  <!-- Session header -->
+  <g transform="translate(32 17) scale(0.5)">
+    <rect width="60" height="60" rx="16" fill="url(#tile)"/>
+    <rect x="1" y="1" width="58" height="58" rx="15" fill="none" stroke="#fff" stroke-opacity=".21" stroke-width="2"/>
+    <path d="m16 18 12 12-12 12" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M33 42h12" fill="none" stroke="#fff" stroke-opacity=".7" stroke-width="6" stroke-linecap="round"/>
+  </g>
+  <text x="75" y="38" font-size="17" font-weight="600" fill="#181c2c">next-prompt</text>
+  <g transform="translate(207 19)">
+    <rect width="84" height="26" rx="13" fill="#eaeef6"/>
+    <g stroke="#525e73" fill="none" stroke-width="1.55">
+      <circle cx="15" cy="8" r="2.1"/>
+      <circle cx="15" cy="18" r="2.1"/>
+      <circle cx="24" cy="8" r="2.1"/>
+      <path d="M15 10v6m0 0c0-4 9-1 9-6"/>
+    </g>
+    <text x="35" y="18" font-size="14" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" fill="#525e73">main</text>
+  </g>
+  <circle cx="707" cy="32" r="9" fill="#dff8ef"/>
+  <circle cx="707" cy="32" r="4" fill="#168264"/>
+  <text x="724" y="37.5" font-size="15" fill="#525e73">Turn complete</text>
+
+  <!-- Completed reply -->
+  <circle cx="49" cy="109" r="17" fill="#dff8ef"/>
+  <path d="m42 109 5 5 9-10" fill="none" stroke="#168264" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="82" y="115" font-size="19" font-weight="600" fill="#181c2c">All 282 tests passed across cmd/next-prompt and internal/llm.</text>
+  <text x="82" y="145" font-size="17" fill="#525e73">Three modified files are ready for review.</text>
+
+  <!-- Suggestion with an empty composer and insertion point -->
+  <rect x="28" y="174" width="804" height="84" rx="17" fill="#eeebff"/>
+  <rect x="32" y="178" width="796" height="76" rx="13" fill="#f8f8ff" stroke="#9685f6" stroke-width="1.6"/>
+  <path d="m55 208 8 8-8 8" fill="none" stroke="#6246df" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="80" y="202" width="2.6" height="28" rx="1.3" fill="#6246df"/>
+  <text x="87" y="222" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="19" fill="#696f91">Run git diff --stat and draft a commit message</text>
+  <g transform="translate(662 198)">
+    <rect y="3" width="68" height="34" rx="8" fill="#b9bfce"/>
+    <rect x=".5" y=".5" width="67" height="33" rx="7.5" fill="url(#key)" stroke="#c8cdda"/>
+    <text x="21" y="22.5" font-size="15" font-weight="600" text-anchor="middle" fill="#181c2c">Tab</text>
+    <path d="M42 17h12m-5-5 5 5-5 5m9-11v12" fill="none" stroke="#525e73" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <text x="742" y="221" font-size="15" fill="#525e73">to insert</text>
+
+  <!-- Illustrative status bar -->
+  <g fill="none" stroke="#606a80" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="35" y="275" width="22" height="14" rx="3"/>
+    <path d="M39 279h.1m4.5 0h.1m4.5 0h.1m4.5 0h.1M39 282h.1m4.5 0h.1m4.5 0h.1m4.5 0h.1M42 285.5h8"/>
+    <path d="m607 274 9 4-9 4-9-4zM598 282l9 4 9-4m-18 4 9 4 9-4"/>
+    <circle cx="751" cy="282" r="8"/>
+    <path d="M751 277v5l3 2"/>
+  </g>
+  <g fill="#606a80" font-size="14.5">
+    <text x="69" y="287">Tab inserts into the composer · Never auto-sends</text>
+    <text x="625" y="287">72% cached</text>
+    <text x="769" y="287">480 ms</text>
+  </g>
+</svg>

@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="460" height="104" viewBox="0 0 460 104" role="img" aria-labelledby="title" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title id="title">next-prompt — Tab to insert</title>
+  <defs>
+    <linearGradient id="tile" x2="0" y2="1">
+      <stop stop-color="#8466ff"/>
+      <stop offset="1" stop-color="#5033ce"/>
+    </linearGradient>
+    <linearGradient id="key" x2="0" y2="1">
+      <stop stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#f0f2f8"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(10 22) scale(1)">
+    <rect width="60" height="60" rx="16" fill="url(#tile)"/>
+    <rect x="1" y="1" width="58" height="58" rx="15" fill="none" stroke="#fff" stroke-opacity=".21" stroke-width="2"/>
+    <path d="m16 18 12 12-12 12" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M33 42h12" fill="none" stroke="#fff" stroke-opacity=".7" stroke-width="6" stroke-linecap="round"/>
+  </g>
+  <!-- Hand-lettered wordmark with the suggested suffix and insertion caret. -->
+  <g transform="translate(90 42)" stroke-width="5.3" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <g stroke="#181c2c">
+      <path d="M0 0v21M0 9C0-3 17-4 17 8v13"/>
+      <path d="M43 17C37 25 24 21 24 11 24-4 44-4 44 10H24"/>
+      <path d="m51 0 16 21M67 0 51 21"/>
+      <path d="M79-7v22q0 8 8 6M73 1h13"/>
+      <path d="M96 10h10"/>
+    </g>
+    <g stroke="#505779">
+      <path d="M117 0v30M117 10.5a10 10.7 0 1 0 20 0 10 10.7 0 1 0-20 0"/>
+      <path d="M145 0v21M145 10Q146 0 155 0"/>
+      <ellipse cx="170" cy="10.5" rx="10.2" ry="10.7"/>
+      <path d="M188 0v21M188 8c0-11 15-11 15 0v13M203 8c0-11 15-11 15 0v13"/>
+      <path d="M226 0v30M226 10.5a10 10.7 0 1 0 20 0 10 10.7 0 1 0-20 0"/>
+      <path d="M257-7v22q0 8 8 6M251 1h13"/>
+    </g>
+  </g>
+  <rect x="366" y="33" width="3.5" height="39" rx="1.75" fill="#6246df"/>
+  <g transform="translate(385 34)">
+    <rect y="3" width="68" height="34" rx="8" fill="#b9bfce"/>
+    <rect x=".5" y=".5" width="67" height="33" rx="7.5" fill="url(#key)" stroke="#c8cdda"/>
+    <text x="21" y="22.5" font-size="15" font-weight="600" text-anchor="middle" fill="#181c2c">Tab</text>
+    <path d="M42 17h12m-5-5 5 5-5 5m9-11v12" fill="none" stroke="#525e73" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>

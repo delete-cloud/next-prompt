@@ -208,7 +208,7 @@ next-prompt install --only runtime,claude,codex
 ### T3 Code (macOS Experimental only)
 Do **not** install or configure T3 Code on Linux or Windows. On macOS:
 1. Verify which T3 Code app bundle is installed. `bin/np-t3` defaults `NP_T3_APP` to `/Applications/T3 Code (Nightly).app` and loops waiting if that bundle is absent—if the user runs stable `/Applications/T3 Code.app` or a custom bundle path, set `NP_T3_APP` in the LaunchAgent `EnvironmentVariables` (and in the shell when running `np-t3 connect`).
-2. Follow the LaunchAgent steps in [`README.md`](../README.md#3-t3-code-macos-experimental) and [`docs/ARCHITECTURE.md`](ARCHITECTURE.md#t3-code-launchagent-模板), using resolved absolute paths under `$NEXT_PROMPT_HOME/runtime/bin/np-t3` and `$NEXT_PROMPT_HOME/runtime/launchers/t3/{devin,agy}` (legacy aliases `runtime/bin/t3-np` and `runtime/launchers/t3-devin` still work).
+2. Follow the LaunchAgent steps in [`docs/HOSTS.md`](HOSTS.md#t3-code) and [`docs/ARCHITECTURE.md`](ARCHITECTURE.md#t3-code-launchagent-模板), using resolved absolute paths under `$NEXT_PROMPT_HOME/runtime/bin/np-t3` and `$NEXT_PROMPT_HOME/runtime/launchers/t3/{devin,agy}` (legacy aliases `runtime/bin/t3-np` and `runtime/launchers/t3-devin` still work).
 3. Rollback note: `next-prompt uninstall --only t3` notes that T3 shares `runtime/` (remove with `--only runtime` once unused) and that any user LaunchAgent at `~/Library/LaunchAgents/local.next-prompt.t3.plist` must be unloaded and removed manually.
 
 ---
