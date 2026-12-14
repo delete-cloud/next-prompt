@@ -442,16 +442,23 @@ func WrapLody(exe string, entry LodyEntry) (string, error) {
 
 	origInfo, origErr := os.Lstat(original)
 	alreadyLinked := false
+	replacingStaleOriginal := false
 	if origErr == nil {
-		if origInfo.Mode().IsRegular() && os.SameFile(source, origInfo) {
+		if !origInfo.Mode().IsRegular() {
+			return "", fmt.Errorf("conflict: backup %s is not a regular file", original)
+		}
+		if os.SameFile(source, origInfo) {
 			alreadyLinked = true
 		} else {
-			return "", fmt.Errorf("conflict: backup %s already exists while %s is not a managed launcher; inspect and resolve before wrapping", original, path)
+			replacingStaleOriginal = true
 		}
 	} else if !errors.Is(origErr, os.ErrNotExist) {
 		return "", origErr
 	}
 	if err := verifyValidLodyReplacement(path); err != nil {
+		if replacingStaleOriginal {
+			return "", fmt.Errorf("conflict: %s is not a managed launcher and is not a valid replacement (preserving backup %s): %w", path, original, err)
+		}
 		return "", fmt.Errorf("refusing to wrap anomalous entry %s: %w", path, err)
 	}
 
@@ -461,6 +468,16 @@ func WrapLody(exe string, entry LodyEntry) (string, error) {
 	}
 	defer os.Remove(staged)
 	createdOriginal := false
+	var prevOriginal string
+	restoreOriginalOnFailure := func() error {
+		if prevOriginal != "" {
+			return platform.ReplaceFile(prevOriginal, original)
+		}
+		if createdOriginal {
+			return os.Remove(original)
+		}
+		return nil
+	}
 	if !alreadyLinked {
 		link := staged + ".original"
 		defer os.Remove(link)
@@ -472,26 +489,43 @@ func WrapLody(exe string, entry LodyEntry) (string, error) {
 		if err != nil || !os.SameFile(source, current) {
 			return "", err
 		}
-		if err := os.Link(link, original); err != nil {
-			if errors.Is(err, os.ErrExist) {
-				return "", fmt.Errorf("conflict: backup %s already exists while %s is not a managed launcher; inspect and resolve before wrapping", original, path)
+		if replacingStaleOriginal {
+			prevLink := staged + ".prev-original"
+			defer os.Remove(prevLink)
+			origCheck, err := regularEntry(original)
+			if err != nil {
+				return "", err
 			}
-			return "", err
+			if !os.SameFile(origInfo, origCheck) {
+				return "", fmt.Errorf("conflict: backup %s changed during wrap", original)
+			}
+			if err := os.Link(original, prevLink); err != nil {
+				return "", err
+			}
+			prevCheck, err := regularEntry(prevLink)
+			if err != nil || !os.SameFile(origInfo, prevCheck) {
+				return "", errors.Join(fmt.Errorf("conflict: backup %s changed during wrap", original), err)
+			}
+			if err := platform.ReplaceFile(link, original); err != nil {
+				return "", err
+			}
+			prevOriginal = prevLink
+		} else {
+			if err := os.Link(link, original); err != nil {
+				if errors.Is(err, os.ErrExist) {
+					return "", fmt.Errorf("conflict: backup %s already exists while %s is not a managed launcher; inspect and resolve before wrapping", original, path)
+				}
+				return "", err
+			}
+			createdOriginal = true
 		}
-		createdOriginal = true
 	}
 	current, err := regularEntry(path)
 	if err != nil || !os.SameFile(source, current) {
-		if createdOriginal {
-			return "", errors.Join(err, os.Remove(original))
-		}
-		return "", err
+		return "", errors.Join(err, restoreOriginalOnFailure())
 	}
 	if err := platform.ReplaceFile(staged, path); err != nil {
-		if createdOriginal {
-			return "", errors.Join(err, os.Remove(original))
-		}
-		return "", err
+		return "", errors.Join(err, restoreOriginalOnFailure())
 	}
 	return "launcher installed", nil
 }
