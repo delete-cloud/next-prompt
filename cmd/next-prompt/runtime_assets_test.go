@@ -422,12 +422,12 @@ func TestStatusUsesDataDirectoryAndExecutableOverride(t *testing.T) {
 		"paseo plugin   configured  (" + a.path("runtime/paseo-plugin") + ")",
 		exe + " np-acp", exe + " claude-shim",
 	}
-	names := []string{"devin", "agy", "t3-devin", "t3/agy", "claude-np", "np-acp"}
+	names := []string{"lody/devin", "lody/agy", "t3/devin", "t3/agy", "np-claude", "np-acp"}
 	if runtime.GOOS == "windows" {
-		names = []string{"devin.cmd", "agy.cmd", "claude-np.cmd", "np-acp.cmd"}
+		names = []string{"lody/devin.cmd", "lody/agy.cmd", "np-claude.cmd", "np-acp.cmd"}
 	}
 	for _, name := range names {
-		expect = append(expect, a.path("runtime/launchers/"+name))
+		expect = append(expect, a.path(filepath.FromSlash("runtime/launchers/"+name)))
 	}
 	for _, want := range expect {
 		if !strings.Contains(output, want) {

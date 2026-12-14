@@ -437,7 +437,7 @@ func (a app) handleAdapterStart(input io.Reader, output io.Writer) error {
 	if isOrchestratedAdapter(turn) {
 		return writeJSON(output, clear(sid, "orchestrated"))
 	}
-	cfg, _ := a.loadConfigSilent()
+	cfg, _ := a.loadConfig()
 	if policy, _ := resolveNativePolicy(cfg, entryAdapter, str(turn["source"]), object(turn["host"])); policy == nativeRespect {
 		// Zero writes: even a failed reply is not logged.
 		_ = writeJSON(output, clear(sid, "native_respected"))
@@ -485,7 +485,7 @@ func (a app) handleAdapterEnd(input io.Reader, sid *any, deliver deliverMessage)
 		_, err := deliver(clear(*sid, "orchestrated"))
 		return err
 	}
-	silent, _ := a.loadConfigSilent()
+	silent, _ := a.loadConfig()
 	policy, _ := resolveNativePolicy(silent, entryAdapter, str(turn["source"]), object(turn["host"]))
 	if policy == nativeRespect {
 		// Zero writes and no model call: even a failed reply is not logged.

@@ -206,12 +206,12 @@ func TestValidateNativeSuggestions(t *testing.T) {
 
 func TestLoadConfigSilentNeverWrites(t *testing.T) {
 	a := freshApp(t)
-	if _, err := a.loadConfigSilent(); err != nil {
+	if _, err := a.loadConfig(); err != nil {
 		t.Fatal(err)
 	}
 	assertAbsent(t, a, "")
 	writePolicyConfig(t, a, `{"native_suggestions":`)
-	if _, err := a.loadConfigSilent(); err == nil {
+	if _, err := a.loadConfig(); err == nil {
 		t.Fatal("malformed config must report an error")
 	}
 	assertAbsent(t, a, "errors.log", "jobs", "events.jsonl")
@@ -336,7 +336,7 @@ func TestSuggestPausedSessionHistoryFlipToRespect(t *testing.T) {
 			p := &pausedRecall{entered: make(chan struct{}, 1), resume: make(chan struct{}), err: tc.err, msgs: tc.msgs}
 			stubRecall(t, p)
 			abort := func() bool {
-				cfg, _ := a.loadConfigSilent()
+				cfg, _ := a.loadConfig()
 				policy, _ := resolveNativePolicy(cfg, entryAdapter, "devin", nil)
 				return policy != nativeOverride
 			}

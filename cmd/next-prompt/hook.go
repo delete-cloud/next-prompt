@@ -248,7 +248,7 @@ func (a app) handleHook(source, requestedEvent string, input *os.File) error {
 	}
 	// hostInfo has already rewritten claude to grok/devin/codex for compat harnesses, so their own
 	// policy applies. Respect makes no writes; draining stdin keeps large payloads from hitting EPIPE.
-	cfg, _ := a.loadConfigSilent()
+	cfg, _ := a.loadConfig()
 	policy, _ := resolveNativePolicy(cfg, entryHook, source, host)
 	if policy == nativeRespect {
 		_, _ = io.Copy(io.Discard, input)

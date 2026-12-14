@@ -189,7 +189,7 @@ func runClaude(args []string) int {
 		return passthroughExec(argv)
 	}
 	// An explicitly respected Claude runs untouched: no proxy, no writes, no model calls.
-	cfg, _ := a.loadConfigSilent()
+	cfg, _ := a.loadConfig()
 	if policy, _ := resolveNativePolicy(cfg, entryClaudeShim, "claude", nil); policy == nativeRespect {
 		return passthroughExec(argv)
 	}

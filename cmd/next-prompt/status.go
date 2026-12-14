@@ -144,29 +144,10 @@ func (a app) status() error {
 	if state := t3PatchState(a); state != "" {
 		fmt.Printf("  T3 Code patch  %s\n", state)
 	}
-	type launcherDisplay struct {
-		role, name, host string
-	}
-	adapters := []launcherDisplay{
-		{"ACP adapter", "devin", "Lody"},
-		{"ACP adapter", "agy", "Lody"},
-		{"ACP adapter", "t3-devin", "T3 Code"},
-		{"ACP adapter", "t3/agy", "T3 Code"},
-		{"Claude shim", "claude-np", "Lody"},
-		{"ACP adapter", "np-acp", "Lody"},
-	}
-	if runtime.GOOS == "windows" {
-		adapters = []launcherDisplay{
-			{"ACP adapter", "devin.cmd", "Lody"},
-			{"ACP adapter", "agy.cmd", "Lody"},
-			{"Claude shim", "claude-np.cmd", "Lody"},
-			{"ACP adapter", "np-acp.cmd", "Lody"},
-		}
-	}
-	for _, adapter := range adapters {
-		path := a.path(filepath.Join("runtime", "launchers", adapter.name))
+	for _, spec := range statusLaunchersForOS(runtime.GOOS) {
+		path := a.path(filepath.Join("runtime", filepath.FromSlash(spec.rel)))
 		if exists(path) {
-			fmt.Printf("  %-11s %-8s %s  (the agent's command path in %s)\n", adapter.role, adapter.name, path, adapter.host)
+			fmt.Printf("  %-11s %-13s %s  (the agent's command path in %s)\n", spec.role, spec.label, path, spec.host)
 		}
 	}
 	exe, err := installExecutablePath()
@@ -174,8 +155,8 @@ func (a app) status() error {
 		exe, err = os.Executable()
 	}
 	if err == nil {
-		fmt.Printf("  ACP adapter %-8s %s np-acp  (any agent: Custom ACP command)\n", "np-acp", exe)
-		fmt.Printf("  Claude Code %s claude-shim  (Lody executable override via claude-np)\n", exe)
+		fmt.Printf("  ACP adapter %-13s %s np-acp  (any agent: Custom ACP command)\n", "np-acp", exe)
+		fmt.Printf("  Claude Code %s claude-shim  (Lody executable override via np-claude)\n", exe)
 	}
 	paseo, err := a.paseoPluginState()
 	if err != nil {

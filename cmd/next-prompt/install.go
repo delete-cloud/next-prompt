@@ -626,7 +626,7 @@ func hasOwnedHook(path string) bool {
 // alone unless it already has our hook (refreshed) or, for Claude, Grok needs it; uninstall always
 // removes owned hooks.
 func (a app) installHostHooks(wanted []string, exe, backup string, remove bool) error {
-	cfg, _ := a.loadConfigSilent()
+	cfg, _ := a.loadConfig()
 	var targets, claude []hostHook
 	for _, target := range a.hostHooksFor(runtime.GOOS, a.windowsAppData(), remove) {
 		if len(wanted) != 0 && !includes(wanted, target.source) {

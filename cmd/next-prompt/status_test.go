@@ -54,11 +54,11 @@ func TestStatusDisableEnvCorruptConfigShimLabelTailErrorsAndT3Env(t *testing.T) 
 		}
 	})
 
-	t.Run("claude-np labeled Claude shim not ACP adapter", func(t *testing.T) {
+	t.Run("np-claude labeled Claude shim not ACP adapter", func(t *testing.T) {
 		a := app{home: t.TempDir(), data: t.TempDir()}
-		launcherName := "claude-np"
+		launcherName := "np-claude"
 		if runtime.GOOS == "windows" {
-			launcherName = "claude-np.cmd"
+			launcherName = "np-claude.cmd"
 		}
 		launcherPath := a.path(filepath.Join("runtime", "launchers", launcherName))
 		if err := os.MkdirAll(filepath.Dir(launcherPath), 0700); err != nil {

@@ -51,12 +51,6 @@ func validNativePolicy(value string) bool {
 	return false
 }
 
-// loadConfigSilent reads config.json without logging errors or creating directories, so hot paths
-// that end up respecting native suggestions stay free of filesystem writes.
-func (a app) loadConfigSilent() (configuration, error) {
-	return a.loadConfig()
-}
-
 // nativeSuggestionEntries decodes native_suggestions leniently: a missing or non-object value
 // yields nil, and the caller validates each entry it reads.
 func nativeSuggestionEntries(cfg configuration) map[string]any {
@@ -292,7 +286,7 @@ func (c *policyCache) config(a app) configuration {
 	if c.loaded && present == c.exists && mod.Equal(c.mod) && size == c.size {
 		return c.cfg
 	}
-	cfg, err := a.loadConfigSilent()
+	cfg, err := a.loadConfig()
 	if err != nil {
 		cfg = nil
 	}
