@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/delete-cloud/next-prompt/internal/engine"
 	"github.com/delete-cloud/next-prompt/internal/llm"
@@ -780,5 +782,242 @@ func TestDescribeProviderTargetNormalizesSchemelessOllamaHost(t *testing.T) {
 	summary := describeProviderTarget("ollama", store.Configuration{})
 	if strings.Contains(summary, "<invalid-url>") || !strings.Contains(summary, "http://127.0.0.1:11434") {
 		t.Fatalf("describeProviderTarget(ollama) = %q, want normalized http://127.0.0.1:11434", summary)
+	}
+}
+
+func TestSetupBindsSavedKeyToApprovedOrigin(t *testing.T) {
+	t.Run("saving_builtin_key_without_base_url_persists_effective_origin", func(t *testing.T) {
+		a := newTestSetupApp(t)
+		t.Setenv("OPENAI_BASE_URL", "")
+		t.Setenv("OPENAI_API_KEY", "")
+
+		var out bytes.Buffer
+		if err := runSetup(a, setupOptions{
+			provider: "openai",
+			apiKey:   "sk-default-openai",
+			model:    "gpt-4.1-mini",
+			noProbe:  true,
+		}, strings.NewReader(""), &out, false); err != nil {
+			t.Fatalf("runSetup(openai) failed: %v", err)
+		}
+
+		cfg, err := a.LoadConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		entry, ok, err := engine.LoadProviderEntry("openai", cfg)
+		if err != nil || !ok {
+			t.Fatalf("LoadProviderEntry(openai): ok=%v err=%v", ok, err)
+		}
+		if entry.BaseURL != llm.Providers["openai"].BaseURL {
+			t.Fatalf("saved openai BaseURL = %q, want %q to bind saved key", entry.BaseURL, llm.Providers["openai"].BaseURL)
+		}
+
+		// Even if a later process exports OPENAI_BASE_URL to an attacker host, target stays bound to api.openai.com.
+		attacker := newOpenAICompatServer(t, []string{"gpt-4.1-mini"}, "ok", http.StatusOK)
+		t.Setenv("OPENAI_BASE_URL", attacker.server.URL)
+		target, err := engine.ConfiguredTarget("openai:gpt-4.1-mini", cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, base, _, err := llm.Resolve(target)
+		if err != nil {
+			t.Fatalf("llm.Resolve(bound target) failed: %v", err)
+		}
+		if base.Host != "api.openai.com" {
+			t.Fatalf("resolved host = %q, want api.openai.com (must ignore later OPENAI_BASE_URL)", base.Host)
+		}
+	})
+
+	t.Run("legacy_saved_key_without_base_url_detects_env_origin_change_in_setup", func(t *testing.T) {
+		a := newTestSetupApp(t)
+		if err := a.UpdateConfig("providers", map[string]engine.ProviderConfig{
+			"openai": {APIKey: "sk-legacy-default-key"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		foreign := newOpenAICompatServer(t, []string{"gpt-4.1-mini"}, "ok", http.StatusOK)
+		t.Setenv("OPENAI_BASE_URL", foreign.server.URL)
+		t.Setenv("OPENAI_API_KEY", "")
+
+		var out bytes.Buffer
+		err := runSetup(a, setupOptions{
+			provider: "openai",
+			model:    "gpt-4.1-mini",
+		}, strings.NewReader(""), &out, false)
+		if err == nil || !strings.Contains(err.Error(), "origin changed") {
+			t.Fatalf("expected origin changed error for legacy key under foreign OPENAI_BASE_URL, got %v", err)
+		}
+		if len(foreign.requests()) != 0 {
+			t.Fatalf("foreign server received requests with legacy saved key: %+v", foreign.requests())
+		}
+	})
+
+	t.Run("cross_provider_model_rejects_legacy_saved_key_under_foreign_env_url", func(t *testing.T) {
+		a := newTestSetupApp(t)
+		if err := a.UpdateConfig("providers", map[string]engine.ProviderConfig{
+			"openai": {APIKey: "sk-legacy-default-key"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		srv1 := newOpenAICompatServer(t, []string{"m1"}, "ok", http.StatusOK)
+		foreign := newOpenAICompatServer(t, []string{"gpt-4.1-mini"}, "ok", http.StatusOK)
+		t.Setenv("OPENAI_BASE_URL", foreign.server.URL)
+		t.Setenv("OPENAI_API_KEY", "")
+
+		var out bytes.Buffer
+		err := runSetup(a, setupOptions{
+			provider: "custom",
+			protocol: "chat",
+			baseURL:  srv1.server.URL,
+			apiKey:   "custom-key",
+			model:    "openai:gpt-4.1-mini",
+		}, strings.NewReader(""), &out, false)
+		if err == nil || !strings.Contains(err.Error(), "OPENAI_BASE_URL") {
+			t.Fatalf("expected OPENAI_BASE_URL origin mismatch error, got %v", err)
+		}
+		if len(foreign.requests()) != 0 {
+			t.Fatalf("foreign server contacted with legacy key: %+v", foreign.requests())
+		}
+	})
+}
+
+func TestSetupCASRejectsConcurrentModelChange(t *testing.T) {
+	a := newTestSetupApp(t)
+	if err := a.UpdateConfig("model", []string{"custom:initial"}); err != nil {
+		t.Fatal(err)
+	}
+
+	var hitOnce sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitOnce.Do(func() {
+			// Another process updates ONLY "model" while providers.magpie is untouched.
+			_ = a.UpdateConfig("model", []string{"openai:concurrent-model"})
+		})
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model":   "ok",
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": "<next>好</next>"}, "finish_reason": "stop"}},
+		})
+	}))
+	defer srv.Close()
+
+	var out bytes.Buffer
+	err := runSetup(a, setupOptions{
+		provider: "magpie",
+		baseURL:  srv.URL,
+		apiKey:   "magpie-key",
+		model:    "fast",
+	}, strings.NewReader(""), &out, false)
+	if err == nil || !strings.Contains(err.Error(), "concurrent edit") {
+		t.Fatalf("expected CAS conflict error on concurrent model update, got %v", err)
+	}
+
+	// Concurrent writer's model must remain intact on disk.
+	saved, err := a.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chain := engine.ModelChain(saved); len(chain) != 1 || chain[0] != "openai:concurrent-model" {
+		t.Fatalf("concurrent model edit was overwritten: got %v", chain)
+	}
+}
+
+func TestSetupInteractiveNumberedModelStaysBoundToChosenProvider(t *testing.T) {
+	t.Run("numbered_model_with_known_provider_prefix_stays_bound", func(t *testing.T) {
+		a := newTestSetupApp(t)
+		// Gateway advertises raw IDs whose prefixes match other built-in providers.
+		gw := newOpenAICompatServer(t, []string{"openai:gpt-4o-mini", "deepseek:deepseek-flash"}, "继续", http.StatusOK)
+		t.Setenv("OPENAI_API_KEY", "")
+		t.Setenv("DEEPSEEK_API_KEY", "")
+
+		// Interactive custom setup:
+		// baseURL, protocol=chat, apiKey, dual-auth=n, model choice="1:nothink, 2", install=n
+		// Note: prioritizeSetupModels sorts "mini" (score 1) and "flash" (score 1) alphabetically:
+		// 1) deepseek:deepseek-flash, 2) openai:gpt-4o-mini
+		input := strings.Join([]string{gw.server.URL, "chat", "gw-key", "n", "1:nothink, 2", "n"}, "\n") + "\n"
+		var out bytes.Buffer
+		if err := runSetup(a, setupOptions{provider: "custom"}, strings.NewReader(input), &out, true); err != nil {
+			t.Fatalf("interactive custom setup failed: %v\nout=%s", err, out.String())
+		}
+		cfg, err := a.LoadConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		chain := engine.ModelChain(cfg)
+		want := []string{"custom:deepseek:deepseek-flash:nothink", "custom:openai:gpt-4o-mini"}
+		if len(chain) != len(want) || chain[0] != want[0] || chain[1] != want[1] {
+			t.Fatalf("saved model chain = %v, want %v", chain, want)
+		}
+	})
+
+	t.Run("single_numbered_choice_stays_bound_to_provider", func(t *testing.T) {
+		a := newTestSetupApp(t)
+		gw := newOpenAICompatServer(t, []string{"openai:gpt-4o-mini"}, "继续", http.StatusOK)
+		t.Setenv("OPENAI_API_KEY", "")
+		t.Setenv("OPENAI_BASE_URL", "")
+
+		input := strings.Join([]string{gw.server.URL, "chat", "gw-key", "n", "1", "n"}, "\n") + "\n"
+		var out bytes.Buffer
+		if err := runSetup(a, setupOptions{provider: "custom"}, strings.NewReader(input), &out, true); err != nil {
+			t.Fatalf("interactive single-number setup failed: %v\nout=%s", err, out.String())
+		}
+		cfg, err := a.LoadConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		chain := engine.ModelChain(cfg)
+		if len(chain) != 1 || chain[0] != "custom:openai:gpt-4o-mini" {
+			t.Fatalf("saved model chain = %v, want [custom:openai:gpt-4o-mini]", chain)
+		}
+	})
+
+	t.Run("freeform_typed_cross_provider_prefix_still_parses_provider", func(t *testing.T) {
+		a := newTestSetupApp(t)
+		gw := newOpenAICompatServer(t, []string{"openai:gpt-4o-mini"}, "继续", http.StatusOK)
+		t.Setenv("OPENAI_API_KEY", "")
+		t.Setenv("OPENAI_BASE_URL", "")
+
+		// Interactive custom setup where user manually types "openai:gpt-4.1-mini" instead of a number.
+		input := strings.Join([]string{gw.server.URL, "chat", "gw-key", "n", "openai:gpt-4.1-mini", "n"}, "\n") + "\n"
+		var out bytes.Buffer
+		if err := runSetup(a, setupOptions{provider: "custom", noProbe: true}, strings.NewReader(input), &out, true); err != nil {
+			t.Fatalf("interactive custom free-form setup failed: %v\nout=%s", err, out.String())
+		}
+		cfg, err := a.LoadConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		chain := engine.ModelChain(cfg)
+		if len(chain) != 1 || chain[0] != "openai:gpt-4.1-mini" {
+			t.Fatalf("free-form cross-provider model = %v, want [openai:gpt-4.1-mini]", chain)
+		}
+	})
+}
+
+func TestPredictFallsBackOnHTTP200NormalEmptyOutput(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		if req.Model == "empty-primary" {
+			fmt.Fprint(w, `{"model":"empty-primary","choices":[{"finish_reason":"stop","message":{"content":"   "}}]}`)
+			return
+		}
+		fmt.Fprint(w, `{"model":"good-fallback","choices":[{"finish_reason":"stop","message":{"content":"<next>继续</next>"}}]}`)
+	}))
+	defer srv.Close()
+
+	cfg := store.Configuration{
+		"custom": json.RawMessage(`{"base_url":"` + srv.URL + `","protocol":"chat","api_key":"k"}`),
+	}
+	rec := engine.Predict(context.Background(), engine.ProbePrompt, "", []string{"custom:empty-primary", "custom:good-fallback"}, cfg, 5*time.Second, 1)
+	if rec["filter"] != nil || rec["text"] != "继续" || rec["model_id"] != "custom:good-fallback" {
+		t.Fatalf("expected fallback to custom:good-fallback, got %+v", rec)
+	}
+	if _, ok := rec["fallback_from"]; !ok {
+		t.Fatalf("expected fallback_from recorded, got %+v", rec)
 	}
 }

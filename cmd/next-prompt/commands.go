@@ -4,6 +4,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"runtime"
 	"slices"
@@ -95,14 +96,23 @@ func nativeCommand(*flag.FlagSet) invocation {
 	return invocation{max: -1, validate: store.ValidNativeCommand, run: func(a store.App, args []string) (int, error) { return 0, a.Native(args) }}
 }
 
+func checkMaxAge(age *float64) func([]string) error {
+	return func([]string) error {
+		if math.IsNaN(*age) || math.IsInf(*age, 0) || *age <= 0 {
+			return fmt.Errorf("--max-age must be a finite positive number, got %v", *age)
+		}
+		return nil
+	}
+}
+
 func suggestionCommand(f *flag.FlagSet) invocation {
 	source := f.String("source", "", "only show this source")
 	age := f.Float64("max-age", 1800, "maximum age in seconds")
 	if f.Name() == "paste" {
-		return invocation{run: func(a store.App, _ []string) (int, error) { return engine.Paste(a, *age, *source) }}
+		return invocation{validate: checkMaxAge(age), run: func(a store.App, _ []string) (int, error) { return engine.Paste(a, *age, *source) }}
 	}
 	json := f.Bool("json", false, "print a JSON object")
-	return invocation{run: func(a store.App, _ []string) (int, error) { return engine.Last(a, *age, *source, *json) }}
+	return invocation{validate: checkMaxAge(age), run: func(a store.App, _ []string) (int, error) { return engine.Last(a, *age, *source, *json) }}
 }
 
 func notifyCommand(*flag.FlagSet) invocation {

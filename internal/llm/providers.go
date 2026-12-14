@@ -54,6 +54,45 @@ type Target struct {
 	ConnectTimeout time.Duration
 }
 
+// Resolve normalizes target's provider, protocol, base URL, and credentials,
+// enforcing origin binding between saved/ambient credentials and endpoint origins.
+func Resolve(t Target) (Target, *url.URL, bool, error) {
+	return resolve(t)
+}
+
+func normalizedURLOrigin(u *url.URL) string {
+	if u == nil || u.Host == "" {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if port == "" {
+		switch scheme {
+		case "https":
+			port = "443"
+		case "http":
+			port = "80"
+		}
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	return scheme + "://" + host + ":" + port
+}
+
+func sameOriginURL(u *url.URL, ref string) bool {
+	if u == nil || ref == "" {
+		return false
+	}
+	refURL, err := url.Parse(ref)
+	if err != nil || refURL.Host == "" {
+		return false
+	}
+	oa, ob := normalizedURLOrigin(u), normalizedURLOrigin(refURL)
+	return oa != "" && oa == ob
+}
+
 func resolve(t Target) (Target, *url.URL, bool, error) {
 	model, noThink := strings.CutSuffix(t.Model, ":nothink")
 	t.Model = model
@@ -72,17 +111,12 @@ func resolve(t Target) (Target, *url.URL, bool, error) {
 	default:
 		return t, nil, false, fmt.Errorf("llm: invalid protocol %q for %s", t.Protocol, t.Provider)
 	}
-	if t.APIKey == "" {
-		t.APIKey = provider.DefaultAPIKey
-		for _, name := range provider.APIKeyEnv {
-			if key := os.Getenv(name); key != "" {
-				t.APIKey = key
-				break
-			}
+	explicitBase := t.BaseURL != ""
+	explicitKey := t.APIKey != ""
+	if !explicitBase {
+		if provider.BaseURLEnv != "" {
+			t.BaseURL = os.Getenv(provider.BaseURLEnv)
 		}
-	}
-	if t.BaseURL == "" {
-		t.BaseURL = os.Getenv(provider.BaseURLEnv)
 		if t.BaseURL == "" {
 			t.BaseURL = provider.BaseURL
 		}
@@ -93,6 +127,27 @@ func resolve(t Target) (Target, *url.URL, bool, error) {
 	base, err := url.Parse(t.BaseURL)
 	if err != nil || base.Host == "" || base.User != nil || (base.Scheme != "http" && base.Scheme != "https") {
 		return t, nil, false, fmt.Errorf("llm: invalid base URL for %s", t.Provider)
+	}
+	if t.Provider != "custom" && provider.BaseURL != "" {
+		sameAsDefault := sameOriginURL(base, provider.BaseURL)
+		if explicitKey && !explicitBase && !sameAsDefault {
+			return t, nil, false, fmt.Errorf(
+				"llm %s: refusing to send saved API key to overridden %s origin (%s); configure base_url explicitly or unset %s",
+				t.Provider, provider.BaseURLEnv, normalizedURLOrigin(base), provider.BaseURLEnv,
+			)
+		}
+		if !explicitKey {
+			t.APIKey = provider.DefaultAPIKey
+			// Never forward a built-in provider's ambient env key to a configured non-default base_url.
+			if sameAsDefault || !explicitBase {
+				for _, name := range provider.APIKeyEnv {
+					if key := os.Getenv(name); key != "" {
+						t.APIKey = key
+						break
+					}
+				}
+			}
+		}
 	}
 	base.Path = "/" + strings.Trim(base.Path, "/")
 	// Gemini and Z.AI also have native versioned base paths.

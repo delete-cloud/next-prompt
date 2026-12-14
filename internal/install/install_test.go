@@ -592,3 +592,175 @@ func TestV019WindowsDevinUninstallCleansBothAppDataAndLegacy(t *testing.T) {
 		t.Fatalf("hostHooksFor(windows, remove=true) with absent legacy returned %d devin targets, want 1", devinCount)
 	}
 }
+
+func TestM9_AGYHookPerEntryOwnershipAndUnknownShapeRefusal(t *testing.T) {
+	t.Run("preserves foreign hooks inside next-prompt, np-shadow, and hooks while removing owned entries", func(t *testing.T) {
+		a := testutil.ScratchApp(t)
+		agyHost := HostHooks(a)[3]
+		if agyHost.Source != "agy" {
+			t.Fatalf("expected agy host, got %+v", agyHost)
+		}
+		exe := filepath.Join(a.Home, "bin", "next-prompt")
+		ownedOld := FormatHookCommand("/old/next-prompt", "agy", runtime.GOOS)
+		ownedNew := FormatHookCommand(exe, "agy", runtime.GOOS)
+
+		seed := store.Record{
+			"next-prompt": store.Record{
+				"Stop": []any{
+					store.Record{"type": "command", "command": "echo user-stop-in-next-prompt"},
+					store.Record{"type": "command", "command": ownedOld, "timeout": 10},
+				},
+				"PreToolUse": []any{
+					store.Record{"type": "command", "command": "echo user-pretool"},
+				},
+			},
+			"np-shadow": store.Record{
+				"Stop": []any{
+					store.Record{"type": "command", "command": "echo user-in-np-shadow"},
+					store.Record{"type": "command", "command": "python np_shadow.py hook"},
+				},
+			},
+			"hooks": store.Record{
+				"Stop": []any{
+					store.Record{"hooks": []any{
+						store.Record{"type": "command", "command": "echo user-in-hooks"},
+						store.Record{"type": "command", "command": "python next_prompt.py hook"},
+					}},
+				},
+			},
+		}
+		rawSeed, err := json.MarshalIndent(seed, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		testutil.PutInstallFixture(t, agyHost.Path, string(rawSeed)+"\n", 0600)
+
+		if _, err := editHostHook(a, agyHost, exe, t.TempDir(), false); err != nil {
+			t.Fatalf("install failed: %v", err)
+		}
+		afterInstallBytes, err := os.ReadFile(agyHost.Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		afterInstall := string(afterInstallBytes)
+		for _, want := range []string{
+			"echo user-stop-in-next-prompt",
+			"echo user-pretool",
+			"echo user-in-np-shadow",
+			"echo user-in-hooks",
+			ownedNew,
+		} {
+			if !strings.Contains(afterInstall, want) {
+				t.Fatalf("install dropped expected entry %q:\n%s", want, afterInstall)
+			}
+		}
+		for _, forbid := range []string{ownedOld, "python np_shadow.py hook", "python next_prompt.py hook"} {
+			if strings.Contains(afterInstall, forbid) {
+				t.Fatalf("install failed to strip owned entry %q:\n%s", forbid, afterInstall)
+			}
+		}
+
+		// Idempotent re-install must not modify the file.
+		beforeSecond, err := os.Stat(agyHost.Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := editHostHook(a, agyHost, exe, t.TempDir(), false); err != nil {
+			t.Fatalf("second install failed: %v", err)
+		}
+		afterSecond, err := os.Stat(agyHost.Path)
+		if err != nil || !os.SameFile(beforeSecond, afterSecond) {
+			t.Fatalf("second install rewrote file unexpectedly: err=%v", err)
+		}
+
+		// Uninstall removes ONLY our owned hook, keeping every foreign entry and non-empty top-level keys.
+		if _, err := editHostHook(a, agyHost, exe, t.TempDir(), true); err != nil {
+			t.Fatalf("uninstall failed: %v", err)
+		}
+		afterUninstallBytes, err := os.ReadFile(agyHost.Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		afterUninstall := string(afterUninstallBytes)
+		if strings.Contains(afterUninstall, ownedNew) {
+			t.Fatalf("uninstall left owned hook behind:\n%s", afterUninstall)
+		}
+		for _, want := range []string{
+			"echo user-stop-in-next-prompt",
+			"echo user-pretool",
+			"echo user-in-np-shadow",
+			"echo user-in-hooks",
+		} {
+			if !strings.Contains(afterUninstall, want) {
+				t.Fatalf("uninstall clobbered foreign entry %q:\n%s", want, afterUninstall)
+			}
+		}
+		if HasOwnedHook(agyHost.Path) {
+			t.Fatalf("HasOwnedHook still true after uninstall:\n%s", afterUninstall)
+		}
+	})
+
+	t.Run("deletes top-level next-prompt and np-shadow keys only when empty", func(t *testing.T) {
+		a := testutil.ScratchApp(t)
+		agyHost := HostHooks(a)[3]
+		exe := filepath.Join(a.Home, "bin", "next-prompt")
+		seed := `{"keep":1,"np-shadow":{"Stop":[{"type":"command","command":"python np_shadow.py hook"}]}}` + "\n"
+		testutil.PutInstallFixture(t, agyHost.Path, seed, 0600)
+
+		if _, err := editHostHook(a, agyHost, exe, t.TempDir(), false); err != nil {
+			t.Fatalf("install failed: %v", err)
+		}
+		cfg, err := decodeInstallConfig(agyHost.Path, testutil.MustReadRuntimeFile(t, agyHost.Path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, exists := cfg["np-shadow"]; exists {
+			t.Fatalf("empty np-shadow was not deleted on install: %v", cfg)
+		}
+		if _, exists := cfg["next-prompt"]; !exists {
+			t.Fatalf("next-prompt missing after install: %v", cfg)
+		}
+
+		if _, err := editHostHook(a, agyHost, exe, t.TempDir(), true); err != nil {
+			t.Fatalf("uninstall failed: %v", err)
+		}
+		cfg, err = decodeInstallConfig(agyHost.Path, testutil.MustReadRuntimeFile(t, agyHost.Path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, exists := cfg["next-prompt"]; exists {
+			t.Fatalf("empty next-prompt was not deleted on uninstall: %v", cfg)
+		}
+		if fmt.Sprint(cfg["keep"]) != "1" {
+			t.Fatalf("unrelated key lost: %v", cfg)
+		}
+	})
+
+	t.Run("refuses unexpected non-list/non-map shapes without overwriting file", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			body   string
+			remove bool
+		}{
+			{"next-prompt string on install", `{"next-prompt":"unexpected"}` + "\n", false},
+			{"next-prompt number on uninstall", `{"next-prompt":42}` + "\n", true},
+			{"np-shadow bool on install", `{"np-shadow":true}` + "\n", false},
+			{"next-prompt.Stop string on install", `{"next-prompt":{"Stop":"bad"}}` + "\n", false},
+			{"np-shadow.Stop number on uninstall", `{"np-shadow":{"Stop":99}}` + "\n", true},
+			{"next-prompt foreign array on install", `{"next-prompt":[{"command":"echo foreign"}]}` + "\n", false},
+			{"next-prompt primitive array on uninstall", `{"next-prompt":["opaque"]}` + "\n", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				a := testutil.ScratchApp(t)
+				agyHost := HostHooks(a)[3]
+				testutil.PutInstallFixture(t, agyHost.Path, tc.body, 0600)
+				if _, err := editHostHook(a, agyHost, "/bin/next-prompt", t.TempDir(), tc.remove); err == nil {
+					t.Fatalf("expected error for unknown shape %s, got nil", tc.name)
+				}
+				if got := string(testutil.MustReadRuntimeFile(t, agyHost.Path)); got != tc.body {
+					t.Fatalf("file was modified despite unknown-shape refusal: got %q, want %q", got, tc.body)
+				}
+			})
+		}
+	})
+}

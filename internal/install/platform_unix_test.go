@@ -395,6 +395,151 @@ func TestLodyLinkRechecksAndRewriteKeepsOriginal(t *testing.T) {
 	}
 }
 
+func TestH6_UnixLodyFailClosedProtectsOriginal(t *testing.T) {
+	t.Run("WrapLody refuses to overwrite existing backup when target is not a launcher", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "agent")
+		original := OriginalACPPath(path)
+		testutil.PutInstallFixture(t, path, "#!/bin/sh\necho current\n", 0755)
+		testutil.PutInstallFixture(t, original, "#!/bin/sh\necho true-original\n", 0755)
+
+		entry := LodyEntry{Source: "agent", Version: "1", Path: path}
+		if _, err := WrapLody("/fixture/next-prompt", entry); err == nil {
+			t.Fatal("WrapLody succeeded despite pre-existing .next-prompt-orig while target is not a managed launcher")
+		}
+		if got := string(testutil.MustReadRuntimeFile(t, original)); got != "#!/bin/sh\necho true-original\n" {
+			t.Fatalf("WrapLody overwrote existing backup: got %q", got)
+		}
+		if got := string(testutil.MustReadRuntimeFile(t, path)); got != "#!/bin/sh\necho current\n" {
+			t.Fatalf("WrapLody modified target on conflict: got %q", got)
+		}
+	})
+
+	t.Run("WrapLody refuses empty or non-executable binary", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			body string
+			mode os.FileMode
+		}{
+			{"empty", "", 0755},
+			{"non-executable", "#!/bin/sh\necho hi\n", 0644},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				path := filepath.Join(dir, "agent")
+				original := OriginalACPPath(path)
+				testutil.PutInstallFixture(t, path, tc.body, tc.mode)
+				if _, err := WrapLody("/fixture/next-prompt", LodyEntry{Source: "agent", Path: path}); err == nil {
+					t.Fatalf("WrapLody accepted %s binary", tc.name)
+				}
+				if platform.Exists(original) {
+					t.Fatalf("WrapLody created backup for %s binary", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("restoreLody fails closed and preserves backup when current entry is anomalous", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			setup func(t *testing.T, dir, path string)
+		}{
+			{
+				name: "empty file",
+				setup: func(t *testing.T, _, path string) {
+					testutil.PutInstallFixture(t, path, "", 0755)
+				},
+			},
+			{
+				name: "non-executable file",
+				setup: func(t *testing.T, _, path string) {
+					testutil.PutInstallFixture(t, path, "plain text", 0644)
+				},
+			},
+			{
+				name: "symlink",
+				setup: func(t *testing.T, dir, path string) {
+					target := filepath.Join(dir, "other")
+					testutil.PutInstallFixture(t, target, "#!/bin/sh\necho other\n", 0755)
+					if err := os.Symlink(target, path); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+			{
+				name: "unreadable file",
+				setup: func(t *testing.T, _, path string) {
+					if os.Geteuid() == 0 {
+						t.Skip("chmod 0000 requires non-root")
+					}
+					testutil.PutInstallFixture(t, path, "#!/bin/sh\necho secret\n", 0755)
+					if err := os.Chmod(path, 0000); err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = os.Chmod(path, 0755) })
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				path := filepath.Join(dir, "agent")
+				original := OriginalACPPath(path)
+				testutil.PutInstallFixture(t, original, "#!/bin/sh\necho true-original\n", 0755)
+				tc.setup(t, dir, path)
+
+				if _, err := restoreLody(path); err == nil {
+					t.Fatalf("restoreLody succeeded for anomalous entry (%s)", tc.name)
+				}
+				if got := string(testutil.MustReadRuntimeFile(t, original)); got != "#!/bin/sh\necho true-original\n" {
+					t.Fatalf("restoreLody deleted or damaged backup on %s: got %q", tc.name, got)
+				}
+			})
+		}
+	})
+
+	t.Run("restoreLody removes stale backup when current entry is a verified valid executable replacement", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "agent")
+		original := OriginalACPPath(path)
+		testutil.PutInstallFixture(t, path, "#!/bin/sh\necho repaired-v2\n", 0755)
+		testutil.PutInstallFixture(t, original, "#!/bin/sh\necho old-v1\n", 0755)
+
+		if change, err := restoreLody(path); err != nil || change != "stale original removed" {
+			t.Fatalf("restoreLody on valid replacement = (%q, %v), want stale original removed", change, err)
+		}
+		if platform.Exists(original) {
+			t.Fatal("stale backup was not removed after verifying valid replacement")
+		}
+		if got := string(testutil.MustReadRuntimeFile(t, path)); got != "#!/bin/sh\necho repaired-v2\n" {
+			t.Fatalf("restoreLody altered repaired binary: %q", got)
+		}
+	})
+
+	t.Run("WrapLody and restoreLody protect JS entrypoint backups", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "cli.js")
+		original := OriginalACPPath(path)
+		testutil.PutInstallFixture(t, path, "console.log('current');\n", 0644)
+		testutil.PutInstallFixture(t, original, "console.log('orig');\n", 0644)
+
+		if _, err := WrapLody("/fixture/next-prompt", LodyEntry{Source: "pi", Path: path}); err == nil {
+			t.Fatal("WrapLody overwrote existing JS backup when target is not a launcher")
+		}
+		if got := string(testutil.MustReadRuntimeFile(t, original)); got != "console.log('orig');\n" {
+			t.Fatalf("JS backup altered: %q", got)
+		}
+
+		// Empty JS file must fail closed on restoreLody and preserve backup.
+		testutil.PutInstallFixture(t, path, "", 0644)
+		if _, err := restoreLody(path); err == nil {
+			t.Fatal("restoreLody succeeded on empty JS entrypoint")
+		}
+		if got := string(testutil.MustReadRuntimeFile(t, original)); got != "console.log('orig');\n" {
+			t.Fatalf("JS backup lost on empty entrypoint: %q", got)
+		}
+	})
+}
+
 func TestNpT3ScriptFixes(t *testing.T) {
 	scriptSrc := filepath.Join("..", "..", "bin", "np-t3")
 	if _, err := os.Stat(scriptSrc); err != nil {

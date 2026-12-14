@@ -484,3 +484,184 @@ func TestLogRotationPreservesHardLinkTarget(t *testing.T) {
 		t.Fatalf("worker.log hard-link target was modified: len=%d, want %d", len(gotWork), len(payload))
 	}
 }
+
+func TestDataFilesAndToggleRejectSymlinks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires elevated privileges on standard Windows accounts")
+	}
+	a := App{Home: t.TempDir(), Data: t.TempDir()}
+	outsideDir := t.TempDir()
+	now := Timestamp(time.Now())
+	oldTS := now - 120*86400
+
+	eventsVictim := filepath.Join(outsideDir, "events-victim.jsonl")
+	eventsPayload := []byte(fmt.Sprintf("{\"v\":1,\"kind\":\"prompt\",\"sid\":\"s1\",\"ts\":%.3f,\"prompt\":\"keep\"}\n{\"broken", oldTS))
+	if err := os.WriteFile(eventsVictim, eventsPayload, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(eventsVictim, a.Path("events.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+
+	evalVictim := filepath.Join(outsideDir, "eval-victim.jsonl")
+	evalPayload := []byte(fmt.Sprintf("{\"v\":1,\"kind\":\"judge\",\"stop_id\":\"st1\",\"ts\":%.3f}\n{\"broken", oldTS))
+	if err := os.WriteFile(evalVictim, evalPayload, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(evalVictim, a.Path("eval.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+
+	disabledVictim := filepath.Join(outsideDir, "disabled-victim.txt")
+	notifyVictim := filepath.Join(outsideDir, "notify-victim.txt")
+	togglePayload := []byte("DO-NOT-TRUNCATE-ME\n")
+	for _, p := range []string{disabledVictim, notifyVictim} {
+		if err := os.WriteFile(p, togglePayload, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(disabledVictim, a.Path("disabled")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(notifyVictim, a.Path("notify")); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := a.Append(Record{"v": 1, "kind": "prompt", "sid": "s2", "ts": now, "prompt": "new"}); err == nil {
+		t.Fatal("Append unexpectedly succeeded on symlinked events.jsonl")
+	}
+	if err := a.Prune(30, false); err == nil {
+		t.Fatal("Prune unexpectedly succeeded on symlinked events.jsonl")
+	}
+	if err := a.AppendEval(Record{"v": 1, "kind": "judge", "stop_id": "st2", "ts": now}); err == nil {
+		t.Fatal("AppendEval unexpectedly succeeded on symlinked eval.jsonl")
+	}
+	if err := a.Toggle("disabled", true); err == nil {
+		t.Fatal("Toggle(disabled, true) unexpectedly succeeded on symlink")
+	}
+	if err := a.Toggle("notify", true); err == nil {
+		t.Fatal("Toggle(notify, true) unexpectedly succeeded on symlink")
+	}
+
+	for _, tc := range []struct {
+		name string
+		path string
+		want []byte
+	}{
+		{"events.jsonl", eventsVictim, eventsPayload},
+		{"eval.jsonl", evalVictim, evalPayload},
+		{"disabled", disabledVictim, togglePayload},
+		{"notify", notifyVictim, togglePayload},
+	} {
+		got, err := os.ReadFile(tc.path)
+		if err != nil {
+			t.Fatalf("read %s victim: %v", tc.name, err)
+		}
+		if !bytes.Equal(got, tc.want) {
+			t.Fatalf("%s symlink victim was modified: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestDataFilesAndToggleRejectHardLinksAndAllowNormalFiles(t *testing.T) {
+	a := App{Home: t.TempDir(), Data: t.TempDir()}
+	now := Timestamp(time.Now())
+	oldTS := now - 120*86400
+
+	eventsVictim := filepath.Join(a.Data, "events-hardlink-victim.jsonl")
+	eventsPayload := []byte(fmt.Sprintf("{\"v\":1,\"kind\":\"prompt\",\"sid\":\"old\",\"ts\":%.3f,\"prompt\":\"keep\"}\n", oldTS))
+	if err := os.WriteFile(eventsVictim, eventsPayload, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(eventsVictim, a.Path("events.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+
+	evalVictim := filepath.Join(a.Data, "eval-hardlink-victim.jsonl")
+	evalPayload := []byte(fmt.Sprintf("{\"v\":1,\"kind\":\"judge\",\"stop_id\":\"st1\",\"ts\":%.3f}\n{\"broken", oldTS))
+	if err := os.WriteFile(evalVictim, evalPayload, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(evalVictim, a.Path("eval.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+
+	disabledVictim := filepath.Join(a.Data, "disabled-hardlink-victim.txt")
+	notifyVictim := filepath.Join(a.Data, "notify-hardlink-victim.txt")
+	togglePayload := []byte("DO-NOT-CLOBBER-HARDLINK\n")
+	for _, p := range []string{disabledVictim, notifyVictim} {
+		if err := os.WriteFile(p, togglePayload, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Link(disabledVictim, a.Path("disabled")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(notifyVictim, a.Path("notify")); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := a.Append(Record{"v": 1, "kind": "prompt", "sid": "s2", "ts": now, "prompt": "new"}); err == nil {
+		t.Fatal("Append unexpectedly succeeded on hard-linked events.jsonl")
+	}
+	if err := a.Prune(30, false); err == nil {
+		t.Fatal("Prune unexpectedly succeeded on hard-linked events.jsonl")
+	}
+	if err := a.AppendEval(Record{"v": 1, "kind": "judge", "stop_id": "st2", "ts": now}); err == nil {
+		t.Fatal("AppendEval unexpectedly succeeded on hard-linked eval.jsonl")
+	}
+	if err := a.Toggle("disabled", true); err == nil {
+		t.Fatal("Toggle(disabled, true) unexpectedly succeeded on hard-linked file")
+	}
+	if err := a.Toggle("notify", true); err == nil {
+		t.Fatal("Toggle(notify, true) unexpectedly succeeded on hard-linked file")
+	}
+
+	// Direct WriteEvents on a hard-linked *os.File must also refuse before repairTrailingLine/write.
+	rawHardLink, err := os.OpenFile(a.Path("events.jsonl"), os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeErr := WriteEvents(rawHardLink, Record{"v": 1, "kind": "prompt", "sid": "direct", "ts": now})
+	_ = rawHardLink.Close()
+	if writeErr == nil {
+		t.Fatal("WriteEvents unexpectedly succeeded on hard-linked *os.File")
+	}
+
+	for _, tc := range []struct {
+		name string
+		path string
+		want []byte
+	}{
+		{"events.jsonl", eventsVictim, eventsPayload},
+		{"eval.jsonl", evalVictim, evalPayload},
+		{"disabled", disabledVictim, togglePayload},
+		{"notify", notifyVictim, togglePayload},
+	} {
+		got, err := os.ReadFile(tc.path)
+		if err != nil {
+			t.Fatalf("read %s victim: %v", tc.name, err)
+		}
+		if !bytes.Equal(got, tc.want) {
+			t.Fatalf("%s hard-link victim was modified: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	// Normal first-time creation, idempotent toggle, and removal must keep working.
+	fresh := App{Home: t.TempDir(), Data: t.TempDir()}
+	if err := fresh.Toggle("disabled", true); err != nil {
+		t.Fatalf("first Toggle(disabled, true): %v", err)
+	}
+	if !fresh.Paused() {
+		t.Fatal("expected Paused() after Toggle(disabled, true)")
+	}
+	if err := fresh.Toggle("disabled", true); err != nil {
+		t.Fatalf("second Toggle(disabled, true): %v", err)
+	}
+	if err := fresh.Toggle("disabled", false); err != nil {
+		t.Fatalf("Toggle(disabled, false): %v", err)
+	}
+	if fresh.Paused() {
+		t.Fatal("expected !Paused() after Toggle(disabled, false)")
+	}
+}

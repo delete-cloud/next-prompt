@@ -55,6 +55,59 @@ func regularEntry(path string) (os.FileInfo, error) {
 	return info, nil
 }
 
+func isTextLodyLauncher(path string) (bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, 400))
+	if err != nil {
+		return false, err
+	}
+	return bytes.Contains(data, []byte(lodyLauncherMark)), nil
+}
+
+// verifyValidLodyReplacement positively verifies that path is a non-empty, regular,
+// readable, non-launcher executable (or Node entrypoint / Windows PE binary).
+func verifyValidLodyReplacement(path string) error {
+	info, err := regularEntry(path)
+	if err != nil {
+		return err
+	}
+	if info.Size() == 0 {
+		return fmt.Errorf("%s is empty", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	header, err := io.ReadAll(io.LimitReader(f, 400))
+	if err != nil {
+		return err
+	}
+	if len(header) == 0 {
+		return fmt.Errorf("%s is empty", path)
+	}
+	if bytes.Contains(header, []byte(lodyLauncherMark)) {
+		return fmt.Errorf("%s still contains launcher marker", path)
+	}
+	if NativeLodyPath(path) {
+		if len(header) < 2 || header[0] != 'M' || header[1] != 'Z' {
+			return fmt.Errorf("%s is not a valid Windows PE executable (missing MZ header)", path)
+		}
+		return nil
+	}
+	if lodyJS(path) {
+		return nil
+	}
+	if !platform.IsExecutableFile(path) {
+		return fmt.Errorf("%s is not an executable file", path)
+	}
+	return nil
+}
+
 func lodyMarker(path, marker string) bool {
 	if NativeLodyPath(path) {
 		if spec, err := ReadLodyLauncherSpec(path); err == nil && spec != nil {
@@ -352,10 +405,20 @@ func WrapLody(exe string, entry LodyEntry) (string, error) {
 	if lodyJS(path) {
 		mode = source.Mode().Perm()
 	}
-	if IsLodyWrapped(path) {
-		backup, err := regularEntry(original)
-		if err != nil {
+	wrapped, err := isTextLodyLauncher(path)
+	if err != nil {
+		return "", fmt.Errorf("inspect %s: %w", path, err)
+	}
+	if wrapped {
+		origInfo, origErr := os.Lstat(original)
+		if errors.Is(origErr, os.ErrNotExist) {
 			return "launcher without its original, left alone", nil
+		}
+		if origErr != nil {
+			return "", origErr
+		}
+		if !origInfo.Mode().IsRegular() {
+			return "", fmt.Errorf("conflict: backup %s is not a regular file", original)
 		}
 		current, err := os.ReadFile(path)
 		if err != nil || bytes.Equal(current, launcher) {
@@ -371,10 +434,25 @@ func WrapLody(exe string, entry LodyEntry) (string, error) {
 			return "", err
 		}
 		checkBackup, err := regularEntry(original)
-		if err != nil || !os.SameFile(backup, checkBackup) {
+		if err != nil || !os.SameFile(origInfo, checkBackup) {
 			return "", err
 		}
 		return "launcher updated", platform.ReplaceFile(staged, path)
+	}
+
+	origInfo, origErr := os.Lstat(original)
+	alreadyLinked := false
+	if origErr == nil {
+		if origInfo.Mode().IsRegular() && os.SameFile(source, origInfo) {
+			alreadyLinked = true
+		} else {
+			return "", fmt.Errorf("conflict: backup %s already exists while %s is not a managed launcher; inspect and resolve before wrapping", original, path)
+		}
+	} else if !errors.Is(origErr, os.ErrNotExist) {
+		return "", origErr
+	}
+	if err := verifyValidLodyReplacement(path); err != nil {
+		return "", fmt.Errorf("refusing to wrap anomalous entry %s: %w", path, err)
 	}
 
 	staged, err := platform.StagedFile(path, launcher, mode)
@@ -382,20 +460,40 @@ func WrapLody(exe string, entry LodyEntry) (string, error) {
 		return "", err
 	}
 	defer os.Remove(staged)
-	link := staged + ".original"
-	defer os.Remove(link)
-	linked, err := stageLodyOriginal(path, link, source)
-	if err != nil || !linked {
-		return "", err
+	createdOriginal := false
+	if !alreadyLinked {
+		link := staged + ".original"
+		defer os.Remove(link)
+		linked, err := stageLodyOriginal(path, link, source)
+		if err != nil || !linked {
+			return "", err
+		}
+		current, err := regularEntry(path)
+		if err != nil || !os.SameFile(source, current) {
+			return "", err
+		}
+		if err := os.Link(link, original); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				return "", fmt.Errorf("conflict: backup %s already exists while %s is not a managed launcher; inspect and resolve before wrapping", original, path)
+			}
+			return "", err
+		}
+		createdOriginal = true
 	}
 	current, err := regularEntry(path)
 	if err != nil || !os.SameFile(source, current) {
+		if createdOriginal {
+			return "", errors.Join(err, os.Remove(original))
+		}
 		return "", err
 	}
-	if err := platform.ReplaceFile(link, original); err != nil {
+	if err := platform.ReplaceFile(staged, path); err != nil {
+		if createdOriginal {
+			return "", errors.Join(err, os.Remove(original))
+		}
 		return "", err
 	}
-	return "launcher installed", platform.ReplaceFile(staged, path)
+	return "launcher installed", nil
 }
 
 func stageLodyOriginal(path, link string, source os.FileInfo) (bool, error) {
@@ -413,6 +511,7 @@ func stageLodyOriginal(path, link string, source os.FileInfo) (bool, error) {
 }
 
 func restoreLody(path string) (string, error) {
+	original := OriginalACPPath(path)
 	if NativeLodyPath(path) {
 		spec, err := ReadLodyLauncherSpec(path)
 		if err != nil {
@@ -421,16 +520,70 @@ func restoreLody(path string) (string, error) {
 		if spec != nil {
 			return restoreNativeLody(path, *spec)
 		}
+		origInfo, origErr := os.Lstat(original)
+		if errors.Is(origErr, os.ErrNotExist) {
+			wrapped, werr := isTextLodyLauncher(path)
+			if werr != nil {
+				if errors.Is(werr, os.ErrNotExist) {
+					return "", nil
+				}
+				return "", werr
+			}
+			if wrapped {
+				return "launcher without its original, left alone", nil
+			}
+			return "", nil
+		}
+		if origErr != nil {
+			return "", origErr
+		}
+		if !origInfo.Mode().IsRegular() {
+			return "", fmt.Errorf("conflict: backup %s is not a regular file; refusing to modify", original)
+		}
+		if _, err := regularEntry(path); err != nil {
+			return "", fmt.Errorf("conflict: cannot verify %s while backup %s exists and launcher metadata %s is missing: %w", path, original, path+LodyLauncherSuffix, err)
+		}
+		wrapped, werr := isTextLodyLauncher(path)
+		if werr != nil {
+			return "", fmt.Errorf("conflict: cannot verify %s while backup %s exists and launcher metadata %s is missing: %w", path, original, path+LodyLauncherSuffix, werr)
+		}
+		if wrapped {
+			return "original restored", platform.ReplaceFile(original, path)
+		}
+		return "", fmt.Errorf("conflict: backup %s exists for %s but launcher metadata %s is missing; inspect and resolve manually (preserving backup)", original, path, path+LodyLauncherSuffix)
 	}
-	original := OriginalACPPath(path)
-	if _, err := regularEntry(original); err != nil {
-		if IsLodyWrapped(path) {
+	origInfo, origErr := os.Lstat(original)
+	if errors.Is(origErr, os.ErrNotExist) {
+		wrapped, werr := isTextLodyLauncher(path)
+		if werr != nil {
+			if errors.Is(werr, os.ErrNotExist) {
+				return "", nil
+			}
+			return "", werr
+		}
+		if wrapped {
 			return "launcher without its original, left alone", nil
 		}
 		return "", nil
 	}
-	if IsLodyWrapped(path) {
+	if origErr != nil {
+		return "", origErr
+	}
+	if !origInfo.Mode().IsRegular() {
+		return "", fmt.Errorf("conflict: backup %s is not a regular file; refusing to modify", original)
+	}
+	if _, err := regularEntry(path); err != nil {
+		return "", fmt.Errorf("conflict: cannot verify %s while backup %s exists (preserving backup): %w", path, original, err)
+	}
+	wrapped, err := isTextLodyLauncher(path)
+	if err != nil {
+		return "", fmt.Errorf("conflict: cannot verify %s while backup %s exists (preserving backup): %w", path, original, err)
+	}
+	if wrapped {
 		return "original restored", platform.ReplaceFile(original, path)
+	}
+	if err := verifyValidLodyReplacement(path); err != nil {
+		return "", fmt.Errorf("conflict: %s is not a managed launcher and is not a valid replacement executable (preserving backup %s): %w", path, original, err)
 	}
 	return "stale original removed", os.Remove(original)
 }

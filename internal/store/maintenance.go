@@ -178,6 +178,9 @@ func (a App) Prune(days float64, dryRun bool) error {
 	if err != nil {
 		return fmt.Errorf("backup before prune failed: %w", err)
 	}
+	if err := platform.SingleLinkRegularFile(f); err != nil {
+		return err
+	}
 	rewrite := func() (int, error) {
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
 			return 0, err

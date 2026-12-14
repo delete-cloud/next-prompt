@@ -20,6 +20,9 @@ import (
 
 const runtimeManifestName = ".manifest.json"
 
+// Test hook invoked right before writeRuntimeFile replaces a runtime asset.
+var beforeRuntimeFileWrite func(name, target string)
+
 type runtimeManifest struct {
 	Files map[string]string `json:"files"`
 }
@@ -169,44 +172,61 @@ func materializeRuntimeLocked(a store.App, exe string) error {
 	return materializeRuntimeFor(a, exe, runtime.GOOS)
 }
 
+type runtimeAssetState struct {
+	existed bool
+	sha256  string
+	info    os.FileInfo
+}
+
 type runtimeAsset struct {
-	name string
-	data []byte
-	mode os.FileMode
+	name  string
+	data  []byte
+	mode  os.FileMode
+	state runtimeAssetState
 }
 
 func readRuntimeManifest(a store.App) (*runtimeManifest, error) {
+	manifest, _, err := readRuntimeManifestWithState(a)
+	return manifest, err
+}
+
+func readRuntimeManifestWithState(a store.App) (*runtimeManifest, runtimeAssetState, error) {
 	root := a.Path("runtime")
 	info, err := os.Lstat(root)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+		return nil, runtimeAssetState{}, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, runtimeAssetState{}, err
 	}
 	if !info.IsDir() {
-		return nil, fmt.Errorf("runtime asset directory %s is not a directory", root)
+		return nil, runtimeAssetState{}, fmt.Errorf("runtime asset directory %s is not a directory", root)
 	}
 	manifestPath := filepath.Join(root, runtimeManifestName)
 	manifestInfo, err := os.Lstat(manifestPath)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+		return nil, runtimeAssetState{}, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, runtimeAssetState{}, err
 	}
 	if !manifestInfo.Mode().IsRegular() {
-		return nil, fmt.Errorf("runtime manifest %s is not a regular file", manifestPath)
+		return nil, runtimeAssetState{}, fmt.Errorf("runtime manifest %s is not a regular file", manifestPath)
 	}
 	raw, err := os.ReadFile(manifestPath)
 	if err != nil {
-		return nil, err
+		return nil, runtimeAssetState{}, err
 	}
 	var manifest runtimeManifest
 	if err := json.Unmarshal(raw, &manifest); err != nil {
-		return nil, fmt.Errorf("runtime manifest %s: %w", manifestPath, err)
+		return nil, runtimeAssetState{}, fmt.Errorf("runtime manifest %s: %w", manifestPath, err)
 	}
-	return &manifest, nil
+	state := runtimeAssetState{
+		existed: true,
+		sha256:  store.SHA256Hex(raw),
+		info:    manifestInfo,
+	}
+	return &manifest, state, nil
 }
 
 // verifyRuntimeAncestors walks each directory component of relative under a.data, ensuring none
@@ -244,43 +264,49 @@ func verifyRuntimeAncestors(a store.App, relative string, create bool, dirs map[
 	return true, nil
 }
 
-func checkRuntimeAssetWritable(a store.App, name string, data []byte, existing *runtimeManifest) error {
+func checkRuntimeAssetWritable(a store.App, name string, data []byte, existing *runtimeManifest) (runtimeAssetState, error) {
 	relative := "runtime/" + name
 	ancestorsExist, err := verifyRuntimeAncestors(a, relative, false, nil)
 	if err != nil || !ancestorsExist {
-		return err
+		return runtimeAssetState{}, err
 	}
 	target := a.Path(filepath.FromSlash(relative))
 	info, err := os.Lstat(target)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return runtimeAssetState{}, nil
 	}
 	if err != nil {
-		return err
+		return runtimeAssetState{}, err
 	}
 	if !info.Mode().IsRegular() {
-		return fmt.Errorf("runtime asset %s is not a regular file", target)
+		return runtimeAssetState{}, fmt.Errorf("runtime asset %s is not a regular file", target)
 	}
 	current, err := os.ReadFile(target)
 	if err != nil {
-		return err
+		return runtimeAssetState{}, err
+	}
+	currentHash := store.SHA256Hex(current)
+	state := runtimeAssetState{
+		existed: true,
+		sha256:  currentHash,
+		info:    info,
 	}
 	if bytes.Equal(current, data) {
-		return nil
+		return state, nil
 	}
 	if existing != nil {
-		if expectedHash, ok := existing.Files[name]; ok && store.SHA256Hex(current) == expectedHash {
-			return nil
+		if expectedHash, ok := existing.Files[name]; ok && currentHash == expectedHash {
+			return state, nil
 		}
 	}
-	return fmt.Errorf("runtime asset %s was modified locally or is unmanaged; move or remove it before reinstalling", target)
+	return runtimeAssetState{}, fmt.Errorf("runtime asset %s was modified locally or is unmanaged; move or remove it before reinstalling", target)
 }
 
 func materializeRuntimeFor(a store.App, exe, goos string) error {
 	if err := os.MkdirAll(a.Data, 0700); err != nil {
 		return err
 	}
-	existing, err := readRuntimeManifest(a)
+	existing, manifestState, err := readRuntimeManifestWithState(a)
 	if err != nil {
 		return err
 	}
@@ -328,14 +354,19 @@ func materializeRuntimeFor(a store.App, exe, goos string) error {
 			add(alias.name, unixCompatAliasScript(alias.comment, alias.target), 0755)
 		}
 	}
-	for _, asset := range planned {
-		if err := checkRuntimeAssetWritable(a, asset.name, asset.data, existing); err != nil {
+	for i := range planned {
+		state, err := checkRuntimeAssetWritable(a, planned[i].name, planned[i].data, existing)
+		if err != nil {
 			return err
 		}
+		planned[i].state = state
 	}
 	manifest := runtimeManifest{Files: make(map[string]string, len(planned))}
 	for _, asset := range planned {
-		if err := writeRuntimeFile(a, asset.name, asset.data, asset.mode); err != nil {
+		if beforeRuntimeFileWrite != nil {
+			beforeRuntimeFileWrite(asset.name, a.Path(filepath.FromSlash("runtime/"+asset.name)))
+		}
+		if err := writeRuntimeFile(a, asset.name, asset.data, asset.mode, asset.state); err != nil {
 			return err
 		}
 		manifest.Files[asset.name] = store.SHA256Hex(asset.data)
@@ -344,7 +375,10 @@ func materializeRuntimeFor(a store.App, exe, goos string) error {
 	if err != nil {
 		return err
 	}
-	return writeRuntimeFile(a, runtimeManifestName, append(encoded, '\n'), 0600)
+	if beforeRuntimeFileWrite != nil {
+		beforeRuntimeFileWrite(runtimeManifestName, a.Path(filepath.FromSlash("runtime/"+runtimeManifestName)))
+	}
+	return writeRuntimeFile(a, runtimeManifestName, append(encoded, '\n'), 0600, manifestState)
 }
 
 // removeRuntimeLocked removes only files recorded in runtime/.manifest.json whose current SHA-256
@@ -425,33 +459,79 @@ func removeRuntimeLocked(a store.App) (bool, error) {
 	return removed, nil
 }
 
-func writeRuntimeFile(a store.App, name string, data []byte, mode os.FileMode) error {
+func verifyRuntimeFileState(target string, expected runtimeAssetState) (os.FileInfo, []byte, error) {
+	info, err := os.Lstat(target)
+	if !expected.existed {
+		if err == nil {
+			return nil, nil, fmt.Errorf("runtime asset %s appeared concurrently; move or remove it before reinstalling", target)
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, nil, err
+		}
+		return nil, nil, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil, fmt.Errorf("runtime asset %s disappeared concurrently; rerun install", target)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("runtime asset %s is not a regular file", target)
+	}
+	if expected.info != nil && !os.SameFile(expected.info, info) {
+		return nil, nil, fmt.Errorf("runtime asset %s changed concurrently; rerun install", target)
+	}
+	current, err := os.ReadFile(target)
+	if err != nil {
+		return nil, nil, err
+	}
+	if store.SHA256Hex(current) != expected.sha256 {
+		return nil, nil, fmt.Errorf("runtime asset %s changed concurrently; rerun install", target)
+	}
+	return info, current, nil
+}
+
+func writeRuntimeFile(a store.App, name string, data []byte, mode os.FileMode, expected runtimeAssetState) error {
 	relative := "runtime/" + name
 	if _, err := verifyRuntimeAncestors(a, relative, true, nil); err != nil {
 		return err
 	}
 	target := a.Path(filepath.FromSlash(relative))
-	info, err := os.Lstat(target)
-	if err == nil {
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("runtime asset %s is not a regular file", target)
-		}
+	info, current, err := verifyRuntimeFileState(target, expected)
+	if err != nil {
+		return err
+	}
+	if expected.existed {
 		sameMode := info.Mode() == mode
 		if runtime.GOOS == "windows" {
 			// Windows exposes the writable attribute, rather than Unix permission bits.
 			sameMode = info.Mode().Perm()&0200 == mode&0200
 		}
-		if sameMode {
-			current, err := os.ReadFile(target)
-			if err != nil {
-				return err
-			}
-			if bytes.Equal(current, data) {
-				return nil
-			}
+		if sameMode && bytes.Equal(current, data) {
+			return nil
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	}
+	staged, err := platform.StagedFile(target, data, mode)
+	if err != nil {
 		return err
 	}
-	return platform.AtomicFile(target, data, mode)
+	defer os.Remove(staged)
+	if !expected.existed {
+		// Atomic link fails if a file appeared concurrently, so an unexpected file is never replaced.
+		if err := os.Link(staged, target); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				return fmt.Errorf("runtime asset %s appeared concurrently; move or remove it before reinstalling", target)
+			}
+			return err
+		}
+		return nil
+	}
+	if _, err := verifyRuntimeAncestors(a, relative, false, nil); err != nil {
+		return err
+	}
+	if _, _, err := verifyRuntimeFileState(target, expected); err != nil {
+		return err
+	}
+	return platform.ReplaceFile(staged, target)
 }

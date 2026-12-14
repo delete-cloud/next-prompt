@@ -132,53 +132,77 @@ func trimOpenLogFile(f *os.File, maxBytes, keepBytes int64) {
 	_ = f.Truncate(int64(n))
 }
 
+// openRegularLocked opens path without following symlinks, acquires lock, and re-verifies
+// single-link regular-file identity under lock to guard against TOCTOU symlink swaps or hard links.
+func openRegularLocked(path string, flags, lock int) (*os.File, error) {
+	if flags&os.O_APPEND != 0 {
+		return nil, errors.New("openLog: O_APPEND is incompatible with tail repair and Windows file locking")
+	}
+	if flags&os.O_TRUNC != 0 {
+		return nil, errors.New("openLog: O_TRUNC is forbidden before regular-file verification")
+	}
+	for attempt := 0; attempt < 3; attempt++ {
+		linfo, lerr := os.Lstat(path)
+		if lerr == nil {
+			if !linfo.Mode().IsRegular() {
+				return nil, fmt.Errorf("log path %s is not a regular file", path)
+			}
+		} else if !errors.Is(lerr, os.ErrNotExist) {
+			return nil, lerr
+		} else if flags&os.O_CREATE == 0 {
+			return nil, lerr
+		}
+
+		openFlags := flags
+		if errors.Is(lerr, os.ErrNotExist) && flags&os.O_CREATE != 0 {
+			// Use O_EXCL on first-time creation so a racing dangling symlink cannot create a foreign target.
+			openFlags |= os.O_EXCL
+		}
+		f, err := os.OpenFile(path, openFlags, 0600)
+		if err != nil {
+			if openFlags&os.O_EXCL != 0 && (errors.Is(err, os.ErrExist) || os.IsExist(err)) && attempt < 2 {
+				continue
+			}
+			return nil, err
+		}
+		finfo, err := f.Stat()
+		if err != nil || !finfo.Mode().IsRegular() || (lerr == nil && !os.SameFile(linfo, finfo)) {
+			_ = f.Close()
+			if err != nil {
+				return nil, err
+			}
+			return nil, fmt.Errorf("log path %s is not a regular file", path)
+		}
+		if err := platform.Flock(f, lock); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+		// Re-verify path and link count under lock so a concurrent symlink swap or hard link cannot target an unrelated file.
+		linfo2, lerr2 := os.Lstat(path)
+		if lerr2 != nil || !linfo2.Mode().IsRegular() || !os.SameFile(linfo2, finfo) {
+			_ = f.Close()
+			if lerr2 != nil {
+				return nil, lerr2
+			}
+			return nil, fmt.Errorf("log path %s changed during open", path)
+		}
+		if err := platform.SingleLinkRegularFile(f); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+		return f, nil
+	}
+	return nil, fmt.Errorf("log path %s changed during open", path)
+}
+
 // openRegularLogLocked opens path for read-write without following symlinks, acquires an exclusive
 // lock, and re-verifies regular-file identity after locking to guard against TOCTOU swaps.
 func openRegularLogLocked(path string, create bool) (*os.File, error) {
-	linfo, lerr := os.Lstat(path)
-	if lerr == nil {
-		if !linfo.Mode().IsRegular() {
-			return nil, fmt.Errorf("log path %s is not a regular file", path)
-		}
-	} else if !errors.Is(lerr, os.ErrNotExist) {
-		return nil, lerr
-	} else if !create {
-		return nil, lerr
-	}
 	flags := os.O_RDWR
 	if create {
 		flags |= os.O_CREATE
 	}
-	f, err := os.OpenFile(path, flags, 0600)
-	if err != nil {
-		return nil, err
-	}
-	finfo, err := f.Stat()
-	if err != nil || !finfo.Mode().IsRegular() || (lerr == nil && !os.SameFile(linfo, finfo)) {
-		_ = f.Close()
-		if err != nil {
-			return nil, err
-		}
-		return nil, fmt.Errorf("log path %s is not a regular file", path)
-	}
-	if err := platform.Flock(f, platform.LockExclusive); err != nil {
-		_ = f.Close()
-		return nil, err
-	}
-	// Re-verify path and link count under lock so a concurrent symlink swap or hard link cannot target an unrelated file.
-	linfo2, lerr2 := os.Lstat(path)
-	if lerr2 != nil || !linfo2.Mode().IsRegular() || !os.SameFile(linfo2, finfo) {
-		_ = f.Close()
-		if lerr2 != nil {
-			return nil, lerr2
-		}
-		return nil, fmt.Errorf("log path %s changed during open", path)
-	}
-	if err := platform.SingleLinkRegularFile(f); err != nil {
-		_ = f.Close()
-		return nil, err
-	}
-	return f, nil
+	return openRegularLocked(path, flags, platform.LockExclusive)
 }
 
 // trimLogFile trims path in place under an exclusive lock when its size exceeds maxBytes.
@@ -215,8 +239,9 @@ func (a App) LogError(where string, err error) {
 func (a App) Paused() bool { return platform.Exists(a.Path("disabled")) || Env("DISABLE") != "" }
 
 func (a App) Toggle(name string, enabled bool) error {
+	path := a.Path(name)
 	if !enabled {
-		err := os.Remove(a.Path(name))
+		err := os.Remove(path)
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
@@ -225,11 +250,33 @@ func (a App) Toggle(name string, enabled bool) error {
 	if err := a.EnsureDirs(); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(a.Path(name), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	f, err := platform.CreatePrivateFileExclusive(path)
+	if err == nil {
+		return f.Close()
+	}
+	if !errors.Is(err, os.ErrExist) && !os.IsExist(err) {
+		return err
+	}
+	linfo, lerr := os.Lstat(path)
+	if lerr != nil {
+		return lerr
+	}
+	if !linfo.Mode().IsRegular() {
+		return fmt.Errorf("toggle path %s is not a regular file", path)
+	}
+	existing, err := os.OpenFile(path, os.O_RDONLY, 0)
 	if err != nil {
 		return err
 	}
-	return f.Close()
+	defer existing.Close()
+	finfo, err := existing.Stat()
+	if err != nil {
+		return err
+	}
+	if !finfo.Mode().IsRegular() || !os.SameFile(linfo, finfo) {
+		return fmt.Errorf("toggle path %s is not a regular file", path)
+	}
+	return platform.SingleLinkRegularFile(existing)
 }
 
 func Timestamp(t time.Time) float64 {
@@ -296,6 +343,9 @@ func WriteEvents(f *os.File, events ...Record) error {
 	}
 	if data.Len() == 0 {
 		return nil
+	}
+	if err := platform.SingleLinkRegularFile(f); err != nil {
+		return err
 	}
 	info, err := f.Stat()
 	if err != nil {
@@ -370,18 +420,7 @@ func (a App) AcquireLock(name string) (*os.File, error) {
 }
 
 func (a App) openLog(name string, flags, lock int) (*os.File, error) {
-	if flags&os.O_APPEND != 0 {
-		return nil, errors.New("openLog: O_APPEND is incompatible with tail repair and Windows file locking")
-	}
-	f, err := os.OpenFile(a.Path(name), flags, 0600)
-	if err != nil {
-		return nil, err
-	}
-	if err := platform.Flock(f, lock); err != nil {
-		f.Close()
-		return nil, err
-	}
-	return f, nil
+	return openRegularLocked(a.Path(name), flags, lock)
 }
 
 func (a App) OpenEvents(flags, lock int) (*os.File, error) {

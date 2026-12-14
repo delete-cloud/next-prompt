@@ -210,12 +210,12 @@ func TestGeminiThinkingOptions(t *testing.T) {
 
 func TestResponsesNeedsIncompleteStatusToTruncate(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"model":"served","status":"completed","incomplete_details":{"reason":"max_output_tokens"}}`)
+		fmt.Fprint(w, `{"model":"served","status":"completed","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}`)
 	}))
 	defer server.Close()
 	got, err := Call(context.Background(), Target{Model: "magpie:org/model", Protocol: Responses, BaseURL: server.URL},
 		Request{System: "sys", User: "ask", MaxTokens: 128})
-	if err != nil || got.Truncated || got.StopReason != "completed" {
+	if err != nil || got.Truncated || got.StopReason != "completed" || got.Text != "ok" {
 		t.Fatalf("Call = %+v, %v; want completed without truncation", got, err)
 	}
 }
@@ -722,5 +722,260 @@ func TestNormalizeConnectTimeoutFloorAndPoolBound(t *testing.T) {
 	}
 	if after > wantMax {
 		t.Fatalf("timeoutClients grew from %d to %d entries for sub-100ms durations, want at most %d", before, after, wantMax)
+	}
+}
+
+func TestOriginBindingForSavedAndAmbientCredentials(t *testing.T) {
+	t.Run("saved_key_without_base_url_refuses_foreign_env_base_url", func(t *testing.T) {
+		var hit bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hit = true
+			fmt.Fprint(w, `{"data":[{"id":"m1"}]}`)
+		}))
+		defer srv.Close()
+
+		t.Setenv("OPENAI_BASE_URL", srv.URL)
+		t.Setenv("OPENAI_API_KEY", "")
+
+		target := Target{Provider: "openai", Model: "gpt-4.1-mini", APIKey: "sk-saved-openai-secret"}
+		_, err := Call(context.Background(), target, Request{System: "sys", User: "ask", MaxTokens: 32})
+		if err == nil || !strings.Contains(err.Error(), "OPENAI_BASE_URL") {
+			t.Fatalf("Call() err = %v, want origin mismatch error mentioning OPENAI_BASE_URL", err)
+		}
+		if strings.Contains(err.Error(), target.APIKey) {
+			t.Fatalf("error leaked saved API key: %v", err)
+		}
+		if hit {
+			t.Fatal("foreign OPENAI_BASE_URL server should never be contacted with saved key")
+		}
+
+		// Models() uses the same resolve path and must also refuse.
+		if _, err := Models(context.Background(), target); err == nil || !strings.Contains(err.Error(), "OPENAI_BASE_URL") {
+			t.Fatalf("Models() err = %v, want origin mismatch error", err)
+		}
+		if hit {
+			t.Fatal("Models() contacted foreign OPENAI_BASE_URL with saved key")
+		}
+	})
+
+	t.Run("saved_key_without_base_url_allows_default_and_same_origin_env", func(t *testing.T) {
+		t.Setenv("OPENAI_BASE_URL", "")
+		resolved, base, _, err := resolve(Target{Provider: "openai", APIKey: "sk-saved-default"})
+		if err != nil || resolved.APIKey != "sk-saved-default" || base.String() != "https://api.openai.com/v1" {
+			t.Fatalf("resolve default = (%+v, %v, %v)", resolved, base, err)
+		}
+
+		t.Setenv("OPENAI_BASE_URL", "HTTPS://API.OPENAI.COM:443/v1/")
+		resolved, base, _, err = resolve(Target{Provider: "openai", APIKey: "sk-saved-default"})
+		if err != nil || resolved.APIKey != "sk-saved-default" || base.String() != "https://API.OPENAI.COM:443/v1" {
+			t.Fatalf("resolve same-origin env = (%+v, %v, %v)", resolved, base, err)
+		}
+	})
+
+	t.Run("configured_foreign_base_url_without_saved_key_does_not_forward_ambient_env_key", func(t *testing.T) {
+		var gotAuth, gotAPIKey, gotGoogKey string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotAuth = r.Header.Get("Authorization")
+			gotAPIKey = r.Header.Get("x-api-key")
+			gotGoogKey = r.Header.Get("x-goog-api-key")
+			fmt.Fprint(w, `{"model":"m","choices":[{"finish_reason":"stop","message":{"content":"ok"}}]}`)
+		}))
+		defer srv.Close()
+
+		t.Setenv("OPENAI_API_KEY", "sk-ambient-openai-secret")
+		t.Setenv("DEEPSEEK_API_KEY", "sk-ambient-deepseek-secret")
+		t.Setenv("MAGPIE_API_KEY", "sk-ambient-magpie-secret")
+
+		for _, tc := range []struct {
+			provider string
+			wantAuth string
+		}{
+			{"openai", ""},
+			{"deepseek", ""},
+			{"magpie", "Bearer magpie"}, // DefaultAPIKey is non-secret placeholder, NOT MAGPIE_API_KEY.
+		} {
+			gotAuth, gotAPIKey, gotGoogKey = "", "", ""
+			_, err := Call(context.Background(), Target{Provider: tc.provider, Model: "m", BaseURL: srv.URL},
+				Request{System: "sys", User: "ask", MaxTokens: 32})
+			if err != nil {
+				t.Fatalf("%s Call() err = %v", tc.provider, err)
+			}
+			if gotAuth != tc.wantAuth || gotAPIKey != "" || gotGoogKey != "" {
+				t.Fatalf("%s forwarded ambient env key to foreign base_url: auth=%q x-api-key=%q x-goog-api-key=%q, want auth=%q",
+					tc.provider, gotAuth, gotAPIKey, gotGoogKey, tc.wantAuth)
+			}
+		}
+
+		// Same-origin configured base_url without saved key still uses ambient env key.
+		resolved, _, _, err := resolve(Target{Provider: "openai", BaseURL: "https://api.openai.com/v1"})
+		if err != nil || resolved.APIKey != "sk-ambient-openai-secret" {
+			t.Fatalf("same-origin configured base_url resolve = (%+v, %v), want ambient key", resolved, err)
+		}
+	})
+
+	t.Run("custom_provider_keeps_explicit_key_and_url", func(t *testing.T) {
+		resolved, base, _, err := resolve(Target{Provider: "custom", Protocol: Chat, BaseURL: "https://gw.example.com", APIKey: "custom-key"})
+		if err != nil || resolved.APIKey != "custom-key" || base.String() != "https://gw.example.com/v1" {
+			t.Fatalf("custom resolve = (%+v, %v, %v)", resolved, base, err)
+		}
+	})
+}
+
+func TestHTTP200NormalCompletionEmptyOutputIsProtocolError(t *testing.T) {
+	cases := []struct {
+		name     string
+		target   Target
+		body     string
+		wantPass bool
+		wantSub  string
+		wantText string
+	}{
+		{
+			name:    "chat_stop_empty_content",
+			target:  Target{Provider: "custom", Model: "m", Protocol: Chat},
+			body:    `{"model":"m","choices":[{"finish_reason":"stop","message":{"content":""}}]}`,
+			wantSub: "empty chat completion text",
+		},
+		{
+			name:    "chat_stop_whitespace_only",
+			target:  Target{Provider: "custom", Model: "m", Protocol: Chat},
+			body:    `{"model":"m","choices":[{"finish_reason":"stop","message":{"content":"   \n\t  "}}]}`,
+			wantSub: "empty chat completion text",
+		},
+		{
+			name:    "chat_stop_missing_message",
+			target:  Target{Provider: "custom", Model: "m", Protocol: Chat},
+			body:    `{"model":"m","choices":[{"finish_reason":"stop"}]}`,
+			wantSub: "empty chat completion text",
+		},
+		{
+			name:     "chat_length_truncation_empty_still_passes",
+			target:   Target{Provider: "custom", Model: "m", Protocol: Chat},
+			body:     `{"model":"m","choices":[{"finish_reason":"length","message":{"content":""}}]}`,
+			wantPass: true,
+			wantText: "",
+		},
+		{
+			name:     "chat_content_filter_empty_still_passes",
+			target:   Target{Provider: "custom", Model: "m", Protocol: Chat},
+			body:     `{"model":"m","choices":[{"finish_reason":"content_filter","message":{"content":""}}]}`,
+			wantPass: true,
+			wantText: "",
+		},
+		{
+			name:     "chat_refusal_empty_content_still_passes",
+			target:   Target{Provider: "custom", Model: "m", Protocol: Chat},
+			body:     `{"model":"m","choices":[{"finish_reason":"stop","message":{"content":"","refusal":"cannot comply"}}]}`,
+			wantPass: true,
+			wantText: "",
+		},
+		{
+			name:    "responses_completed_zero_output",
+			target:  Target{Provider: "openai", Model: "gpt-5.1", Protocol: Responses},
+			body:    `{"model":"gpt-5.1","status":"completed","output":[]}`,
+			wantSub: "empty responses",
+		},
+		{
+			name:    "responses_completed_whitespace_output",
+			target:  Target{Provider: "openai", Model: "gpt-5.1", Protocol: Responses},
+			body:    `{"model":"gpt-5.1","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":" \n "}]}]}`,
+			wantSub: "empty responses",
+		},
+		{
+			name:    "responses_completed_reasoning_only",
+			target:  Target{Provider: "openai", Model: "gpt-5.1", Protocol: Responses},
+			body:    `{"model":"gpt-5.1","status":"completed","output":[{"type":"reasoning","content":[{"type":"output_text","text":"hidden"}]}]}`,
+			wantSub: "empty responses",
+		},
+		{
+			name:     "responses_incomplete_max_output_tokens_passes",
+			target:   Target{Provider: "openai", Model: "gpt-5.1", Protocol: Responses},
+			body:     `{"model":"gpt-5.1","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[]}`,
+			wantPass: true,
+			wantText: "",
+		},
+		{
+			name:     "responses_completed_refusal_passes",
+			target:   Target{Provider: "openai", Model: "gpt-5.1", Protocol: Responses},
+			body:     `{"model":"gpt-5.1","status":"completed","output":[{"type":"message","content":[{"type":"refusal","text":""}]}]}`,
+			wantPass: true,
+			wantText: "",
+		},
+		{
+			name:    "messages_end_turn_empty_content",
+			target:  Target{Provider: "anthropic", Model: "claude", Protocol: Messages},
+			body:    `{"model":"claude","stop_reason":"end_turn","content":[]}`,
+			wantSub: "empty messages response text",
+		},
+		{
+			name:    "messages_end_turn_thinking_only",
+			target:  Target{Provider: "anthropic", Model: "claude", Protocol: Messages},
+			body:    `{"model":"claude","stop_reason":"end_turn","content":[{"type":"thinking","text":"hmm"}]}`,
+			wantSub: "empty messages response text",
+		},
+		{
+			name:     "messages_max_tokens_empty_passes",
+			target:   Target{Provider: "anthropic", Model: "claude", Protocol: Messages},
+			body:     `{"model":"claude","stop_reason":"max_tokens","content":[{"type":"thinking","text":"hmm"}]}`,
+			wantPass: true,
+			wantText: "",
+		},
+		{
+			name:     "messages_refusal_empty_passes",
+			target:   Target{Provider: "anthropic", Model: "claude", Protocol: Messages},
+			body:     `{"model":"claude","stop_reason":"refusal","content":[]}`,
+			wantPass: true,
+			wantText: "",
+		},
+		{
+			name:    "gemini_stop_empty_parts",
+			target:  Target{Provider: "google", Model: "gemini-2.5-flash", Protocol: Gemini},
+			body:    `{"candidates":[{"finishReason":"STOP","content":{"parts":[]}}]}`,
+			wantSub: "empty gemini candidate text",
+		},
+		{
+			name:    "gemini_stop_thought_only",
+			target:  Target{Provider: "google", Model: "gemini-2.5-flash", Protocol: Gemini},
+			body:    `{"candidates":[{"finishReason":"STOP","content":{"parts":[{"thought":true,"text":"hidden"}]}}]}`,
+			wantSub: "empty gemini candidate text",
+		},
+		{
+			name:     "gemini_max_tokens_empty_passes",
+			target:   Target{Provider: "google", Model: "gemini-2.5-flash", Protocol: Gemini},
+			body:     `{"candidates":[{"finishReason":"MAX_TOKENS","content":{"parts":[]}}]}`,
+			wantPass: true,
+			wantText: "",
+		},
+		{
+			name:     "gemini_safety_empty_passes",
+			target:   Target{Provider: "google", Model: "gemini-2.5-flash", Protocol: Gemini},
+			body:     `{"candidates":[{"finishReason":"SAFETY","content":{"parts":[]}}]}`,
+			wantPass: true,
+			wantText: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprint(w, tc.body)
+			}))
+			defer srv.Close()
+			target := tc.target
+			target.BaseURL = srv.URL
+			got, err := Call(context.Background(), target, Request{System: "sys", User: "ask", MaxTokens: 64})
+			if tc.wantPass {
+				if err != nil || got.Text != tc.wantText {
+					t.Fatalf("Call() = (%+v, %v), want pass with text %q", got, err, tc.wantText)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("Call() succeeded with %+v on empty normal-completion payload %s", got, tc.body)
+			}
+			if tc.wantSub != "" && !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantSub)
+			}
+		})
 	}
 }

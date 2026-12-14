@@ -212,3 +212,86 @@ func TestEditPaseoConfigRefusesConcurrentWrite(t *testing.T) {
 		t.Fatalf("backup differs from original bytes: %s", got)
 	}
 }
+
+func TestM12_RuntimeAssetTOCTOUConcurrentModificationCaught(t *testing.T) {
+	t.Run("catches concurrent edit to existing managed asset before write", func(t *testing.T) {
+		a := testutil.ScratchApp(t)
+		if err := materializeRuntime(a, "/fixture/v1/next-prompt"); err != nil {
+			t.Fatal(err)
+		}
+		watched := "launchers/np-acp"
+		if runtime.GOOS == "windows" {
+			watched = "launchers/np-acp.cmd"
+		}
+		const userEdit = "# user concurrent edit\n"
+		beforeRuntimeFileWrite = func(name, target string) {
+			if name == watched {
+				if err := os.WriteFile(target, []byte(userEdit), 0755); err != nil {
+					t.Errorf("inject concurrent edit: %v", err)
+				}
+			}
+		}
+		t.Cleanup(func() { beforeRuntimeFileWrite = nil })
+
+		err := materializeRuntime(a, "/fixture/v2/next-prompt")
+		if err == nil || !strings.Contains(err.Error(), "changed concurrently") {
+			t.Fatalf("expected concurrent modification conflict error, got %v", err)
+		}
+		got := string(testutil.MustReadRuntimeFile(t, a.Path(filepath.FromSlash("runtime/"+watched))))
+		if got != userEdit {
+			t.Fatalf("concurrent edit was overwritten: got %q, want %q", got, userEdit)
+		}
+	})
+
+	t.Run("catches concurrent creation of previously missing asset before write", func(t *testing.T) {
+		a := testutil.ScratchApp(t)
+		const watched = "t3-adapter/hook.mjs"
+		const userCreated = "// user created concurrently\n"
+		beforeRuntimeFileWrite = func(name, target string) {
+			if name == watched {
+				if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
+					t.Errorf("mkdir: %v", err)
+					return
+				}
+				if err := os.WriteFile(target, []byte(userCreated), 0644); err != nil {
+					t.Errorf("inject concurrent create: %v", err)
+				}
+			}
+		}
+		t.Cleanup(func() { beforeRuntimeFileWrite = nil })
+
+		err := materializeRuntime(a, "/fixture/v1/next-prompt")
+		if err == nil || !strings.Contains(err.Error(), "appeared concurrently") {
+			t.Fatalf("expected concurrent creation conflict error, got %v", err)
+		}
+		got := string(testutil.MustReadRuntimeFile(t, a.Path(filepath.FromSlash("runtime/"+watched))))
+		if got != userCreated {
+			t.Fatalf("concurrently created file was overwritten: got %q, want %q", got, userCreated)
+		}
+	})
+
+	t.Run("catches concurrent modification to manifest before write", func(t *testing.T) {
+		a := testutil.ScratchApp(t)
+		if err := materializeRuntime(a, "/fixture/v1/next-prompt"); err != nil {
+			t.Fatal(err)
+		}
+		const externalManifest = "{\"files\":{\"custom\":\"deadbeef\"}}\n"
+		beforeRuntimeFileWrite = func(name, target string) {
+			if name == runtimeManifestName {
+				if err := os.WriteFile(target, []byte(externalManifest), 0600); err != nil {
+					t.Errorf("inject manifest edit: %v", err)
+				}
+			}
+		}
+		t.Cleanup(func() { beforeRuntimeFileWrite = nil })
+
+		err := materializeRuntime(a, "/fixture/v2/next-prompt")
+		if err == nil || !strings.Contains(err.Error(), "changed concurrently") {
+			t.Fatalf("expected concurrent manifest conflict error, got %v", err)
+		}
+		got := string(testutil.MustReadRuntimeFile(t, a.Path(filepath.FromSlash("runtime/"+runtimeManifestName))))
+		if got != externalManifest {
+			t.Fatalf("concurrent manifest edit was overwritten: got %q, want %q", got, externalManifest)
+		}
+	})
+}
