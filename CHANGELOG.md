@@ -2,6 +2,24 @@
 
 All notable changes to `next-prompt` are documented in this file.
 
+## [v0.2.1] - 2026-12-15
+
+### CLI & Documentation
+- **Grouped CLI help & per-command flag isolation**:
+  - Replaced the flat single-line command listing in `next-prompt --help` / `next-prompt help` with 5 workflow-oriented groups (*Setup & Integrations*, *Daily Controls*, *Models & History*, *Evaluation & Maintenance*, and *Host Adapters & Internal*).
+  - Added per-command help (`next-prompt help <command>`, `next-prompt <command> --help`, `next-prompt <command> -h`, plus `help help` / `help --help`) with flags, defaults, and examples across all 30 commands.
+  - Replaced the shared global `flag.FlagSet` with dedicated per-command flag parsers so invalid flags fail cleanly with exit code `2` while proxy commands (`claude-shim --help` / `np-claude --help`, `np-acp <agent> --help`) continue forwarding child arguments untouched (`next-prompt help claude-shim` shows shim help).
+- **Human-readable `README.md` overhaul & dual-theme SVG assets**:
+  - Redesigned `README.md` into a concise, scannable English homepage (~10 KB / 190 lines) with GitHub-safe light/dark SVG wordmark (`docs/assets/logo-{light,dark}.svg`) and interactive composer preview (`docs/assets/preview-{light,dark}.svg`), collapsible advanced setup sections, and a Mermaid workflow diagram.
+  - Split full host setup details and complete CLI/env/policy/troubleshooting reference into `docs/HOSTS.md` and `docs/REFERENCE.md`, updated `docs/AGENT_SETUP.md` and `docs/ARCHITECTURE.md`.
+
+### Architecture & Legacy Cleanup
+- **Layered `internal/` package decomposition (zero new dependencies)**:
+  - Split the flat 41-file `cmd/next-prompt` `package main` into a strict acyclic dependency graph: `internal/platform`, `internal/llm`, `internal/store`, `internal/install`, `internal/engine`, `internal/eval`, `internal/shim` (plus test-only `internal/testutil`), trimming `cmd/next-prompt/main.go` to 97 lines with unit tests co-located per package (`284` top-level Go tests / `794` subtests passing under `-race`).
+- **Removed obsolete root `next_prompt.py` forwarding shim**:
+  - Deleted the legacy repository-root `next_prompt.py` script (and its `.gitignore` entry). Users with old `python3 next_prompt.py hook` entries can re-run `next-prompt install` to migrate them automatically (`install` retains legacy hook recognition).
+  - Kept all materialized `runtime/` compatibility aliases (`claude-np`, `agy`, `devin`, `t3-devin`, `bin/t3-np`, and Windows `.cmd` equivalents) with a documented deprecation plan for `v0.3.0` / `v1.0.0`.
+
 ## [v0.2.0] - 2026-12-14
 
 ### Highlights & Layout Changes
