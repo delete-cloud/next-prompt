@@ -57,6 +57,23 @@ func detachProcess(cmd *exec.Cmd) {
 
 func hideChildWindow(*exec.Cmd) {}
 
+// singleLinkRegularFile verifies the opened descriptor refers to a regular file with exactly one
+// directory entry so in-place log truncation cannot alter an unrelated hard-linked file.
+func singleLinkRegularFile(f *os.File) error {
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("log path %s is not a regular file", f.Name())
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st.Nlink != 1 {
+		return fmt.Errorf("log path %s has multiple hard links", f.Name())
+	}
+	return nil
+}
+
 func execPassthrough(argv []string) int {
 	err := syscall.Exec(argv[0], argv, os.Environ())
 	fmt.Fprintln(os.Stderr, "np-acp:", err)

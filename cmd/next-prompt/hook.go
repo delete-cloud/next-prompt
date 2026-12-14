@@ -408,6 +408,10 @@ func (a app) openWorkerLog() (*os.File, error) {
 		}
 		return nil, fmt.Errorf("worker log path %s changed during open", path)
 	}
+	if err := singleLinkRegularFile(out); err != nil {
+		_ = out.Close()
+		return nil, err
+	}
 	return out, nil
 }
 

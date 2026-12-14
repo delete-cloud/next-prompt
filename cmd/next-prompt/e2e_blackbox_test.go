@@ -1364,25 +1364,36 @@ func TestBlackBoxE2ESetupCustomAndTurn(t *testing.T) {
 }
 
 func TestBlackBoxE2EMulticallClaudeSymlinkDispatch(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Unix symlink multicall test; Windows executable-name dispatch tested via copy in TestMulticallCommandDispatch")
-	}
 	s := newE2ESandbox(t, "")
-	fakeReal := filepath.Join(s.root, "fake-claude-real")
-	if err := os.WriteFile(fakeReal, []byte("#!/bin/sh\necho \"REAL_CLAUDE:$*\"\n"), 0755); err != nil {
+	selfExe, err := os.Executable()
+	if err != nil {
 		t.Fatal(err)
 	}
+	claudeName := "claude"
+	if runtime.GOOS == "windows" {
+		claudeName = "claude.exe"
+	}
+	fakeReal := filepath.Join(s.root, claudeName)
+	copyExecutable(t, selfExe, fakeReal)
+
 	for _, alias := range []string{"claude-np", "np-claude"} {
 		t.Run(alias, func(t *testing.T) {
-			link := filepath.Join(s.root, alias)
-			if err := os.Symlink(s.binary, link); err != nil {
+			targetName := alias
+			if runtime.GOOS == "windows" {
+				targetName += ".exe"
+			}
+			entry := filepath.Join(s.root, targetName)
+			if runtime.GOOS == "windows" {
+				copyExecutable(t, s.binary, entry)
+			} else if err := os.Symlink(s.binary, entry); err != nil {
 				t.Fatal(err)
 			}
-			code, out, stderr := s.runCommand(15*time.Second, "", link, []string{"--version"},
+			code, out, stderr := s.runCommand(15*time.Second, "", entry, []string{"--version"},
 				"NEXT_PROMPT_CLAUDE_REAL="+fakeReal,
+				"NP_E2E_HELPER=claude-agent",
 			)
-			if code != 0 || !strings.Contains(out, "REAL_CLAUDE:--version") {
-				t.Fatalf("multicall %s failed: code=%d out=%q stderr=%q", alias, code, out, stderr)
+			if code != 0 || out != "fake-claude 2.1.331" {
+				t.Fatalf("multicall %s failed: code=%d out=%q stderr=%q", targetName, code, out, stderr)
 			}
 		})
 	}

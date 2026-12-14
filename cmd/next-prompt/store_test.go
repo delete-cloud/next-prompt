@@ -979,3 +979,45 @@ func TestLogRotationPreservesSymlinkTarget(t *testing.T) {
 		t.Fatalf("worker.log symlink target was modified: len=%d, want %d", len(gotWork), len(payload))
 	}
 }
+
+func TestLogRotationPreservesHardLinkTarget(t *testing.T) {
+	a := app{home: t.TempDir(), data: t.TempDir()}
+	victimErr := filepath.Join(a.data, "victim-hardlink-err.dat")
+	victimWork := filepath.Join(a.data, "victim-hardlink-work.dat")
+	payload := bytes.Repeat([]byte("KEEP-HARDLINK-0123456789abcdef!\n"), (int(logFileMaxBytes)/32)+64)
+	if err := os.WriteFile(victimErr, payload, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(victimWork, payload, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(victimErr, a.path("errors.log")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(victimWork, a.path("worker.log")); err != nil {
+		t.Fatal(err)
+	}
+
+	a.logError("test", errors.New("should not follow hard link"))
+	trimLogFile(a.path("errors.log"), logFileMaxBytes, logFileKeepBytes)
+
+	gotErr, err := os.ReadFile(victimErr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotErr, payload) {
+		t.Fatalf("errors.log hard-link target was modified: len=%d, want %d", len(gotErr), len(payload))
+	}
+
+	if wf, werr := a.openWorkerLog(); werr == nil {
+		_ = wf.Close()
+		t.Fatalf("openWorkerLog unexpectedly opened hard-linked file")
+	}
+	gotWork, err := os.ReadFile(victimWork)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotWork, payload) {
+		t.Fatalf("worker.log hard-link target was modified: len=%d, want %d", len(gotWork), len(payload))
+	}
+}

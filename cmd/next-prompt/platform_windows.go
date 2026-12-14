@@ -34,6 +34,23 @@ func flock(f *os.File, mode int) error {
 	return windows.LockFileEx(windows.Handle(f.Fd()), flags, 0, ^uint32(0), ^uint32(0), &windows.Overlapped{})
 }
 
+// singleLinkRegularFile verifies the opened handle refers to a regular non-reparse file with
+// exactly one hard link so in-place log truncation cannot alter an unrelated hard-linked file.
+func singleLinkRegularFile(f *os.File) error {
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(windows.Handle(f.Fd()), &info); err != nil {
+		return err
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 ||
+		info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return fmt.Errorf("log path %s is not a regular file", f.Name())
+	}
+	if info.NumberOfLinks != 1 {
+		return fmt.Errorf("log path %s has multiple hard links", f.Name())
+	}
+	return nil
+}
+
 func isWindowsTransientShareErr(err error) bool {
 	var se syscall.Errno
 	if errors.As(err, &se) {

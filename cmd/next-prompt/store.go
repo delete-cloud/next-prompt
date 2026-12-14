@@ -116,7 +116,7 @@ func openRegularLogLocked(path string, create bool) (*os.File, error) {
 		_ = f.Close()
 		return nil, err
 	}
-	// Re-verify path under lock so a concurrent symlink swap cannot target an unrelated file.
+	// Re-verify path and link count under lock so a concurrent symlink swap or hard link cannot target an unrelated file.
 	linfo2, lerr2 := os.Lstat(path)
 	if lerr2 != nil || !linfo2.Mode().IsRegular() || !os.SameFile(linfo2, finfo) {
 		_ = f.Close()
@@ -124,6 +124,10 @@ func openRegularLogLocked(path string, create bool) (*os.File, error) {
 			return nil, lerr2
 		}
 		return nil, fmt.Errorf("log path %s changed during open", path)
+	}
+	if err := singleLinkRegularFile(f); err != nil {
+		_ = f.Close()
+		return nil, err
 	}
 	return f, nil
 }
