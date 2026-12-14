@@ -23,8 +23,8 @@ Before changing anything, inspect the target machine (without printing any secre
    - **CLI hooks**: `~/.claude/settings.json`, `~/.codex/hooks.json`, `~/.config/devin/config.json` (or `%APPDATA%\devin\config.json` on Windows), `~/.gemini/config/hooks.json`.
 4. **Available model endpoints** (check existence/names only—never echo key values):
    - **Magpie**: local `GET http://127.0.0.1:3425/v1/models` (2 s timeout), or env vars `MAGPIE_BASE_URL` / `MAGPIE_API_KEY` for a custom-port or remote Magpie gateway.
-   - Local **Ollama**: `GET http://127.0.0.1:11434/api/tags` (2 s timeout).
-   - Built-in provider env var names: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY` / `GOOGLE_API_KEY`, `MOONSHOT_API_KEY`, `ZAI_API_KEY` / `ZHIPU_API_KEY`.
+   - Local/remote **Ollama**: `GET http://127.0.0.1:11434/api/tags` (2 s timeout), or env vars `OLLAMA_HOST` / `OLLAMA_API_KEY`.
+   - Built-in provider env var names: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY` / `GOOGLE_API_KEY`, `MOONSHOT_API_KEY`, `ZAI_API_KEY` / `ZHIPU_API_KEY`, `OLLAMA_HOST` / `OLLAMA_API_KEY`.
 
 ---
 
@@ -37,7 +37,7 @@ Pick the cleanest method available on the host:
   ```sh
   brew install --cask delete-cloud/tap/next-prompt
   ```
-  - *Homebrew version note*: The cask uses declarative `postflight_steps` and GoReleaser v2.20+ cask syntax (requires **Homebrew `>= 7.0.11`**; on older Homebrew releases, use `go install` or the GitHub Releases tarball below).
+  - *Homebrew version note*: The cask uses declarative `postflight_steps` and GoReleaser v2.19+ cask syntax (requires **Homebrew `>= 7.0.11`**; on older Homebrew releases, use `go install` or the GitHub Releases tarball below).
   - *Third-party tap trust*: Homebrew 7+ may refuse untrusted third-party taps on first use. If prompted, run `brew trust delete-cloud/tap` (with user consent) and retry.
   - *Linuxbrew + Paseo note*: Linuxbrew installs to `/home/linuxbrew/.linuxbrew/bin/next-prompt`, which is outside Paseo plugin's default fallback paths. If Paseo's daemon does not inherit Linuxbrew on `PATH`, set `NEXT_PROMPT_BIN=/home/linuxbrew/.linuxbrew/bin/next-prompt` for the daemon or symlink it into `~/.local/bin/next-prompt`.
 - **Go toolchain (`Go 1.21+`)**:
@@ -99,7 +99,7 @@ next-prompt version
    next-prompt models --provider magpie --all
    ```
    *(For a remote or custom-port Magpie before initial `setup`, export `MAGPIE_BASE_URL` and `MAGPIE_API_KEY` in the shell—never pass raw keys inline on the command line—then run the same command. Once `providers.magpie` is saved in `config.json`, stored values take precedence over env vars until updated by `setup`.)*
-2. Probe 2–3 fast candidates (pure in-memory, does not touch `events.jsonl`; `probe` expects qualified `<provider>:<model>` IDs). Note that `magpie` translates `:nothink` to `reasoning_effort: "none"`—if a proxied upstream model rejects that parameter during `probe` or `setup`, retry without `:nothink`:
+2. Probe 2–3 fast candidates (pure in-memory, does not touch `events.jsonl`; `models` prints qualified `<provider>:<id>` IDs, and `probe` accepts optional `--runs <n>` and exits non-zero if unconfigured or all probes fail). Note that `magpie` translates `:nothink` to `reasoning_effort: "none"`—if a proxied upstream model rejects that parameter during `probe` or `setup`, retry without `:nothink`:
    ```sh
    next-prompt probe "magpie:<candidate-1>:nothink" "magpie:<candidate-2>:nothink"
    ```
@@ -193,8 +193,8 @@ Available `--only` targets: `runtime`, `lody`, `paseo`, `claude`, `codex`, `devi
    ```
    - Automatically wraps managed `devin`, `antigravity`, `kimi-code`, `pi`, and 13 binary-only `acp-bin` agents (including `gitlab-duo`).
    - Remind the user: custom runtime paths manually set in Lody Agent Config bypass managed launchers.
-2. **Claude Code in Lody**: Lody already shows Claude Code's native suggestions. Only if the user wants `next-prompt` to replace (or shadow) them, tell the user to set the Claude Code executable override in Lody to `$NEXT_PROMPT_HOME/runtime/launchers/claude-np` (`claude-np.cmd` on Windows); `claude-np` overrides by default, `next-prompt native claude shadow` keeps Claude's own suggestion visible, and `next-prompt native claude respect` makes it a pure pass-through.
-3. **Custom / `npx` / `uvx` ACP agents in Lody**: Point the Custom ACP command at `$NEXT_PROMPT_HOME/runtime/launchers/np-acp` (`np-acp.cmd` on Windows) with `--source <name> -- <agent-cmd> <args...>`.
+2. **Claude Code in Lody**: Lody already shows Claude Code's native suggestions. Only if the user wants `next-prompt` to replace (or shadow) them, tell the user to set the Claude Code executable override in Lody to `$NEXT_PROMPT_HOME/runtime/launchers/np-claude` (`np-claude.cmd` on Windows; legacy `claude-np` / `claude-np.cmd` aliases are still materialized and tracked in `.manifest.json`); `np-claude` overrides by default, `next-prompt native claude shadow` keeps Claude's own suggestion visible, and `next-prompt native claude respect` makes it a pure pass-through.
+3. **Custom / `npx` / `uvx` ACP agents in Lody**: Point the Custom ACP command at `$NEXT_PROMPT_HOME/runtime/launchers/np-acp` (`np-acp.cmd` on Windows) with `--source <name> -- <agent-cmd> <args...>`. (Canonical materialized Lody launchers are `runtime/launchers/lody/devin`, `runtime/launchers/lody/agy`, `runtime/launchers/np-claude`, and `runtime/launchers/np-acp`—with `.cmd` equivalents on Windows; thin backwards-compatible aliases `devin`, `agy`, `claude-np` and `.cmd` equivalents remain materialized in `runtime/.manifest.json`.)
 
 ### CLI Hooks (macOS / Linux / Windows)
 Install only the CLIs the user actually uses, e.g.:
@@ -207,8 +207,9 @@ next-prompt install --only runtime,claude,codex
 
 ### T3 Code (macOS Experimental only)
 Do **not** install or configure T3 Code on Linux or Windows. On macOS:
-1. Verify which T3 Code app bundle is installed. `bin/t3-np` defaults `NP_T3_APP` to `/Applications/T3 Code (Nightly).app` and loops waiting if that bundle is absent—if the user runs stable `/Applications/T3 Code.app` or a custom bundle path, set `NP_T3_APP` in the LaunchAgent `EnvironmentVariables` (and in the shell when running `t3-np connect`).
-2. Follow the LaunchAgent steps in [`README.md`](../README.md#3-t3-code-macos-experimental) and [`docs/ARCHITECTURE.md`](ARCHITECTURE.md#t3-code-launchagent-模板), using resolved absolute paths under `$NEXT_PROMPT_HOME/runtime/bin/t3-np` and `$NEXT_PROMPT_HOME/runtime/launchers/`.
+1. Verify which T3 Code app bundle is installed. `bin/np-t3` defaults `NP_T3_APP` to `/Applications/T3 Code (Nightly).app` and loops waiting if that bundle is absent—if the user runs stable `/Applications/T3 Code.app` or a custom bundle path, set `NP_T3_APP` in the LaunchAgent `EnvironmentVariables` (and in the shell when running `np-t3 connect`).
+2. Follow the LaunchAgent steps in [`README.md`](../README.md#3-t3-code-macos-experimental) and [`docs/ARCHITECTURE.md`](ARCHITECTURE.md#t3-code-launchagent-模板), using resolved absolute paths under `$NEXT_PROMPT_HOME/runtime/bin/np-t3` and `$NEXT_PROMPT_HOME/runtime/launchers/t3/{devin,agy}` (legacy aliases `runtime/bin/t3-np` and `runtime/launchers/t3-devin` still work).
+3. Rollback note: `next-prompt uninstall --only t3` notes that T3 shares `runtime/` (remove with `--only runtime` once unused) and that any user LaunchAgent at `~/Library/LaunchAgents/local.next-prompt.t3.plist` must be unloaded and removed manually.
 
 ---
 
@@ -222,7 +223,7 @@ next-prompt doctor --probe
 ```
 
 Confirm all of the following before reporting done:
-1. `data dir: ... enabled`
+1. `data dir: ... enabled` (if `NEXT_PROMPT_DISABLE` is set in the environment, `status` reports `DISABLED (via NEXT_PROMPT_DISABLE)` and `doctor` flags a warning)
 2. Target host state matches what was installed:
    - Auto-wrapped Lody agents show `Lody <agent> ... (launcher)` (manual Lody Custom ACP and Claude Code overrides do not print a `Lody ... (launcher)` row—verify those by running a fresh turn).
    - Paseo shows `paseo plugin configured` (note: `status` checks disk config only; confirm runtime loading via `$PASEO_HOME/daemon.log` and a fresh turn).

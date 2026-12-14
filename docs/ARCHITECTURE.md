@@ -8,9 +8,12 @@
 
 核心、CLI、hook 处理、ACP stdio 代理、Claude Code `stream-json` 代理及安装器均编译为单一静态 Go 二进制 `next-prompt`（`cmd/next-prompt/` + `internal/llm/`，支持 `CGO_ENABLED=0` 交叉编译 6 个目标：`darwin`/`linux`/`windows` × `amd64`/`arm64`）。
 
-- **内嵌资源（`assets.go` + `runtime_assets.go`）**：通过 `//go:embed` 将 `paseo-plugin/` 的 6 个运行期文件（`paseo-plugin.json`、`OVERVIEW.md`、`index.client.tsx`、`index.server.ts`、`server/turn.ts`、`shared/suggestions.ts`）、`t3-adapter/{hook.mjs,patch.mjs}` 与 `bin/t3-np` 打入二进制。
-- **运行期释放与清单校验**：`next-prompt install` 在数据目录 `$NEXT_PROMPT_HOME/runtime/` 下生成当前平台对应的 launcher（Unix 为 POSIX `sh` 脚本，Windows 为 `.cmd` 脚本）并解出内置插件/适配器，同时写入带 SHA-256 校验值的 `runtime/.manifest.json`（全程受 `.next-prompt-runtime.lock` 排他锁保护，拒绝写入符号链接目录）。
-- **安全卸载**：`next-prompt uninstall` 仅删除哈希与 `.manifest.json` 匹配的托管文件，保留任何用户自建或手动修改过的文件，以及 `events.jsonl`、`config.json`、`backups/` 等用户数据。
+- **内嵌资源（`assets.go` + `runtime_assets.go`）**：仓库 `bin/` 仅保留随二进制内嵌的 `bin/np-t3`（已移除冗余仓库脚本副本）；通过 `//go:embed` 将 `paseo-plugin/` 的 6 个运行期文件（`paseo-plugin.json`、`OVERVIEW.md`、`index.client.tsx`、`index.server.ts`、`server/turn.ts`、`shared/suggestions.ts`）、`t3-adapter/{hook.mjs,patch.mjs}` 与 `bin/np-t3` 打入二进制。
+- **运行期释放与清单校验**：`next-prompt install` 在数据目录 `$NEXT_PROMPT_HOME/runtime/` 下生成当前平台的规范路径并解出内置插件/适配器：
+  - Unix：`runtime/launchers/np-acp`、`runtime/launchers/np-claude`、`runtime/launchers/lody/agy`、`runtime/launchers/lody/devin`、`runtime/launchers/t3/agy`、`runtime/launchers/t3/devin` 与 `runtime/bin/np-t3`。
+  - Windows：`runtime\launchers\np-acp.cmd`、`runtime\launchers\np-claude.cmd`、`runtime\launchers\lody\agy.cmd` 与 `runtime\launchers\lody\devin.cmd`。
+  - 同时生成薄层向后兼容别名（Unix 为 `launchers/claude-np`、`launchers/agy`、`launchers/devin`、`launchers/t3-devin`、`bin/t3-np`；Windows 为 `claude-np.cmd`、`agy.cmd`、`devin.cmd`），与规范文件一并记入带 SHA-256 校验值的 `runtime/.manifest.json`（全程受 `.next-prompt-runtime.lock` 排他锁保护，拒绝写入符号链接目录），确保已有 Lody / T3 / LaunchAgent 配置无需手动修改即可继续工作。
+- **安全卸载**：`next-prompt uninstall` 仅删除哈希与 `.manifest.json` 匹配的托管文件，保留任何用户自建或手动修改过的文件，以及 `events.jsonl`、`config.json`、`backups/` 等用户数据；`next-prompt uninstall --only t3` 会明确提示 T3 共用 `runtime/`（不再需要时用 `--only runtime` 清理）且需手动卸载并删除用户级 LaunchAgent（`~/Library/LaunchAgents/local.next-prompt.t3.plist`）。
 - **代码目录与数据目录分离**：数据目录默认 `~/.local/share/next-prompt`（Windows 为 `%USERPROFILE%\.local\share\next-prompt`），可通过 `NEXT_PROMPT_HOME` 覆盖。`installExecutablePath()` 会保留 Homebrew 等稳定符号链接路径，避免升级后指向失效的版本化安装目录（如 Cellar / Caskroom）。
 
 ---
@@ -33,7 +36,7 @@
 2. **单会话至多一条有效建议**：新回合开始或任意回合结束都会作废上一条建议，因此即使来源无法上报 `turn_started`（如 AGY），也不会残留过期建议。
 3. **过期保护（stale check）**：模型返回前检查 `events.jsonl` 是否已出现该 `sid` 更新的 `prompt` / `start` / 非 `continuation` `stop`；若已推进则标记 `stale: true` 并改发 `clear`。
 4. **续跑不视为回合结束**：收到 `stop_hook_active` / `stopHookActive` / `continuationActive` 时只记 `skip: "continuation"`，不预测、不清旧建议、不参与配对。
-5. **原子每日上限**：当日预测数达到 `NEXT_PROMPT_DAILY_CAP`（默认 `400`）后不再请求模型，记录 `text: null, filter: "daily_cap"` 并返回 `clear`。
+5. **原子每日上限与影子半额上限**：在 `.next-prompt-daily-cap.lock` 排他锁下原子预占当日配额；当日预测数达到 `NEXT_PROMPT_DAILY_CAP`（默认 `400`）后不再请求模型，记录 `text: null, filter: "daily_cap"` 并返回 `clear`。影子预测（`shadow`）仅可使用上限的前一半（`cap/2`），触达后记录 `filter: "shadow_cap"`，避免挤占实时来源。
 6. **跨进程协议命令**：外部插件（如 Paseo）直接调用 `next-prompt turn-start`、`next-prompt turn` 与 `next-prompt accepted <id> [--via <name>]`。所有 JSON stdin 读取（`readObject`）及配置解码都会剥离前导 UTF-8 BOM，以兼容 Windows PowerShell 5.1 管道。
 
 ---
@@ -57,9 +60,9 @@
 ### 4.1 上下文段落（`context.go`）
 
 按前缀稳定度从静到动分两段拼装，以最大化 LLM KV Cache 命中率：
-- **稳定前缀（`CacheBlocks` / `CachePrefix`；Anthropic `messages` 协议下按块独立发送并在末块附加 `cache_control: {"type": "ephemeral"}`，利用 20-block lookback 实现增量命中）**：
+- **稳定前缀（`CacheBlocks` / `CachePrefix`；仅当 `provider == "anthropic"`（Anthropic 官方 `messages` 协议）时按块独立发送并在末块附加 `cache_control: {"type": "ephemeral"}`，利用 20-block lookback 实现增量命中；通用的 `custom` + `protocol: "messages"` 网关不会附加 `cache_control`）**：
   - `<style_samples>`：最多 25 条去重短消息（不足时由 `style_seed.json` 补齐）；在存在至少 5 条当日零点前的样本时按本地自然日冻结，使同一天内跨会话共享全局前缀；处于热锚点跑道内的活跃会话通过 `prefix_style_day` 跨午夜延续同一份快照，避免深夜打穿 KV 缓存。
-  - `<turn>`：统一格式的会话轮次列表（**含本轮刚结束的对话**；`USER` 经 `cleanPrompt` 剥离宿主标签后头尾截断 300/200，`AGENT` 头尾截断 200/1000），使第 `t` 轮落缓存后在第 `t+1` 轮直接 100% 命中。每次有效预测把首块 `<turn>` 的回合身份与渲染哈希记入 `events.jsonl` 的 `prefix_anchor`，后续轮次钉住同一首块单调追加至最多 16 轮（免疫 4 MB `eventTail` 头部截断及重复回合内容误锚定）；`claude-np` 对恢复会话按会话缓存一次初始 transcript 前缀，避免 Turn 2+ 重复扫盘或丢锚。冷启动、超出 16 轮或同会话空闲超过 45 分钟（上游 KV 已冷）时重置为最近 4 轮，开启新一轮长跑道。
+  - `<turn>`：统一格式的会话轮次列表（**含本轮刚结束的对话**；`USER` 经 `cleanPrompt` 剥离宿主标签后头尾截断 300/200，`AGENT` 头尾截断 200/1000），使第 `t` 轮落缓存后在第 `t+1` 轮直接 100% 命中。外部会话历史读取顺序由 `next-prompt history [recall|none]` 控制（配置 `recall` 时先查询 `recall` CLI，否则仅使用 hooks 自身日志 `events.jsonl`）。每次有效预测把首块 `<turn>` 的回合身份与渲染哈希记入 `events.jsonl` 的 `prefix_anchor`，后续轮次钉住同一首块单调追加至最多 16 轮（免疫 4 MB `eventTail` 头部截断及重复回合内容误锚定）；`np-claude`（`claude-shim`）对恢复会话按会话缓存一次初始 transcript 前缀，避免 Turn 2+ 重复扫盘或丢锚。冷启动、超出 16 轮或同会话空闲超过 45 分钟（上游 KV 已冷）时重置为最近 4 轮，开启新一轮长跑道。
 - **动态尾段（`Dynamic`）**：
   - `<git_status>`：回合 `cwd` 下的 `git status --short --branch`（最多 25 行，3 秒超时）。
   - 末尾单行输出约束 `Reply with <next>…</next> only.`。
@@ -88,16 +91,16 @@
 
 1. **采纳回执（`taken` / `accepted`）**：统计 `kind="accepted"`（目前由 Paseo 与 `next-prompt paste` 上报）及其实际发出后命中情况。
 2. **文本匹配与语义裁判（覆盖全部宿主）**：
-   - 文本匹配（`report.go`）：NFKC 归一化去标点空白后计算 `exact` / `near`（`SequenceMatcher` 比率 `>= 0.7` 或子串规则）/ `miss`，输出 `precision`、覆盖率、`filt-hit`、`late` 与 prompt-cache 命中率；模型对比按 `(primary, alternative)` 成对分桶，并在主模型可见、备选模型隐藏时标注 `exposure bias`。
-   - 语义裁判（`--judge`，标准 `v2`）：调用裁判模型判定 `SAME` / `PARTIAL` / `DIFFERENT`，结果按模型与版本缓存。
-   - 模型回放（`replay --models a,b [--scope all|shadow]`）：按历史回合上下文离线重跑指定模型、输出 prompt-cache 对比并可配合 `--judge`；`replay --run <name>` 默认不加隐式 30 天截断，可随时查看历史回放。
+   - 文本匹配（`report.go`）：NFKC 归一化去标点空白后计算 `exact` / `near`（`SequenceMatcher` 比率 `>= 0.7` 或子串规则）/ `miss`，输出 `precision`、覆盖率、`filt-hit`、`late` 与 prompt-cache 命中率（`--all` 额外包含 `sdk-cli` 无头回合）；模型对比按 `(primary, alternative)` 成对分桶，并在主模型可见、备选模型隐藏时标注 `exposure bias`。
+   - 语义裁判（`--judge`，标准 `v2`）：调用裁判模型判定 `SAME` / `PARTIAL` / `DIFFERENT`，结果按模型与版本缓存于独立的 `eval.jsonl`（不污染热路径 `events.jsonl`）。
+   - 模型回放（`replay --models a,b [--scope all|shadow] [--since <ts>] [--days 30] [--limit 40] [--show] [--judge]`）：按历史回合上下文离线重跑指定模型、输出 prompt-cache 对比并可配合 `--judge`；`--since` 支持 `RFC3339`、`YYYY-MM-DD` 或 Unix 秒并与显式 `--days` 取交集；`replay --run <name>` 默认不加隐式 30 天截断，可随时查看历史回放。
 
 ---
 
 ## 6. `NEXT_PROMPT_SHIM=1` 去重机制
 
 同一台机器常同时安装 CLI hooks 与 Lody / Paseo / T3 适配器。去重分两层：
-1. **宿主接管标记**：Go ACP 代理、Claude shim 与 Paseo 插件的 `agent.open.before` 都会向子进程注入 `NEXT_PROMPT_SHIM=1`。`next-prompt hook` 检测到 `NEXT_PROMPT_SHIM`（或旧名 `NP_SHADOW_SHIM`）、`LODY_TITLE_AGENT` 或 `disabled` 标记时立即静默退出；协议命令 `turn-start` / `turn` / `accepted` 不受其影响。
+1. **宿主接管与全局暂停标记**：Go ACP 代理、Claude shim 与 Paseo 插件的 `agent.open.before` 都会向子进程注入 `NEXT_PROMPT_SHIM=1`。`next-prompt hook` 检测到 `NEXT_PROMPT_SHIM`（或旧名 `NP_SHADOW_SHIM`）、`LODY_TITLE_AGENT`、`disabled` 文件或 `NEXT_PROMPT_DISABLE`（Windows 下 Confer 等编排器用其静默暂停，`status`/`doctor`/`on` 均会提示该环境变量）时立即静默退出；协议命令 `turn-start` / `turn` / `accepted` 不受 `NEXT_PROMPT_SHIM` 影响，但受 `disabled` / `NEXT_PROMPT_DISABLE` 暂停控制。
 2. **短窗口内容去重**：针对同时读取多家 hook 文件的 harness（如 Grok），`hook` 在 `dedupe/` 下以 `sha1(sid|event|sha1(content))` 建立排他标记，20 秒内丢弃重复事件。
 
 ---
@@ -115,7 +118,7 @@
 ### 7.2 Go ACP 代理与 Claude Code Shim（`acp_*.go`、`claude_*.go`）
 
 - **ACP 代理（`next-prompt acp-shim` / `next-prompt np-acp`）**：挟持 `stdin`/`stdout` JSON-RPC 2.0 流；在 `initialize` 独立识别 agent 原生 `_meta.lody.promptSuggestions` 能力并按 `native_suggestions` 策略决定 `respect` / `shadow` / `override`；按 `session/prompt` 与 `session/update` 跟踪回合（跳过 `subagent` 元数据、遇 `tool_call` 重置片段、对 `>2 MB` 超大帧做免载荷分配的结构扫描与状态清理）；回合结束后异步预测并注入 `_lody/session/prompt_suggestion` 通知。非 ACP 调用（`--version`、`--help`、`--login` 等）、嵌套 `NEXT_PROMPT_SHIM=1` 或启动时暂停直接透传，且运行中执行 `next-prompt off` 会立即暂停并取消在途预测。
-- **Claude Code Shim（`next-prompt claude-shim`）**：按 `LODY_DATA_DIR/agent-binaries/claude-code/<ver>/<platform>/metadata.json`（及 `NEXT_PROMPT_CLAUDE_REAL` / `~/.local/bin` 回退）定位真实 `claude(.exe)`；非 `--output-format stream-json` 直接透传；流式模式下拦截 `user`/`assistant`/`result`/`prompt_suggestion`，遵守 `native_suggestions` 策略（`claude-np` 作为显式 opt-in 默认 `override` 并把原生建议记为 `prediction_alt`；`next-prompt native claude shadow` 保留原生建议仅后台对照，`respect` 或 `next-prompt off` 立即切回纯透传）。
+- **Claude Code Shim（`next-prompt claude-shim` / `runtime/launchers/np-claude`，兼容别名 `claude-np`）**：定位真实 `claude(.exe)` 时**最优先**使用 `NEXT_PROMPT_CLAUDE_REAL`（最高优先级覆盖），未设置时再扫描 `LODY_DATA_DIR/agent-binaries/claude-code/<ver>/<platform>/metadata.json`，最后回退到 `~/.local/bin/claude(.exe)`；非 `--output-format stream-json` 直接透传；流式模式下拦截 `user`/`assistant`/`result`/`prompt_suggestion`，遵守 `native_suggestions` 策略（`np-claude` / `claude-np` 作为显式 opt-in 默认 `override` 并把原生建议记为 `prediction_alt`；`next-prompt native claude shadow` 保留原生建议仅后台对照，`respect` 或 `next-prompt off` 立即切回纯透传）。
 
 ### 7.3 Lody 托管 Launcher（`lody_install.go`、`lody_launcher.go`）
 
@@ -126,12 +129,12 @@
 ### 7.4 Paseo 插件（`paseo_install.go` + `paseo-plugin/`）
 
 - `next-prompt install` 在排他锁下读取、备份并更新 `~/.paseo/config.json`：写入 `plugins.next-prompt`（首次默认 `enabled: true`，已有受管条目保留其 `enabled` 值，并严格校验归属以免误动非托管条目）。安装器不会擅自修改全局 `pluginsEnabled`；当 Paseo `0.18.1+` 的 `pluginsEnabled` 为 `false` 或缺失时仅打印提示，需用户自行开启并重启 Paseo。
-- `paseo-plugin/server/turn.ts` 按平台规则（含 Windows `;` 分隔与带引号 `PATH`、`next-prompt.exe`、`windowsHide: true`）解析 `next-prompt` 二进制，无 Python 回退。
+- `paseo-plugin/server/turn.ts` 按固定优先级解析核心命令：`NEXT_PROMPT_BIN` → `NEXT_PROMPT_SCRIPT`（可选配 `NEXT_PROMPT_PYTHON`；若仅设 `NEXT_PROMPT_PYTHON` 而未设 `NEXT_PROMPT_SCRIPT` 则直接抛错）→ `PATH`（含 Windows `;` 分隔与带引号 `PATH`/`Path`、`next-prompt.exe`）→ 各平台标准安装路径（无隐式 Python 回退），并以 `windowsHide: true` 启动子进程；`coreEnv()` 在调用核心 CLI 时会剥离 `NEXT_PROMPT_SHIM` / `NP_SHADOW_SHIM`。`index.server.ts` 注册 `agent.close.after` / `agent.archive.after` 钩子以中止在途预测子进程并清理活跃状态。
 
-### 7.5 T3 Code 加载时补丁（macOS Experimental，`t3-adapter/` + `bin/t3-np`）
+### 7.5 T3 Code 加载时补丁（macOS Experimental，`t3-adapter/` + `bin/np-t3`）
 
-- 使用已安装 T3 Code 的 Electron 运行时，以 `ELECTRON_RUN_AS_NODE=1` 和 `--import file://<percent-encoded-hook.mjs>` 启动独立服务端（端口 `3783`，`T3CODE_HOME=~/.t3-np`）。
-- `t3-adapter/hook.mjs` 通过 Node `module.registerHooks` 在内存中应用 `patch.mjs`（同时支持未压缩及压缩版 rolldown T3 Code Nightly bundle，并在生效前通过 `node --input-type=module --check` 校验 ESM 语法），不改动磁盘上的 `.app` 包；任意匹配点不唯一或语法校验未通过时安全跳过并记录状态到 `$NEXT_PROMPT_HOME/t3/hook.log`。
+- 使用已安装 T3 Code 的 Electron 运行时，以 `ELECTRON_RUN_AS_NODE=1` 和 `--import file://<percent-encoded-hook.mjs>` 启动独立服务端（端口 `NP_T3_PORT` 默认 `3783`，`T3CODE_HOME` 由 `NP_T3_HOME` 控制、默认 `~/.t3-np`，支持 `NP_T3_APP` / `NP_T3_LABEL` / `NP_T3_POLL`）。
+- `t3-adapter/hook.mjs` 通过 Node `module.registerHooks` 在内存中应用 `patch.mjs`（同时支持未压缩及压缩版 rolldown T3 Code Nightly bundle，并在生效前通过 `node --input-type=module --check` 校验 ESM 语法），不改动磁盘上的 `.app` 包；任意匹配点不唯一或语法校验未通过时安全跳过并记录状态到 `$NEXT_PROMPT_T3_STATE/hook.log`（默认 `$NEXT_PROMPT_HOME/t3/hook.log`）。
 
 #### T3 Code LaunchAgent 模板
 
@@ -147,7 +150,7 @@
   <key>ProgramArguments</key>
   <array>
     <string>/bin/sh</string>
-    <string><HOME>/.local/share/next-prompt/runtime/bin/t3-np</string>
+    <string><HOME>/.local/share/next-prompt/runtime/bin/np-t3</string>
     <string>service</string>
   </array>
   <key>RunAtLoad</key>
@@ -165,6 +168,8 @@
 </dict>
 </plist>
 ```
+
+> 说明：T3 Code 的 `~/.t3-np/userdata/settings.json` 推荐使用规范路径 `runtime/launchers/t3/devin` 与 `runtime/launchers/t3/agy`；旧别名 `runtime/bin/t3-np` 与 `runtime/launchers/t3-devin` 仍受兼容支持。
 
 ---
 
