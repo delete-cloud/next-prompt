@@ -217,7 +217,12 @@ func (a app) native(args []string) error {
 	if len(args) == 2 {
 		source, mode := args[0], args[1]
 		err := a.mutateConfig(func(cfg configuration) error {
-			entries := nativeSuggestionEntries(cfg)
+			var entries map[string]any
+			if raw, ok := cfg["native_suggestions"]; ok {
+				if err := json.Unmarshal(raw, &entries); err != nil || entries == nil {
+					return validateNativeSuggestions(cfg)
+				}
+			}
 			if entries == nil {
 				entries = map[string]any{}
 			}
@@ -238,7 +243,7 @@ func (a app) native(args []string) error {
 				return err
 			}
 			cfg["native_suggestions"] = data
-			return nil
+			return validateNativeSuggestions(cfg)
 		})
 		if err != nil {
 			return err
@@ -252,6 +257,9 @@ func (a app) native(args []string) error {
 	}
 	cfg, err := a.loadConfig()
 	if err != nil {
+		return err
+	}
+	if err := validateNativeSuggestions(cfg); err != nil {
 		return err
 	}
 	for _, source := range nativePolicySources(cfg) {

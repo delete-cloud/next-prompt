@@ -309,6 +309,8 @@ func (r *reportStats) tally(pred record, actual, verdict string, taken bool, whe
 			r.sent++
 		}
 	}
+	// Unnotified hook predictions stay in shadow even if manually pasted (taken), avoiding
+	// selection bias in handed precision while still counting taken/sent above.
 	if !compare && !predictionHanded(pred) {
 		r.shadow++
 		switch level {
@@ -384,6 +386,16 @@ func acceptedStopIDs(events []record) map[string]bool {
 }
 
 func (a app) report(days float64, show int, all, grade bool) error {
+	if err := validatePositiveDays(days); err != nil {
+		return err
+	}
+	if err := validateNonNegativeInt("show", show); err != nil {
+		return err
+	}
+	cfg, err := a.loadConfig()
+	if err != nil {
+		return err
+	}
 	events, merged, err := a.eventsWithEval()
 	if err != nil {
 		return err
@@ -393,15 +405,17 @@ func (a app) report(days float64, show int, all, grade bool) error {
 		return err
 	}
 	pairs, dangling := reportPairsWithIgnored(events, timestamp(time.Now())-days*86400, ignored)
-	cfg := a.config()
 	judges := loadJudges(merged, strings.Join(judgeChain(cfg), ","))
 	if grade {
 		var items []judgeItem
 		for _, pair := range pairs {
-			if !pair.typed(true) {
+			if !pair.typed(all) {
 				continue
 			}
 			for _, prediction := range append([]record{pair.primary}, pair.alternatives...) {
+				if prediction == nil || truthy(prediction["stale"]) {
+					continue
+				}
 				if text := str(prediction["text"]); text != "" && !unjudgeable(str(prediction["filter"])) {
 					items = append(items, judgeItem{judgeID{str(pair.stop["stop_id"]), text}, str(pair.prompt["prompt"])})
 				}
@@ -419,8 +433,8 @@ func (a app) report(days float64, show int, all, grade bool) error {
 		alt     string
 	}
 	type comparison struct {
-		primary, alt    reportStats
-		exposed, shadow int
+		primary, alt                reportStats
+		exposed, altExposed, shadow int
 	}
 	comparisons := make(map[comparisonKey]*comparison)
 	rows := make(map[string]*reportStats)
@@ -454,9 +468,16 @@ func (a app) report(days float64, show int, all, grade bool) error {
 				}
 				cmp.primary.pairs++
 				cmp.alt.pairs++
-				if primaryExposed {
+				altExposed := truthy(alt["delivered"])
+				switch {
+				case primaryExposed && !altExposed:
 					cmp.exposed++
-				} else {
+				case altExposed && !primaryExposed:
+					cmp.altExposed++
+				case primaryExposed && altExposed:
+					cmp.exposed++
+					cmp.altExposed++
+				default:
 					cmp.shadow++
 				}
 				cmp.primary.tally(pair.primary, actual, judges[judgeID{id, str(pair.primary["text"])}], false, when, true)
@@ -539,6 +560,10 @@ func (a app) report(days float64, show int, all, grade bool) error {
 		if cmp.exposed > 0 {
 			fmt.Printf("  note: primary was delivered on %d/%d turns (exposed=%d, shadow=%d; Tab-accept exposure bias favors primary over hidden %s)\n",
 				cmp.exposed, cmp.primary.pairs, cmp.exposed, cmp.shadow, key.alt)
+		}
+		if cmp.altExposed > 0 {
+			fmt.Printf("  note: %s was delivered on %d/%d turns (alt_exposed=%d, shadow=%d; Tab-accept exposure bias favors %s over hidden primary)\n",
+				key.alt, cmp.altExposed, cmp.primary.pairs, cmp.altExposed, cmp.shadow, key.alt)
 		}
 	}
 	if show != 0 {

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -670,5 +671,111 @@ func TestLegacyCustomIgnoresMalformedSiblingProviderAndConcurrentMerge(t *testin
 	}, strings.NewReader(""), &out, false)
 	if err == nil || !strings.Contains(err.Error(), "concurrent edit") {
 		t.Fatalf("expected CAS conflict error on same provider, got %v", err)
+	}
+}
+
+func TestSetupProbeRejectsEmptyTruncatedAndErrorText(t *testing.T) {
+	mode := "empty"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch mode {
+		case "empty":
+			fmt.Fprint(w, `{"model":"m","choices":[{"message":{"content":"<next></next>"},"finish_reason":"stop"}]}`)
+		case "truncated":
+			fmt.Fprint(w, `{"model":"m","choices":[{"message":{"content":""},"finish_reason":"length"}]}`)
+		case "error_text":
+			fmt.Fprint(w, `{"model":"m","choices":[{"message":{"content":"<next>API error: secret-upstream-token</next>"},"finish_reason":"stop"}]}`)
+		}
+	}))
+	defer srv.Close()
+
+	for _, tc := range []string{"empty", "truncated", "error_text"} {
+		t.Run(tc, func(t *testing.T) {
+			mode = tc
+			a := newTestSetupApp(t)
+			var out bytes.Buffer
+			err := a.runSetup(setupOptions{
+				provider: "custom",
+				protocol: "chat",
+				baseURL:  srv.URL,
+				model:    "m",
+			}, strings.NewReader(""), &out, false)
+			if err == nil || !strings.Contains(err.Error(), "probe failed") {
+				t.Fatalf("mode=%s: expected probe failure, got err=%v out=%s", tc, err, out.String())
+			}
+			if strings.Contains(err.Error(), "secret-upstream-token") || strings.Contains(out.String(), "secret-upstream-token") {
+				t.Fatalf("mode=%s: leaked raw response text: err=%v out=%s", tc, err, out.String())
+			}
+			if exists(a.path("config.json")) {
+				t.Fatalf("mode=%s: failed probe must not write config.json", tc)
+			}
+		})
+	}
+}
+
+func TestSetupInteractiveBaseURLPreservesOfficialURLOverAmbientEnv(t *testing.T) {
+	a := newTestSetupApp(t)
+	t.Setenv("OPENAI_BASE_URL", "https://proxy.example.com")
+	t.Setenv("OPENAI_API_KEY", "")
+
+	// Interactive openai setup:
+	// 1) Base URL: type official https://api.openai.com (origin changed from proxy.example.com!)
+	// 2) Origin changed API key: "none"
+	// 3) Model: gpt-4.1-mini
+	// 4) Install: n
+	input := strings.Join([]string{"https://api.openai.com", "none", "gpt-4.1-mini", "n"}, "\n") + "\n"
+	var out bytes.Buffer
+	err := a.runSetup(setupOptions{
+		provider: "openai",
+		noProbe:  true,
+	}, strings.NewReader(input), &out, true)
+	if err != nil {
+		t.Fatalf("interactive openai setup failed: %v\nout=%s", err, out.String())
+	}
+	cfg, err := a.loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, ok, err := loadProviderEntry("openai", cfg)
+	if err != nil || !ok {
+		t.Fatalf("loadProviderEntry(openai): ok=%v err=%v", ok, err)
+	}
+	if entry.BaseURL != "https://api.openai.com" {
+		t.Fatalf("expected official URL preserved to override OPENAI_BASE_URL, got BaseURL=%q", entry.BaseURL)
+	}
+
+	// Without OPENAI_BASE_URL set, resetting from custom URL back to official URL clears entry.BaseURL.
+	a2 := newTestSetupApp(t)
+	t.Setenv("OPENAI_BASE_URL", "")
+	if err := a2.updateConfig("providers", map[string]providerConfig{"openai": {BaseURL: "https://proxy.example.com"}}); err != nil {
+		t.Fatal(err)
+	}
+	var out2 bytes.Buffer
+	err = a2.runSetup(setupOptions{
+		provider: "openai",
+		noProbe:  true,
+	}, strings.NewReader(input), &out2, true)
+	if err != nil {
+		t.Fatalf("interactive openai reset failed: %v\nout=%s", err, out2.String())
+	}
+	cfg2, err := a2.loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry2, _, err := loadProviderEntry("openai", cfg2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entry2.BaseURL != "" {
+		t.Fatalf("expected BaseURL cleared when OPENAI_BASE_URL is unset, got %q", entry2.BaseURL)
+	}
+}
+
+func TestDescribeProviderTargetNormalizesSchemelessOllamaHost(t *testing.T) {
+	t.Setenv("OLLAMA_HOST", "127.0.0.1:11434")
+	t.Setenv("OLLAMA_API_KEY", "")
+	summary := describeProviderTarget("ollama", configuration{})
+	if strings.Contains(summary, "<invalid-url>") || !strings.Contains(summary, "http://127.0.0.1:11434") {
+		t.Fatalf("describeProviderTarget(ollama) = %q, want normalized http://127.0.0.1:11434", summary)
 	}
 }

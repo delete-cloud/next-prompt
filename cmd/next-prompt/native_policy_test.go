@@ -280,6 +280,23 @@ func TestNativeCommand(t *testing.T) {
 	if got := nativeSuggestionEntries(cfg); len(got) != 1 || got["agy"] != "shadow" {
 		t.Fatalf("native_suggestions after default = %v", got)
 	}
+
+	// Invalid native_suggestions must fail loudly on inspect instead of silently showing defaults.
+	for _, raw := range []string{`"respect"`, `{"claude":"native"}`, `{"Claude":"respect"}`, `{"claude":1}`} {
+		badApp := freshApp(t)
+		t.Setenv("NEXT_PROMPT_HOME", badApp.data)
+		writePolicyConfig(t, badApp, `{"native_suggestions":`+raw+`}`)
+		if code, out := runNative(t); code == 0 {
+			t.Fatalf("native inspect with invalid %s exited 0, out=%q", raw, out)
+		}
+	}
+	// Non-object native_suggestions must also fail loudly on set instead of silently wiping it.
+	badObj := freshApp(t)
+	t.Setenv("NEXT_PROMPT_HOME", badObj.data)
+	writePolicyConfig(t, badObj, `{"native_suggestions":"respect"}`)
+	if code, out := runNative(t, "claude", "override"); code == 0 {
+		t.Fatalf("native set over non-object native_suggestions exited 0, out=%q", out)
+	}
 }
 
 // ---------------------------------------------------------------- suggest checkpoints

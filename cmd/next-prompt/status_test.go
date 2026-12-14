@@ -1,0 +1,210 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+func TestStatusDisableEnvCorruptConfigShimLabelTailErrorsAndT3Env(t *testing.T) {
+	clearModelEnv(t)
+	t.Setenv("NP_SHADOW_T3_STATE", "")
+
+	t.Run("NEXT_PROMPT_DISABLE reflected in status and on warns", func(t *testing.T) {
+		a := app{home: t.TempDir(), data: t.TempDir()}
+		t.Setenv("NEXT_PROMPT_HOME", a.data)
+		t.Setenv("HOME", a.home)
+		t.Setenv("NEXT_PROMPT_DISABLE", "1")
+
+		out, err := captureStdout(t, a.status)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out, "DISABLED") || !strings.Contains(out, "NEXT_PROMPT_DISABLE") {
+			t.Fatalf("status did not report NEXT_PROMPT_DISABLE pause:\n%s", out)
+		}
+
+		// next-prompt on must warn that NEXT_PROMPT_DISABLE is still set.
+		var code int
+		onOut, err := captureStdout(t, func() error {
+			code = run([]string{"on"})
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if code != 0 || !strings.Contains(onOut, "NEXT_PROMPT_DISABLE") {
+			t.Fatalf("next-prompt on did not warn about NEXT_PROMPT_DISABLE: code=%d out=%q", code, onOut)
+		}
+	})
+
+	t.Run("corrupt config fails loudly without writing errors.log", func(t *testing.T) {
+		a := app{home: t.TempDir(), data: t.TempDir()}
+		if err := os.WriteFile(a.path("config.json"), []byte("{corrupt"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.status(); err == nil {
+			t.Fatalf("status() unexpectedly succeeded on corrupt config.json")
+		}
+		if exists(a.path("errors.log")) {
+			t.Fatalf("status() wrote errors.log on corrupt config.json")
+		}
+	})
+
+	t.Run("claude-np labeled Claude shim not ACP adapter", func(t *testing.T) {
+		a := app{home: t.TempDir(), data: t.TempDir()}
+		launcherName := "claude-np"
+		if runtime.GOOS == "windows" {
+			launcherName = "claude-np.cmd"
+		}
+		launcherPath := a.path(filepath.Join("runtime", "launchers", launcherName))
+		if err := os.MkdirAll(filepath.Dir(launcherPath), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(launcherPath, []byte("stub\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		out, err := captureStdout(t, a.status)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(out, "ACP adapter "+launcherName) {
+			t.Fatalf("status mislabeled %s as ACP adapter:\n%s", launcherName, out)
+		}
+		if !strings.Contains(out, "Claude shim "+launcherName) {
+			t.Fatalf("status missing Claude shim label for %s:\n%s", launcherName, out)
+		}
+	})
+
+	t.Run("errors.log read via tail and NP_SHADOW_T3_STATE honored", func(t *testing.T) {
+		a := app{home: t.TempDir(), data: t.TempDir()}
+		var b strings.Builder
+		for i := 0; i < 2000; i++ {
+			fmt.Fprintf(&b, "2026-12-14T00:00:00 hook \"padding error line %04d %s\"\n", i, strings.Repeat("x", 60))
+		}
+		for i := 1; i <= 5; i++ {
+			fmt.Fprintf(&b, "2026-12-14T01:00:0%d final-err-%d\n", i, i)
+		}
+		if err := os.WriteFile(a.path("errors.log"), []byte(b.String()), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t3Dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(t3Dir, "hook.log"), []byte("2026-12-14T01:00:00Z hook patched v1.2.3\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("NP_SHADOW_T3_STATE", t3Dir)
+
+		out, err := captureStdout(t, a.status)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out, "final-err-5") || strings.Contains(out, "padding error line 0000") {
+			t.Fatalf("status did not show last 5 lines from errors.log tail:\n%s", out)
+		}
+		if !strings.Contains(out, "T3 Code patch  applied (v1.2.3") {
+			t.Fatalf("status did not honor NP_SHADOW_T3_STATE:\n%s", out)
+		}
+	})
+}
+
+func TestMainFlagValidationHistoryAndHelpUsage(t *testing.T) {
+	clearModelEnv(t)
+	a := app{home: t.TempDir(), data: t.TempDir()}
+	t.Setenv("NEXT_PROMPT_HOME", a.data)
+	t.Setenv("HOME", a.home)
+
+	// 1. Positive-finite --days across prune, doctor, report, seed, replay.
+	for _, cmd := range []string{"prune", "doctor", "report", "seed", "replay"} {
+		for _, bad := range []string{"0", "-5", "NaN", "Inf", "-Inf"} {
+			args := []string{cmd, "--days", bad}
+			if cmd == "replay" {
+				args = append(args, "--models", "magpie:a,magpie:b")
+			}
+			if code := run(args); code != 2 {
+				t.Errorf("run(%v) = %d, want 2", args, code)
+			}
+		}
+	}
+
+	// 2. Non-negative --show (report) and --limit (replay).
+	if code := run([]string{"report", "--show", "-5"}); code != 2 {
+		t.Errorf("report --show -5 exit = %d, want 2", code)
+	}
+	if code := run([]string{"replay", "--models", "magpie:a,magpie:b", "--limit", "-5"}); code != 2 {
+		t.Errorf("replay --limit -5 exit = %d, want 2", code)
+	}
+
+	// 3. history dedupes and trims trailing empty comma, rejects bare comma, fails on corrupt config.
+	if err := a.history([]string{"recall,recall"}); err != nil {
+		t.Fatalf("history recall,recall err = %v", err)
+	}
+	cfg, err := a.loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := historyOrder(cfg); len(got) != 1 || got[0] != "recall" {
+		t.Fatalf("history recall,recall stored %v, want [recall]", got)
+	}
+	if err := a.history([]string{"recall,"}); err != nil {
+		t.Fatalf("history recall, err = %v", err)
+	}
+	cfg, _ = a.loadConfig()
+	if got := historyOrder(cfg); len(got) != 1 || got[0] != "recall" {
+		t.Fatalf("history recall, stored %v, want [recall]", got)
+	}
+	if err := a.history([]string{","}); err == nil {
+		t.Fatalf("history ',' unexpectedly succeeded")
+	}
+
+	// 4. Per-command --help prints positional argument usage.
+	for cmd, wantSubstr := range map[string]string{
+		"native":   "<source>",
+		"notify":   "<on|off>",
+		"ignore":   "<session-id>",
+		"accepted": "<stop-id>",
+		"model":    "<id",
+		"judge":    "<id",
+		"history":  "recall",
+		"models":   "<filter>",
+		"probe":    "<id>",
+	} {
+		out, err := captureStdout(t, func() error {
+			if code := run([]string{cmd, "--help"}); code != 0 {
+				return fmt.Errorf("%s --help exited %d", cmd, code)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out, wantSubstr) {
+			t.Errorf("%s --help missing positional usage %q:\n%s", cmd, wantSubstr, out)
+		}
+	}
+
+	// 5. Windows notify on prints a clear warning; non-Windows / off stay concise.
+	if got := notifyStatusLine("windows", "on"); !strings.Contains(got, "not supported on Windows") {
+		t.Errorf("notifyStatusLine(windows, on) = %q, want Windows warning", got)
+	}
+	if got := notifyStatusLine("windows", "off"); got != "notifications off" {
+		t.Errorf("notifyStatusLine(windows, off) = %q, want 'notifications off'", got)
+	}
+	if got := notifyStatusLine("darwin", "on"); got != "notifications on" {
+		t.Errorf("notifyStatusLine(darwin, on) = %q, want 'notifications on'", got)
+	}
+
+	// 6. history inspect fails loudly on corrupt config.json without creating errors.log.
+	bad := app{home: t.TempDir(), data: t.TempDir()}
+	if err := os.WriteFile(bad.path("config.json"), []byte("{corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := bad.history(nil); err == nil {
+		t.Fatalf("history(nil) unexpectedly succeeded on corrupt config.json")
+	}
+	if exists(bad.path("errors.log")) {
+		t.Fatalf("history(nil) wrote errors.log on corrupt config.json")
+	}
+}

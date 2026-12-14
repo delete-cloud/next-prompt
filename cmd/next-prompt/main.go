@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -183,7 +184,7 @@ func run(args []string) int {
 	}
 	positional, err := parseOptions(flags, args[1:])
 	if errors.Is(err, flag.ErrHelp) {
-		fmt.Printf("usage: next-prompt %s [options]\n", cmd)
+		fmt.Println(commandUsage(cmd))
 		flags.SetOutput(os.Stdout)
 		flags.PrintDefaults()
 		return 0
@@ -200,6 +201,18 @@ func run(args []string) int {
 			err = fmt.Errorf("notify state must be on or off")
 		case cmd == "native":
 			err = validNativeCommand(positional)
+		case (cmd == "prune" || cmd == "doctor" || cmd == "report") && validatePositiveDays(reportDays) != nil:
+			err = validatePositiveDays(reportDays)
+		case cmd == "report" && validateNonNegativeInt("show", show) != nil:
+			err = validateNonNegativeInt("show", show)
+		case cmd == "seed" && validatePositiveDays(seedDays) != nil:
+			err = validatePositiveDays(seedDays)
+		case cmd == "replay" && validatePositiveDays(replay.days) != nil:
+			err = validatePositiveDays(replay.days)
+		case cmd == "replay" && validateNonNegativeInt("limit", replay.limit) != nil:
+			err = validateNonNegativeInt("limit", replay.limit)
+		case cmd == "probe" && runs <= 0:
+			err = fmt.Errorf("--runs must be a positive integer, got %d", runs)
 		}
 	}
 	if err != nil {
@@ -259,6 +272,8 @@ func run(args []string) int {
 		if err == nil {
 			if cmd == "off" {
 				fmt.Println("paused")
+			} else if _, _, envVar := a.pauseDetail(); envVar != "" {
+				fmt.Printf("enabled (warning: %s is still set in the environment, so next-prompt remains paused until it is unset)\n", envVar)
 			} else {
 				fmt.Println("enabled")
 			}
@@ -266,7 +281,7 @@ func run(args []string) int {
 	case "notify":
 		err = a.toggle("notify", positional[0] == "on")
 		if err == nil {
-			fmt.Println("notifications " + positional[0])
+			fmt.Println(notifyStatusLine(runtime.GOOS, positional[0]))
 		}
 	case "history":
 		err = a.history(positional)
@@ -275,7 +290,7 @@ func run(args []string) int {
 	case "models":
 		err = a.models(positional, provider, all)
 	case "probe":
-		a.probe(positional, runs)
+		err = a.probe(positional, runs)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -313,6 +328,70 @@ func parseOptions(flags *flag.FlagSet, args []string) ([]string, error) {
 		options = append(options, args[i])
 	}
 	return positional, flags.Parse(options)
+}
+
+func commandUsage(cmd string) string {
+	switch cmd {
+	case "native":
+		return "usage: next-prompt native [<source> <respect|shadow|override|default>]"
+	case "notify":
+		return "usage: next-prompt notify <on|off>"
+	case "ignore":
+		return "usage: next-prompt ignore [options] <session-id>..."
+	case "accepted":
+		return "usage: next-prompt accepted [options] <stop-id>"
+	case "model":
+		return "usage: next-prompt model [<id[,fallback...]|default|off|none>]"
+	case "judge":
+		return "usage: next-prompt judge [<id[,fallback...]|default|off|none>]"
+	case "history":
+		return "usage: next-prompt history [<recall|none|hook>]"
+	case "models":
+		return "usage: next-prompt models [options] [<filter>]"
+	case "probe":
+		return "usage: next-prompt probe [options] [<id>...]"
+	case "worker":
+		return "usage: next-prompt worker <job-file>"
+	default:
+		return fmt.Sprintf("usage: next-prompt %s [options]", cmd)
+	}
+}
+
+func notifyStatusLine(goos, state string) string {
+	if goos == "windows" && state == "on" {
+		return "notifications on (warning: desktop notifications are not supported on Windows and have no effect)"
+	}
+	return "notifications " + state
+}
+
+func validatePositiveDays(days float64) error {
+	if math.IsNaN(days) || math.IsInf(days, 0) || days <= 0 {
+		return fmt.Errorf("--days must be a finite positive number, got %v", days)
+	}
+	return nil
+}
+
+func validateNonNegativeInt(name string, v int) error {
+	if v < 0 {
+		return fmt.Errorf("--%s must be non-negative, got %d", name, v)
+	}
+	return nil
+}
+
+func dedupeStrings(items []string) []string {
+	if len(items) <= 1 {
+		return items
+	}
+	seen := make(map[string]bool, len(items))
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		if seen[item] {
+			continue
+		}
+		seen[item] = true
+		out = append(out, item)
+	}
+	return out
 }
 
 func setFlag(flags *flag.FlagSet, name string) bool {
@@ -445,12 +524,14 @@ func (a app) history(order []string) error {
 	if len(order) > 0 {
 		var providers []string
 		if !includes([]string{"none", "hook", ""}, strings.ToLower(trim(order[0]))) {
-			providers = strings.Split(order[0], ",")
+			providers = dedupeStrings(commaList(order[0]))
+			if len(providers) == 0 {
+				return errors.New("invalid history provider list (expected recall, none, or hook)")
+			}
 			var unknown []string
-			for i, name := range providers {
-				providers[i] = trim(name)
-				if providers[i] != "recall" {
-					unknown = append(unknown, providers[i])
+			for _, name := range providers {
+				if name != "recall" {
+					unknown = append(unknown, name)
 				}
 			}
 			if len(unknown) > 0 {
@@ -464,6 +545,10 @@ func (a app) history(order []string) error {
 			return err
 		}
 	}
-	fmt.Println("session history: " + strings.Join(append(historyOrder(a.config()), "the hooks' own log"), ", "))
+	cfg, err := a.loadConfig()
+	if err != nil {
+		return err
+	}
+	fmt.Println("session history: " + strings.Join(append(historyOrder(cfg), "the hooks' own log"), ", "))
 	return nil
 }

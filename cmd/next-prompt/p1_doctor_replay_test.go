@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -541,5 +542,88 @@ func TestWorkflowsPinnedActionV7AndGo127(t *testing.T) {
 	}
 	if !strings.Contains(string(gomod), "go 1.21") {
 		t.Errorf("go.mod should keep go 1.21 minimum compatibility")
+	}
+}
+
+func TestReplayShadowExcludesDeliveredAltDedupesModelsAndFailsOnCorruptConfig(t *testing.T) {
+	clearModelEnv(t)
+	var reqModels []string
+	var reqMu sync.Mutex
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		reqMu.Lock()
+		if strings.Contains(string(raw), `"model":"m1"`) {
+			reqModels = append(reqModels, "m1")
+		} else if strings.Contains(string(raw), `"model":"m2"`) {
+			reqModels = append(reqModels, "m2")
+		}
+		reqMu.Unlock()
+		fmt.Fprint(w, `{"model":"m","choices":[{"message":{"content":"<next>继续</next>"}}]}`)
+	}))
+	defer server.Close()
+	t.Setenv("MAGPIE_BASE_URL", server.URL)
+	t.Setenv("MAGPIE_API_KEY", "fixture")
+
+	a := app{home: t.TempDir(), data: t.TempDir()}
+	now := timestamp(time.Now())
+	lodyHost := record{"host": "lody", "chain": []any{"claude", "Lody Helper"}}
+	if err := a.append(
+		// Turn A: primary shadow, alt delivered=true -> MUST be excluded from shadow scope.
+		record{"v": 1, "kind": "stop", "ts": now - 60, "stop_id": "ta", "sid": "sa", "source": "claude", "host": lodyHost, "assistant": "done"},
+		record{"v": 1, "kind": "prediction", "ts": now - 59, "stop_id": "ta", "sid": "sa", "source": "claude", "text": "继续", "shadow": true},
+		record{"v": 1, "kind": "prediction_alt", "ts": now - 59, "stop_id": "ta", "sid": "sa", "source": "claude", "model_id": nativeClaudeModel, "text": "原生", "delivered": true},
+		record{"v": 1, "kind": "prompt", "ts": now - 58, "sid": "sa", "source": "claude", "host": lodyHost, "prompt": "原生"},
+		// Turn B: primary shadow, alt delivered=false -> stays eligible.
+		record{"v": 1, "kind": "stop", "ts": now - 40, "stop_id": "tb", "sid": "sb", "source": "claude", "host": lodyHost, "assistant": "done"},
+		record{"v": 1, "kind": "prediction", "ts": now - 39, "stop_id": "tb", "sid": "sb", "source": "claude", "text": "跑测试", "shadow": true},
+		record{"v": 1, "kind": "prediction_alt", "ts": now - 39, "stop_id": "tb", "sid": "sb", "source": "claude", "model_id": nativeClaudeModel, "text": "原生", "delivered": false},
+		record{"v": 1, "kind": "prompt", "ts": now - 38, "sid": "sb", "source": "claude", "host": lodyHost, "prompt": "跑测试"},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	// Duplicate models (--models a,a) must fail the < 2 distinct models check.
+	if err := a.replay(replayOptions{models: "magpie:m1,magpie:m1", scope: "shadow", days: 7, limit: 10}); err == nil {
+		t.Fatalf("replay --models magpie:m1,magpie:m1 unexpectedly succeeded")
+	}
+	if len(reqModels) != 0 {
+		t.Fatalf("duplicate-model replay made %d requests, want 0", len(reqModels))
+	}
+
+	// Negative limit and non-positive days must fail.
+	if err := a.replay(replayOptions{models: "magpie:m1,magpie:m2", scope: "shadow", days: 7, limit: -1}); err == nil {
+		t.Fatalf("replay with negative --limit unexpectedly succeeded")
+	}
+	if err := a.replay(replayOptions{models: "magpie:m1,magpie:m2", scope: "shadow", days: -1, daysSet: true, limit: 10}); err == nil {
+		t.Fatalf("replay with negative --days unexpectedly succeeded")
+	}
+
+	// --models m1,m2,m1 dedupes to 2 models and shadow scope excludes Turn A (alt delivered=true), keeping only Turn B.
+	out, err := captureStdout(t, func() error {
+		return a.replay(replayOptions{models: "magpie:m1,magpie:m2,magpie:m1", scope: "shadow", days: 7, limit: 10})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "scope=shadow: 1 eligible turns") || !strings.Contains(out, "replaying 1 turns x 2 models = 2 requests") {
+		t.Fatalf("unexpected shadow/dedupe replay output:\n%s", out)
+	}
+	reqMu.Lock()
+	gotModels := append([]string(nil), reqModels...)
+	reqMu.Unlock()
+	if len(gotModels) != 2 {
+		t.Fatalf("expected 2 deduped requests, got %v", gotModels)
+	}
+
+	// Corrupt config.json fails loudly without writing errors.log.
+	bad := app{home: t.TempDir(), data: t.TempDir()}
+	if err := os.WriteFile(bad.path("config.json"), []byte("{corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := bad.replay(replayOptions{models: "magpie:m1,magpie:m2", scope: "all", days: 7, limit: 10}); err == nil {
+		t.Fatalf("replay should fail loudly on corrupt config.json")
+	}
+	if exists(bad.path("errors.log")) {
+		t.Fatalf("replay must not write errors.log on corrupt config.json")
 	}
 }

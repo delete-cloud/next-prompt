@@ -2,7 +2,7 @@ package main
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -29,8 +29,37 @@ func modelEndpoint(id string, cfg configuration) (llm.Target, string, error) {
 	if target.Provider == "" {
 		target.Provider, model, _ = strings.Cut(model, ":")
 	}
+	if model == "" {
+		return target, "", fmt.Errorf("invalid model ID %q: missing model name", id)
+	}
 	target.Model = ""
 	return target, model, nil
+}
+
+// probeFailureReason returns a non-empty failure reason when a live probe prediction did not
+// produce a usable response (missing/empty text or empty/truncated/error_text filter).
+func probeFailureReason(rec record) string {
+	filter := str(rec["filter"])
+	if rec["text"] == nil {
+		if msg := str(rec["error"]); msg != "" {
+			return msg
+		}
+		if filter != "" {
+			return filter
+		}
+		return "no response text"
+	}
+	switch filter {
+	case "empty", "truncated", "error_text":
+		return "model returned " + filter + " response"
+	}
+	if str(rec["text"]) == "" {
+		if filter != "" {
+			return "model returned empty response (" + filter + ")"
+		}
+		return "model returned empty response"
+	}
+	return ""
 }
 
 func listModels(target llm.Target) ([]llm.Model, error) {
@@ -41,7 +70,10 @@ func listModels(target llm.Target) ([]llm.Model, error) {
 }
 
 func (a app) model(key string, options []string) error {
-	cfg := a.config()
+	cfg, err := a.loadConfig()
+	if err != nil {
+		return err
+	}
 	if len(options) != 0 {
 		value := options[0]
 		var ids []string
@@ -58,7 +90,10 @@ func (a app) model(key string, options []string) error {
 		if err := a.updateConfig(key, stored); err != nil {
 			return err
 		}
-		cfg = a.config()
+		cfg, err = a.loadConfig()
+		if err != nil {
+			return err
+		}
 	}
 	chain := modelChain(cfg)
 	if len(chain) == 0 {
@@ -68,9 +103,14 @@ func (a app) model(key string, options []string) error {
 	} else {
 		fmt.Printf("model: %s  (fallbacks: %s)\n", chain[0], strings.Join(chain[1:], ", "))
 	}
+	var explicitJudge []string
+	if value := env("JUDGE"); value != "" {
+		explicitJudge = commaList(value)
+	} else {
+		explicitJudge = configList(cfg["judge"])
+	}
 	follows := ""
-	var storedJudge any
-	if json.Unmarshal(cfg["judge"], &storedJudge) != nil || !truthy(storedJudge) {
+	if len(explicitJudge) == 0 {
 		follows = "  (follows the prediction model)"
 	}
 	fmt.Printf("judge (standard v2): %s%s\n", stringOr(strings.Join(judgeChain(cfg), ", "), "none"), follows)
@@ -83,8 +123,7 @@ func checkModelIDs(cfg configuration, ids []string) error {
 	for _, id := range ids {
 		target, model, err := modelEndpoint(id, cfg)
 		if err != nil {
-			fmt.Printf("could not list the endpoint's models (%s); ids not checked\n", runePrefix(err.Error(), 120))
-			continue
+			return err
 		}
 		items, checked := known[target]
 		if !checked {
@@ -103,6 +142,16 @@ func checkModelIDs(cfg configuration, ids []string) error {
 		return fmt.Errorf("not offered by the endpoint: %s\nrun `next-prompt models` to see what is", strings.Join(bad, ", "))
 	}
 	return nil
+}
+
+func isBareEnvModel(id string) bool {
+	if id == "" {
+		return true
+	}
+	name := strings.TrimSuffix(id, ":nothink")
+	prefix, _, qualified := strings.Cut(name, ":")
+	_, known := llm.Providers[prefix]
+	return !qualified || !known
 }
 
 func resolveModelsTarget(provider, primary string, cfg configuration) (llm.Target, error) {
@@ -132,7 +181,10 @@ func resolveModelsTarget(provider, primary string, cfg configuration) (llm.Targe
 }
 
 func (a app) models(options []string, provider string, all bool) error {
-	cfg := a.config()
+	cfg, err := a.loadConfig()
+	if err != nil {
+		return err
+	}
 	chain := modelChain(cfg)
 	var primary string
 	if len(chain) > 0 {
@@ -156,8 +208,9 @@ func (a app) models(options []string, provider string, all bool) error {
 			}
 		}
 	}
+	hasFilter := len(options) > 0 && options[0] != ""
 	shown := items
-	if len(options) > 0 && options[0] != "" {
+	if hasFilter {
 		shown = nil
 		search := strings.ToLower(options[0])
 		for _, item := range items {
@@ -176,21 +229,46 @@ func (a app) models(options []string, provider string, all bool) error {
 			shown = groups
 		}
 	}
-	for _, item := range shown {
-		fmt.Printf("%s %-58s %s\n", stringOr(marks[item.ID], " "), item.ID, item.DisplayName)
+	trimmedProvider := strings.ToLower(trim(provider))
+	bareEnv := trimmedProvider == "" && ((primary != "" && isBareEnvModel(primary)) ||
+		(primary == "" && env("BASE_URL") != "" && env("TOKEN") != ""))
+	displayPrefix := target.Provider
+	if bareEnv {
+		displayPrefix = ""
 	}
-	fmt.Printf("\n%d of %d models.  * primary   f fallback\n", len(shown), len(items))
+	for _, item := range shown {
+		displayID := item.ID
+		if displayPrefix != "" {
+			displayID = displayPrefix + ":" + item.ID
+		}
+		fmt.Printf("%s %-58s %s\n", stringOr(marks[item.ID], " "), displayID, item.DisplayName)
+	}
+	hint := ""
+	if !hasFilter && len(shown) < len(items) {
+		hint = "  (pass --all to list all models)"
+	}
+	fmt.Printf("\n%d of %d models.%s  * primary   f fallback\n", len(shown), len(items), hint)
 	fmt.Println("`next-prompt probe <id> ...` sends one test prediction to each and times it.")
 	fmt.Println("`<id>:nothink` anywhere an id goes asks that model without its reasoning step (faster where it has one).")
 	return nil
 }
 
-func (a app) probe(ids []string, runs int) {
-	cfg := a.config()
+func (a app) probe(ids []string, runs int) error {
+	cfg, err := a.loadConfig()
+	if err != nil {
+		return err
+	}
 	if len(ids) == 0 {
 		ids = modelChain(cfg)
 	}
+	if len(ids) == 0 {
+		return errors.New("no model configured; run `next-prompt setup` or pass model IDs")
+	}
+	if runs <= 0 {
+		return fmt.Errorf("--runs must be a positive integer, got %d", runs)
+	}
 	fmt.Printf("%-52s %7s %8s  %s\n", "model", "ms", "out-tok", "answer")
+	succeeded := 0
 	for _, id := range ids {
 		for i := 0; i < runs; i++ {
 			rec := predict(context.Background(), probePrompt, "", []string{id}, cfg, 45*time.Second, 2)
@@ -204,9 +282,16 @@ func (a app) probe(ids []string, runs int) {
 			if reason := str(rec["filter"]); reason != "" {
 				filtered = " [filtered: " + reason + "]"
 			}
-			usage := rec["usage"].(llm.Usage)
+			usage, _ := rec["usage"].(llm.Usage)
 			fmt.Printf("%-52s %7d %8d  %s%s\n", idDisplay, rec["ms"], usage.OutputTokens,
 				pythonRepr(runePrefix(str(rec["text"]), 60)), filtered)
+			if probeFailureReason(rec) == "" {
+				succeeded++
+			}
 		}
 	}
+	if succeeded == 0 {
+		return errors.New("all probes failed")
+	}
+	return nil
 }

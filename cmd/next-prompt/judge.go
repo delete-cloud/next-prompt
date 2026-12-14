@@ -37,10 +37,10 @@ type judgeResult struct {
 	model   string
 }
 
-var verdictPattern = regexp.MustCompile("SAME|PARTIAL|DIFFERENT")
+var verdictPattern = regexp.MustCompile(`\b(?:SAME|PARTIAL|DIFFERENT)\b`)
 
 func unjudgeable(reason string) bool {
-	return includes([]string{"none", "empty", "api_error", "daily_cap", "truncated", "no_assistant"}, reason)
+	return includes([]string{"none", "empty", "api_error", "daily_cap", "truncated", "no_assistant", "stale"}, reason)
 }
 
 func canonicalJudge(key string) string {
@@ -69,11 +69,17 @@ func judgeContexts(events []record) map[string]judgeContext {
 	contexts := make(map[string]judgeContext)
 	prompts := make(map[string]string)
 	for _, e := range events {
+		sid := str(e["sid"])
 		switch e["kind"] {
 		case "prompt":
-			prompts[str(e["sid"])] = str(e["prompt"])
+			prompts[sid] = str(e["prompt"])
+		case "start":
+			delete(prompts, sid)
 		case "stop":
-			contexts[str(e["stop_id"])] = judgeContext{prompts[str(e["sid"])], str(e["assistant"])}
+			contexts[str(e["stop_id"])] = judgeContext{prompts[sid], str(e["assistant"])}
+			if !nonSupersedingStop(e) && !truthy(e["continuation"]) {
+				delete(prompts, sid)
+			}
 		}
 	}
 	return contexts
@@ -102,7 +108,7 @@ func (a app) judgeOne(ctx context.Context, cfg configuration, chain []string, in
 		if len(verdicts) > 0 {
 			return judgeResult{verdicts[len(verdicts)-1], stringOr(result.Model, model)}
 		}
-		break
+		a.logError("judge", fmt.Errorf("%s: no verdict in judge response", model))
 	}
 	return judgeResult{}
 }
@@ -179,6 +185,9 @@ func (a app) judgeNew(items []judgeItem, cfg configuration, judges map[judgeID]s
 		}
 		judges[item.judgeID] = result.verdict
 		count++
+	}
+	if len(todo) > count {
+		fmt.Fprintf(os.Stderr, "warning: %d of %d predictions could not be judged\n", len(todo)-count, len(todo))
 	}
 	return count, nil
 }

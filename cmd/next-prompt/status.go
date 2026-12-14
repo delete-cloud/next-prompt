@@ -15,7 +15,7 @@ import (
 )
 
 func t3PatchState(a app) string {
-	stateDir := stringOr(os.Getenv("NEXT_PROMPT_T3_STATE"), a.path("t3"))
+	stateDir := stringOr(env("T3_STATE"), a.path("t3"))
 	data, err := os.ReadFile(filepath.Join(stateDir, "hook.log"))
 	if err != nil {
 		return ""
@@ -40,11 +40,24 @@ func t3PatchState(a app) string {
 	return fmt.Sprintf("ERROR at %s: %s", when, runePrefix(what, 200))
 }
 
+func (a app) pauseDetail() (paused, viaFile bool, envVar string) {
+	viaFile = exists(a.path("disabled"))
+	switch {
+	case os.Getenv("NEXT_PROMPT_DISABLE") != "":
+		envVar = "NEXT_PROMPT_DISABLE"
+	case os.Getenv("NP_SHADOW_DISABLE") != "":
+		envVar = "NP_SHADOW_DISABLE"
+	}
+	return viaFile || envVar != "", viaFile, envVar
+}
+
 type paseoState struct {
-	present bool
-	label   string
-	display string
-	broken  bool
+	present       bool
+	label         string
+	display       string
+	broken        bool
+	legacyPath    string
+	legacyManaged bool
 }
 
 func (a app) paseoPluginState() (paseoState, error) {
@@ -77,7 +90,12 @@ func (a app) paseoPluginState() (paseoState, error) {
 	case str(entry["source"]) == "directory" && pluginDir != "" && !exists(pluginDir):
 		return paseoState{present: true, label: "BROKEN (missing path)", display: display, broken: true}, nil
 	default:
-		return paseoState{present: true, label: "configured", display: display}, nil
+		st := paseoState{present: true, label: "configured", display: display}
+		if str(entry["source"]) == "directory" && pluginDir != "" && exists(pluginDir) && !sameResolvedPath(pluginDir, a.paseoManagedPluginPath()) {
+			st.legacyPath = pluginDir
+			st.legacyManaged = a.isOwnedPaseoEntry(entry)
+		}
+		return st, nil
 	}
 }
 
@@ -102,12 +120,22 @@ func predictionDeliveryOutcome(e record) string {
 }
 
 func (a app) status() error {
+	cfg, err := a.loadConfig()
+	if err != nil {
+		return err
+	}
 	state := "enabled"
-	if exists(a.path("disabled")) {
-		state = "DISABLED"
+	if paused, viaFile, envVar := a.pauseDetail(); paused {
+		switch {
+		case viaFile && envVar != "":
+			state = "DISABLED (file + " + envVar + ")"
+		case envVar != "":
+			state = "DISABLED (via " + envVar + ")"
+		default:
+			state = "DISABLED"
+		}
 	}
 	fmt.Printf("data dir: %s   %s\n", a.data, state)
-	cfg := a.config()
 	for _, target := range a.hostHooks() {
 		policy, _ := resolveNativePolicy(cfg, entryInspect, target.source, nil)
 		fmt.Printf("  hook %-7s %s  (%s)\n", target.source, hookStatusLabel(hasOwnedHook(target.path), target.source, policy), target.path)
@@ -116,19 +144,29 @@ func (a app) status() error {
 	if state := t3PatchState(a); state != "" {
 		fmt.Printf("  T3 Code patch  %s\n", state)
 	}
-	adapters := [][2]string{
-		{"devin", "Lody"}, {"agy", "Lody"}, {"t3-devin", "T3 Code"}, {"t3/agy", "T3 Code"},
-		{"claude-np", "Lody"}, {"np-acp", "Lody"},
+	type launcherDisplay struct {
+		role, name, host string
+	}
+	adapters := []launcherDisplay{
+		{"ACP adapter", "devin", "Lody"},
+		{"ACP adapter", "agy", "Lody"},
+		{"ACP adapter", "t3-devin", "T3 Code"},
+		{"ACP adapter", "t3/agy", "T3 Code"},
+		{"Claude shim", "claude-np", "Lody"},
+		{"ACP adapter", "np-acp", "Lody"},
 	}
 	if runtime.GOOS == "windows" {
-		adapters = [][2]string{
-			{"devin.cmd", "Lody"}, {"agy.cmd", "Lody"}, {"claude-np.cmd", "Lody"}, {"np-acp.cmd", "Lody"},
+		adapters = []launcherDisplay{
+			{"ACP adapter", "devin.cmd", "Lody"},
+			{"ACP adapter", "agy.cmd", "Lody"},
+			{"Claude shim", "claude-np.cmd", "Lody"},
+			{"ACP adapter", "np-acp.cmd", "Lody"},
 		}
 	}
 	for _, adapter := range adapters {
-		path := a.path(filepath.Join("runtime", "launchers", adapter[0]))
+		path := a.path(filepath.Join("runtime", "launchers", adapter.name))
 		if exists(path) {
-			fmt.Printf("  ACP adapter %-8s %s  (the agent's command path in %s)\n", adapter[0], path, adapter[1])
+			fmt.Printf("  %-11s %-8s %s  (the agent's command path in %s)\n", adapter.role, adapter.name, path, adapter.host)
 		}
 	}
 	exe, err := installExecutablePath()
@@ -247,7 +285,7 @@ func (a app) status() error {
 			if allCache.cacheWrite > 0 {
 				extra = fmt.Sprintf(", write %d", allCache.cacheWrite)
 			}
-			fmt.Printf("tokens spent on predictions: %d in / %d out (cached %d%s, %.1f%% hit)\n",
+			fmt.Printf("tokens spent on predictions: %d uncached in / %d out (cached %d%s, %.1f%% hit)\n",
 				in, out, allCache.cacheRead, extra, rate)
 		} else {
 			fmt.Printf("tokens spent on predictions: %d in / %d out\n", in, out)
@@ -256,9 +294,16 @@ func (a app) status() error {
 			fmt.Printf("prompt cache (last 24h): %s\n", dayCache.summary("pred"))
 		}
 	}
-	if data, err := os.ReadFile(a.path("errors.log")); err == nil {
-		lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
-		fmt.Println("recent errors:\n  " + strings.Join(lines[max(0, len(lines)-5):], "\n  "))
+	if f, err := os.Open(a.path("errors.log")); err == nil {
+		data, readErr := readTail(f, 64*1024)
+		_ = f.Close()
+		if readErr == nil {
+			trimmed := strings.TrimRight(string(data), "\r\n")
+			if trimmed != "" {
+				lines := strings.Split(trimmed, "\n")
+				fmt.Println("recent errors:\n  " + strings.Join(lines[max(0, len(lines)-5):], "\n  "))
+			}
+		}
 	}
 	return nil
 }

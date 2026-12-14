@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/delete-cloud/next-prompt/internal/llm"
 )
@@ -170,5 +171,256 @@ func TestIgnoreAndSeedMaintenance(t *testing.T) {
 	}
 	if got := strings.Join(a.styleSeed(), "|"); got != "改下文档|查看现状|补一下单测" {
 		t.Fatalf("seed = %q", got)
+	}
+}
+
+func TestJudgeVerdictBoundariesFallbackAndStderrWarning(t *testing.T) {
+	// 1. Word-boundary matching: "differently"/"partially"/"indifferent"/"impartial" must not match or invert verdict.
+	for _, tc := range []struct {
+		text string
+		want []string
+	}{
+		{"SAME intent, worded differently", []string{"SAME"}},
+		{"DIFFERENT (indifferent / impartial / partially)", []string{"DIFFERENT"}},
+		{"PARTIAL, worded differently", []string{"PARTIAL"}},
+		{"worded differently and partially, not clear", nil},
+	} {
+		got := verdictPattern.FindAllString(strings.ToUpper(tc.text), -1)
+		if len(got) != len(tc.want) || (len(got) > 0 && got[len(got)-1] != tc.want[len(tc.want)-1]) {
+			t.Errorf("verdictPattern(%q) = %v, want %v", tc.text, got, tc.want)
+		}
+	}
+
+	// 2. unjudgeable includes "stale".
+	if !unjudgeable("stale") {
+		t.Fatalf("unjudgeable(\"stale\") = false, want true")
+	}
+
+	// 3. judgeOne: empty/unparseable primary reply logs error and continues to fallback model.
+	var calls []string
+	var callsMu sync.Mutex
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model string `json:"model"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		callsMu.Lock()
+		calls = append(calls, req.Model)
+		callsMu.Unlock()
+		switch req.Model {
+		case "primary-empty":
+			// Reasoning model exhausts tokens with empty content (HTTP 200, unparseable verdict).
+			fmt.Fprint(w, `{"model":"primary-empty","choices":[{"message":{"content":"worded differently, no explicit tag"}}]}`)
+		case "fallback-ok":
+			fmt.Fprint(w, `{"model":"fallback-ok","choices":[{"message":{"content":"SAME intent, worded differently"}}]}`)
+		case "always-bad":
+			fmt.Fprint(w, `{"model":"always-bad","choices":[{"message":{"content":"no tag here"}}]}`)
+		}
+	}))
+	defer server.Close()
+	t.Setenv("MAGPIE_BASE_URL", server.URL)
+	t.Setenv("MAGPIE_API_KEY", "fixture")
+	for _, key := range []string{"NEXT_PROMPT_JUDGE", "NP_SHADOW_JUDGE", "NEXT_PROMPT_MODEL", "NP_SHADOW_MODEL"} {
+		t.Setenv(key, "")
+	}
+
+	a := app{home: t.TempDir(), data: t.TempDir()}
+	if err := a.updateConfig("judge", []string{"magpie:primary-empty", "magpie:fallback-ok"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := a.loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	judges := make(map[judgeID]string)
+	events := []record{
+		{"kind": "prompt", "sid": "s1", "prompt": "p1"},
+		{"kind": "stop", "sid": "s1", "stop_id": "st1", "assistant": "a1"},
+	}
+	count, err := a.judgeNew([]judgeItem{{judgeID{"st1", "pred"}, "actual"}}, cfg, judges, events)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 || judges[judgeID{"st1", "pred"}] != "SAME" {
+		t.Fatalf("fallback judge failed: count=%d judges=%v calls=%v", count, judges, calls)
+	}
+	if len(calls) != 2 || calls[0] != "primary-empty" || calls[1] != "fallback-ok" {
+		t.Fatalf("expected primary then fallback calls, got %v", calls)
+	}
+	errLog, err := os.ReadFile(a.path("errors.log"))
+	if err != nil || !strings.Contains(string(errLog), "judge") {
+		t.Fatalf("expected unparseable primary verdict logged to errors.log, got err=%v content=%q", err, string(errLog))
+	}
+
+	// 4. judgeNew prints a warning to stderr when len(todo) > count.
+	a2 := app{home: t.TempDir(), data: t.TempDir()}
+	if err := a2.updateConfig("judge", []string{"magpie:always-bad"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg2, err := a2.loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	origStderr := os.Stderr
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = w
+	count2, judgeErr := a2.judgeNew([]judgeItem{{judgeID{"st1", "pred"}, "actual"}}, cfg2, make(map[judgeID]string), events)
+	_ = w.Close()
+	os.Stderr = origStderr
+	var stderrBuf strings.Builder
+	buf := make([]byte, 4096)
+	for {
+		n, readErr := r.Read(buf)
+		if n > 0 {
+			stderrBuf.Write(buf[:n])
+		}
+		if readErr != nil {
+			break
+		}
+	}
+	_ = r.Close()
+	if judgeErr != nil {
+		t.Fatal(judgeErr)
+	}
+	if count2 != 0 || !strings.Contains(stderrBuf.String(), "warning:") {
+		t.Fatalf("expected stderr warning when 1 of 1 predictions unjudged: count=%d stderr=%q", count2, stderrBuf.String())
+	}
+}
+
+func TestJudgeContextsClearsPromptOnStartAndNonContinuationStop(t *testing.T) {
+	events := []record{
+		{"kind": "prompt", "sid": "s1", "prompt": "turn 1 prompt"},
+		{"kind": "stop", "sid": "s1", "stop_id": "st1", "assistant": "turn 1 reply"},
+		// Turn 2 has no prompt event (e.g. AGY Stop-only missing lastUserInput): must NOT borrow turn 1 prompt.
+		{"kind": "stop", "sid": "s1", "stop_id": "st2", "assistant": "turn 2 reply"},
+		// Turn 3 has prompt, then a start event (new turn without prompt): must clear prompt.
+		{"kind": "prompt", "sid": "s1", "prompt": "turn 3 prompt"},
+		{"kind": "start", "sid": "s1"},
+		{"kind": "stop", "sid": "s1", "stop_id": "st3", "assistant": "turn 3 reply"},
+		// Turn 4 has prompt, continuation stop (skip:"continuation"), then final stop: must keep prompt for final stop.
+		{"kind": "prompt", "sid": "s1", "prompt": "turn 4 prompt"},
+		{"kind": "stop", "sid": "s1", "stop_id": "st4-cont", "skip": "continuation", "assistant": "working"},
+		{"kind": "stop", "sid": "s1", "stop_id": "st4", "assistant": "turn 4 reply"},
+		// Turn 5 has prompt, continuation:true stop, then final stop: must also keep prompt.
+		{"kind": "prompt", "sid": "s1", "prompt": "turn 5 prompt"},
+		{"kind": "stop", "sid": "s1", "stop_id": "st5-cont", "continuation": true, "assistant": "still working"},
+		{"kind": "stop", "sid": "s1", "stop_id": "st5", "assistant": "turn 5 reply"},
+		// Turn 6 after turn 5 without prompt: must be empty.
+		{"kind": "stop", "sid": "s1", "stop_id": "st6", "assistant": "turn 6 reply"},
+	}
+	got := judgeContexts(events)
+	for stopID, wantUser := range map[string]string{
+		"st1": "turn 1 prompt",
+		"st2": "",
+		"st3": "",
+		"st4": "turn 4 prompt",
+		"st5": "turn 5 prompt",
+		"st6": "",
+	} {
+		if got[stopID].user != wantUser {
+			t.Errorf("judgeContexts[%s].user = %q, want %q", stopID, got[stopID].user, wantUser)
+		}
+	}
+}
+
+func TestReportReverseExposureBiasStaleAndHeadlessJudgeSkip(t *testing.T) {
+	clearModelEnv(t)
+	var judgedTexts []string
+	var mu sync.Mutex
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []struct{ Content string } `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if len(req.Messages) >= 2 {
+			mu.Lock()
+			judgedTexts = append(judgedTexts, req.Messages[1].Content)
+			mu.Unlock()
+		}
+		fmt.Fprint(w, `{"model":"j","choices":[{"message":{"content":"SAME"}}]}`)
+	}))
+	defer server.Close()
+	t.Setenv("MAGPIE_BASE_URL", server.URL)
+	t.Setenv("MAGPIE_API_KEY", "fixture")
+
+	a := app{home: t.TempDir(), data: t.TempDir()}
+	if err := a.updateConfig("judge", []string{"magpie:j"}); err != nil {
+		t.Fatal(err)
+	}
+	now := timestamp(time.Now())
+	lodyHost := record{"host": "lody", "chain": []any{"claude", "Lody Helper"}}
+	headlessHost := record{"host": "lody", "env": record{"CLAUDE_CODE_ENTRYPOINT": "sdk-cli"}}
+
+	events := []record{
+		// 1. Reverse exposure bias turn 1: primary shadow, native alt delivered=true.
+		{"v": 1, "kind": "stop", "ts": now - 90, "stop_id": "r1", "sid": "s1", "source": "claude", "host": lodyHost, "assistant": "done"},
+		{"v": 1, "kind": "prediction", "ts": now - 89, "stop_id": "r1", "sid": "s1", "source": "claude", "model_id": "magpie:m1", "text": "继续1", "shadow": true},
+		{"v": 1, "kind": "prediction_alt", "ts": now - 89, "stop_id": "r1", "sid": "s1", "source": "claude", "model_id": nativeClaudeModel, "text": "原生1", "delivered": true},
+		{"v": 1, "kind": "prompt", "ts": now - 88, "sid": "s1", "source": "claude", "host": lodyHost, "prompt": "原生1"},
+
+		// 2. Reverse exposure bias turn 2: primary shadow, native alt delivered=true.
+		{"v": 1, "kind": "stop", "ts": now - 80, "stop_id": "r2", "sid": "s1", "source": "claude", "host": lodyHost, "assistant": "done"},
+		{"v": 1, "kind": "prediction", "ts": now - 79, "stop_id": "r2", "sid": "s1", "source": "claude", "model_id": "magpie:m1", "text": "继续2", "shadow": true},
+		{"v": 1, "kind": "prediction_alt", "ts": now - 79, "stop_id": "r2", "sid": "s1", "source": "claude", "model_id": nativeClaudeModel, "text": "原生2", "delivered": true},
+		{"v": 1, "kind": "prompt", "ts": now - 78, "sid": "s1", "source": "claude", "host": lodyHost, "prompt": "原生2"},
+
+		// 3. Same model pair, neither delivered (true shadow).
+		{"v": 1, "kind": "stop", "ts": now - 70, "stop_id": "r3", "sid": "s1", "source": "claude", "host": lodyHost, "assistant": "done"},
+		{"v": 1, "kind": "prediction", "ts": now - 69, "stop_id": "r3", "sid": "s1", "source": "claude", "model_id": "magpie:m1", "text": "继续3", "shadow": true},
+		{"v": 1, "kind": "prediction_alt", "ts": now - 69, "stop_id": "r3", "sid": "s1", "source": "claude", "model_id": nativeClaudeModel, "text": "原生3", "delivered": false},
+		{"v": 1, "kind": "prompt", "ts": now - 68, "sid": "s1", "source": "claude", "host": lodyHost, "prompt": "继续3"},
+
+		// 4. Stale predictions (both filter="stale" and legacy stale=true without filter): must NOT be judged.
+		{"v": 1, "kind": "stop", "ts": now - 60, "stop_id": "r4", "sid": "s2", "source": "claude", "host": lodyHost, "assistant": "done"},
+		{"v": 1, "kind": "prediction", "ts": now - 59, "stop_id": "r4", "sid": "s2", "source": "claude", "model_id": "magpie:m1", "text": "STALE_FILTER_TEXT", "filter": "stale"},
+		{"v": 1, "kind": "prompt", "ts": now - 58, "sid": "s2", "source": "claude", "host": lodyHost, "prompt": "继续"},
+
+		{"v": 1, "kind": "stop", "ts": now - 50, "stop_id": "r5", "sid": "s2", "source": "claude", "host": lodyHost, "assistant": "done"},
+		{"v": 1, "kind": "prediction", "ts": now - 49, "stop_id": "r5", "sid": "s2", "source": "claude", "model_id": "magpie:m1", "text": "STALE_FLAG_TEXT", "stale": true},
+		{"v": 1, "kind": "prompt", "ts": now - 48, "sid": "s2", "source": "claude", "host": lodyHost, "prompt": "继续"},
+
+		// 5. Headless turn (sdk-cli): must NOT be judged when all=false.
+		{"v": 1, "kind": "stop", "ts": now - 40, "stop_id": "r6", "sid": "s3", "source": "claude", "host": headlessHost, "assistant": "done"},
+		{"v": 1, "kind": "prediction", "ts": now - 39, "stop_id": "r6", "sid": "s3", "source": "claude", "model_id": "magpie:m1", "text": "HEADLESS_TEXT", "delivered": true},
+		{"v": 1, "kind": "prompt", "ts": now - 38, "sid": "s3", "source": "claude", "host": headlessHost, "prompt": "继续"},
+	}
+	if err := a.append(events...); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := captureStdout(t, func() error {
+		return a.report(1, 0, false, true)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Check reverse exposure-bias annotation.
+	if !strings.Contains(out, "alt_exposed=2, shadow=1") || !strings.Contains(out, "exposure bias favors "+nativeClaudeModel) {
+		t.Fatalf("report missing reverse exposure-bias annotation:\n%s", out)
+	}
+	// Check stale and headless predictions were NOT sent to judge.
+	joined := strings.Join(judgedTexts, "\n")
+	for _, forbidden := range []string{"STALE_FILTER_TEXT", "STALE_FLAG_TEXT", "HEADLESS_TEXT"} {
+		if strings.Contains(joined, forbidden) {
+			t.Errorf("report --judge unexpectedly judged %s", forbidden)
+		}
+	}
+
+	// Corrupt config.json fails loudly in report without writing errors.log.
+	bad := app{home: t.TempDir(), data: t.TempDir()}
+	if err := os.WriteFile(bad.path("config.json"), []byte("{corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := bad.report(7, 0, false, false); err == nil {
+		t.Fatalf("report should fail loudly on corrupt config.json")
+	}
+	if exists(bad.path("errors.log")) {
+		t.Fatalf("report must not write errors.log on corrupt config.json")
 	}
 }

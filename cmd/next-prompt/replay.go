@@ -51,6 +51,14 @@ func (a app) replay(options replayOptions) error {
 	if scope != "all" && scope != "shadow" {
 		return fmt.Errorf("invalid --scope %q (expected all or shadow)", options.scope)
 	}
+	if options.run == "" || options.daysSet {
+		if err := validatePositiveDays(options.days); err != nil {
+			return err
+		}
+	}
+	if err := validateNonNegativeInt("limit", options.limit); err != nil {
+		return err
+	}
 	var since float64
 	if options.run == "" || (options.daysSet && options.days > 0) {
 		since = timestamp(time.Now()) - options.days*86400
@@ -66,11 +74,15 @@ func (a app) replay(options replayOptions) error {
 			since = parsed
 		}
 	}
-	models := commaList(options.models)
+	models := dedupeStrings(commaList(options.models))
+	if options.run == "" && len(models) < 2 {
+		return errors.New("a new replay needs at least two distinct explicit models: --models a,b")
+	}
+	cfg, err := a.loadConfig()
+	if err != nil {
+		return err
+	}
 	if options.run == "" {
-		if len(models) < 2 {
-			return errors.New("a new replay needs at least two explicit models: --models a,b")
-		}
 		lock, err := a.evaluationLock("replay")
 		if err != nil {
 			return err
@@ -85,7 +97,6 @@ func (a app) replay(options replayOptions) error {
 	if err != nil {
 		return err
 	}
-	cfg := a.config()
 	pairs, _ := reportPairsWithIgnored(events, since, ignored)
 	run := options.run
 	var turns []replayTurn
@@ -107,7 +118,7 @@ func (a app) replay(options replayOptions) error {
 		for _, turn := range turns {
 			for _, model := range models {
 				rec := turn.predictions[model]
-				if !unjudgeable(str(rec["filter"])) {
+				if rec != nil && !truthy(rec["stale"]) && !unjudgeable(str(rec["filter"])) {
 					items = append(items, judgeItem{judgeID{turn.stop, str(rec["text"])}, turn.actual})
 				}
 			}
@@ -301,6 +312,11 @@ func replayEligible(pair reportPair, scope string, accepted map[string]bool) boo
 	if pair.primary == nil || hasDeliveryChannel(pair.primary) || predictionHanded(pair.primary) {
 		return false
 	}
+	for _, alt := range pair.alternatives {
+		if truthy(alt["delivered"]) {
+			return false
+		}
+	}
 	return !accepted[str(pair.stop["stop_id"])]
 }
 
@@ -460,7 +476,7 @@ func (a app) runReplay(events []record, cfg configuration, pairs []reportPair, m
 	}
 	todo := recent(eligible, limit)
 	if scope == "shadow" {
-		fmt.Printf("scope=shadow: %d eligible turns (excludes live-channel, notified, accepted, and Confer turns; note: pre-P0-1 notification exposure is unknown and non-shim claude@lody may still show Claude native ghost text)\n", len(eligible))
+		fmt.Printf("scope=shadow: %d eligible turns (excludes live-channel, notified, accepted, delivered-native, and Confer turns; note: pre-P0-1 notification exposure is unknown and non-shim claude@lody may still show Claude native ghost text)\n", len(eligible))
 	}
 	fmt.Printf("replaying %d turns x %d models = %d requests\n", len(todo), len(models), len(todo)*len(models))
 	var turns []replayTurn

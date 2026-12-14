@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -14,17 +13,61 @@ type doctorDelivery struct {
 	handed, shadow, undelivered int
 }
 
+func validateConfiguredModel(id string, cfg configuration) error {
+	target, err := configuredTarget(id, cfg)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSuffix(target.Model, ":nothink") == "" {
+		return fmt.Errorf("missing model name in %q", id)
+	}
+	if target.Protocol != "" && !validProtocol(target.Protocol) {
+		return fmt.Errorf("invalid protocol %q", target.Protocol)
+	}
+	if baseURL := effectiveTargetBaseURL(target.Provider, target.BaseURL); baseURL != "" {
+		if err := validateBaseURL(baseURL); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func stringSlice(v any) []string {
+	switch xs := v.(type) {
+	case []string:
+		return xs
+	case []any:
+		out := make([]string, 0, len(xs))
+		for _, item := range xs {
+			if s := str(item); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
 // doctor runs strictly read-only health diagnostics over config, host integrations, and recent
 // delivery telemetry. Exit code contract: 0 = healthy or advisory warnings only; 1 = actionable
-// hard errors (invalid config.json, no model configured, broken Paseo path, or failed --probe).
+// hard errors (invalid config.json, no model configured, invalid model config, broken Paseo path,
+// or failed --probe).
 func (a app) doctor(days float64, runProbe bool) (int, error) {
-	if days <= 0 {
-		days = 7
+	if err := validatePositiveDays(days); err != nil {
+		return 1, err
 	}
 	var hardErrors, warnings []string
 
-	if a.paused() {
-		warnings = append(warnings, "next-prompt is disabled (run 'next-prompt on' to resume)")
+	if paused, viaFile, envVar := a.pauseDetail(); paused {
+		switch {
+		case viaFile && envVar != "":
+			warnings = append(warnings, fmt.Sprintf("next-prompt is disabled (run 'next-prompt on' and unset %s to resume)", envVar))
+		case envVar != "":
+			warnings = append(warnings, fmt.Sprintf("next-prompt is disabled via %s (unset %s to resume)", envVar, envVar))
+		default:
+			warnings = append(warnings, "next-prompt is disabled (run 'next-prompt on' to resume)")
+		}
 	}
 
 	cfg, cfgErr := a.loadConfig()
@@ -33,8 +76,19 @@ func (a app) doctor(days float64, runProbe bool) (int, error) {
 		cfg = make(configuration)
 	}
 	models := modelChain(cfg)
-	if cfgErr == nil && len(models) == 0 {
-		hardErrors = append(hardErrors, "no model configured (run 'next-prompt setup')")
+	modelsValid := true
+	if cfgErr == nil {
+		if len(models) == 0 {
+			hardErrors = append(hardErrors, "no model configured (run 'next-prompt setup')")
+			modelsValid = false
+		} else {
+			for _, id := range models {
+				if err := validateConfiguredModel(id, cfg); err != nil {
+					hardErrors = append(hardErrors, fmt.Sprintf("invalid model %q: %v", id, err))
+					modelsValid = false
+				}
+			}
+		}
 	}
 	if err := validateNativeSuggestions(cfg); err != nil {
 		hardErrors = append(hardErrors, err.Error())
@@ -50,16 +104,11 @@ func (a app) doctor(days float64, runProbe bool) (int, error) {
 			hardErrors = append(hardErrors, fmt.Sprintf("paseo plugin %s (%s)", paseo.label, paseo.display))
 		case strings.HasPrefix(paseo.label, "disabled"):
 			warnings = append(warnings, fmt.Sprintf("paseo plugin %s (%s)", paseo.label, paseo.display))
-		case paseo.label == "configured":
-			legacyPath, managed, err := a.paseoLegacyPluginPath()
-			if err != nil {
-				hardErrors = append(hardErrors, fmt.Sprintf("paseo config invalid: %v", err))
-			} else if legacyPath != "" {
-				if managed {
-					warnings = append(warnings, fmt.Sprintf("paseo plugin points to legacy path %s instead of managed %s (run 'next-prompt install --only paseo')", legacyPath, a.paseoManagedPluginPath()))
-				} else {
-					warnings = append(warnings, fmt.Sprintf("paseo plugin points to unmanaged path %s instead of managed %s (update %s manually if you want to migrate)", legacyPath, a.paseoManagedPluginPath(), a.paseoConfigPath()))
-				}
+		case paseo.label == "configured" && paseo.legacyPath != "":
+			if paseo.legacyManaged {
+				warnings = append(warnings, fmt.Sprintf("paseo plugin points to legacy path %s instead of managed %s (run 'next-prompt install --only paseo')", paseo.legacyPath, a.paseoManagedPluginPath()))
+			} else {
+				warnings = append(warnings, fmt.Sprintf("paseo plugin points to unmanaged path %s instead of managed %s (update %s manually if you want to migrate)", paseo.legacyPath, a.paseoManagedPluginPath(), a.paseoConfigPath()))
 			}
 		}
 	}
@@ -94,7 +143,7 @@ func (a app) doctor(days float64, runProbe bool) (int, error) {
 	}
 	byBucket := make(map[string]*doctorDelivery)
 	var bucketNames []string
-	var totalPreds, apiErrors, dailyCapHits int
+	var totalPreds, apiErrors, dailyCapHits, shadowCapHits int
 	// claudeNotified and claudeAccepted intentionally span all Claude hosts (conservative: avoids
 	// false-positive missing-shim warnings for deliberate hook-only notify/paste users).
 	var claudeLodySDKShadow, claudeNotified, claudeAccepted int
@@ -141,6 +190,8 @@ func (a app) doctor(days float64, runProbe bool) (int, error) {
 				apiErrors++
 			case "daily_cap":
 				dailyCapHits++
+			case "shadow_cap":
+				shadowCapHits++
 			case "handed", "shadow", "undelivered":
 				bucket := src + "@" + stringOr(host["host"], "?")
 				row := byBucket[bucket]
@@ -178,14 +229,21 @@ func (a app) doctor(days float64, runProbe bool) (int, error) {
 	if dailyCapHits > 0 {
 		warnings = append(warnings, fmt.Sprintf("daily_cap hit %d time(s) in last %.6g day(s)", dailyCapHits, days))
 	}
+	if shadowCapHits > 0 {
+		warnings = append(warnings, fmt.Sprintf("shadow_cap hit %d time(s) in last %.6g day(s)", shadowCapHits, days))
+	}
 
 	probeSummary := ""
-	if runProbe && cfgErr == nil && len(models) > 0 {
+	if runProbe && cfgErr == nil && len(models) > 0 && modelsValid {
 		rec := predict(context.Background(), probePrompt, "", models, cfg, 45*time.Second, 2)
-		if rec["text"] == nil {
-			hardErrors = append(hardErrors, fmt.Sprintf("probe failed (%s): %s", strings.Join(models, ", "), runePrefix(str(rec["error"]), 160)))
+		if reason := probeFailureReason(rec); reason != "" {
+			hardErrors = append(hardErrors, fmt.Sprintf("probe failed (%s): %s", strings.Join(models, ", "), runePrefix(reason, 160)))
 		} else {
-			probeSummary = fmt.Sprintf("probe: ok (%s, %vms)", stringOr(rec["model_id"], models[0]), rec["ms"])
+			served := stringOr(rec["model_id"], models[0])
+			probeSummary = fmt.Sprintf("probe: ok (%s, %vms)", served, rec["ms"])
+			if fallbacks := stringSlice(rec["fallback_from"]); len(fallbacks) > 0 {
+				warnings = append(warnings, fmt.Sprintf("probe fell back to %s (primary failed: %s)", served, runePrefix(strings.Join(fallbacks, "; "), 160)))
+			}
 		}
 	}
 
@@ -242,31 +300,4 @@ func (a app) claudeHookCompat(seen map[string]bool) bool {
 		}
 	}
 	return false
-}
-
-// paseoLegacyPluginPath returns the configured directory path when ~/.paseo/config.json points
-// plugins.next-prompt at an existing directory outside <data>/runtime/paseo-plugin, along with
-// whether the entry is owned by next-prompt (and safe to migrate via 'install --only paseo').
-func (a app) paseoLegacyPluginPath() (string, bool, error) {
-	paseoPath := a.paseoConfigPath()
-	data, err := os.ReadFile(paseoPath)
-	if err != nil {
-		return "", false, err
-	}
-	_, plugins, err := decodePaseoConfig(paseoPath, data)
-	if err != nil {
-		return "", false, err
-	}
-	entry := object(plugins["next-prompt"])
-	if entry == nil || str(entry["source"]) != "directory" {
-		return "", false, nil
-	}
-	pluginDir := str(entry["path"])
-	if pluginDir == "" || !exists(pluginDir) {
-		return "", false, nil
-	}
-	if sameResolvedPath(pluginDir, a.paseoManagedPluginPath()) {
-		return "", false, nil
-	}
-	return pluginDir, a.isOwnedPaseoEntry(entry), nil
 }

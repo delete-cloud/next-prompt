@@ -102,20 +102,81 @@ func sameOrigin(a, b string) bool {
 	return oa != "" && oa == ob
 }
 
-func effectiveBaseURL(provider string, entry providerConfig) string {
-	if entry.BaseURL != "" {
-		return entry.BaseURL
-	}
-	def := llm.Providers[provider]
-	if def.BaseURLEnv != "" {
-		if v := os.Getenv(def.BaseURLEnv); v != "" {
-			if provider == "ollama" && !strings.Contains(v, "://") {
-				return "http://" + v
-			}
-			return v
+func effectiveTargetBaseURL(provider, configuredBaseURL string) string {
+	raw := configuredBaseURL
+	if raw == "" {
+		def := llm.Providers[provider]
+		if def.BaseURLEnv != "" {
+			raw = os.Getenv(def.BaseURLEnv)
+		}
+		if raw == "" {
+			raw = def.BaseURL
 		}
 	}
-	return def.BaseURL
+	if provider == "ollama" && raw != "" && !strings.Contains(raw, "://") {
+		return "http://" + raw
+	}
+	return raw
+}
+
+func effectiveBaseURL(provider string, entry providerConfig) string {
+	return effectiveTargetBaseURL(provider, entry.BaseURL)
+}
+
+func checkAmbientKeyOrigin(provider, apiKey, effectiveURL string) error {
+	if provider == "custom" || apiKey != "" || effectiveURL == "" {
+		return nil
+	}
+	def, ok := llm.Providers[provider]
+	if !ok || def.BaseURL == "" || sameOrigin(effectiveURL, def.BaseURL) {
+		return nil
+	}
+	if envName, _ := detectEnvAPIKey(provider); envName != "" {
+		return fmt.Errorf("refusing to send ambient %s to a different origin (%s); pass --api-key-stdin, --api-key-env, or use --provider custom",
+			envName, sanitizeBaseURL(effectiveURL))
+	}
+	return nil
+}
+
+func applyProviderToConfig(dst configuration, provider string, entry providerConfig) error {
+	rawProviders, provErr := loadRawProviderConfigs(dst)
+	if provErr != nil && provider != "custom" {
+		return provErr
+	}
+	merged := make(map[string]json.RawMessage, len(rawProviders)+1)
+	for k, v := range rawProviders {
+		merged[k] = v
+	}
+	if provider == "custom" {
+		rawCustom, err := json.Marshal(entry)
+		if err != nil {
+			return err
+		}
+		dst["custom"] = rawCustom
+		// Unrelated corrupt providers map shouldn't block legacy custom setup.
+		if provErr != nil {
+			return nil
+		}
+		delete(merged, "custom")
+	} else if entry.empty() {
+		delete(merged, provider)
+	} else {
+		rawEntry, err := json.Marshal(entry)
+		if err != nil {
+			return err
+		}
+		merged[provider] = rawEntry
+	}
+	if len(merged) > 0 {
+		rawMap, err := json.Marshal(merged)
+		if err != nil {
+			return err
+		}
+		dst["providers"] = rawMap
+	} else {
+		delete(dst, "providers")
+	}
+	return nil
 }
 
 // readBoundedLine reads a single newline-terminated (or EOF-terminated) line up to limit bytes
@@ -207,10 +268,7 @@ func probeMagpieQuick(cfg configuration) (string, []llm.Model) {
 		return "", nil
 	}
 	defURL := llm.Providers["magpie"].BaseURL
-	baseURL := target.BaseURL
-	if baseURL == "" {
-		baseURL = stringOr(os.Getenv("MAGPIE_BASE_URL"), defURL)
-	}
+	baseURL := effectiveTargetBaseURL("magpie", target.BaseURL)
 	if err := validateBaseURL(baseURL); err != nil {
 		return sanitizeBaseURL(baseURL), nil
 	}
@@ -285,7 +343,20 @@ func (a app) setup(opts setupOptions) error {
 	return a.runSetup(opts, os.Stdin, os.Stdout, interactive)
 }
 
-func (a app) runSetup(opts setupOptions, in io.Reader, out io.Writer, interactive bool) error {
+func summarizeSetupProbeFailure(model string, rec record) string {
+	reason := probeFailureReason(rec)
+	if reason == "" {
+		return ""
+	}
+	if rec["text"] == nil {
+		if rawErr := str(rec["error"]); rawErr != "" {
+			return summarizeProbeFailure(strings.TrimPrefix(rawErr, model+": "))
+		}
+	}
+	return reason
+}
+
+func resolveSetupCredentialFlags(opts *setupOptions, reader *bufio.Reader) (explicitChoice bool, forceNonInteractive bool, err error) {
 	keySources := 0
 	if opts.apiKey != "" {
 		keySources++
@@ -300,59 +371,38 @@ func (a app) runSetup(opts setupOptions, in io.Reader, out io.Writer, interactiv
 		keySources++
 	}
 	if keySources > 1 {
-		return errors.New("specify at most one of --api-key, --api-key-env, --api-key-stdin, or --clear-api-key")
+		return false, false, errors.New("specify at most one of --api-key, --api-key-env, --api-key-stdin, or --clear-api-key")
 	}
-
-	reader := bufio.NewReader(in)
-	explicitCredChoice := keySources == 1
+	explicitChoice = keySources == 1
 	if opts.apiKeyStdin {
 		key, err := readBoundedLine(reader, maxSetupSecretBytes)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				return errors.New("--api-key-stdin received empty input")
+				return false, false, errors.New("--api-key-stdin received empty input")
 			}
-			return fmt.Errorf("read --api-key-stdin: %w", err)
+			return false, false, fmt.Errorf("read --api-key-stdin: %w", err)
 		}
 		if key == "" {
-			return errors.New("--api-key-stdin received empty input")
+			return false, false, errors.New("--api-key-stdin received empty input")
 		}
 		opts.apiKey = key
-		interactive = false
+		forceNonInteractive = true
 	} else if opts.apiKeyEnv != "" {
 		key := strings.TrimSpace(os.Getenv(opts.apiKeyEnv))
 		if key == "" {
-			return fmt.Errorf("environment variable %s is empty or unset", opts.apiKeyEnv)
+			return false, false, fmt.Errorf("environment variable %s is empty or unset", opts.apiKeyEnv)
 		}
 		opts.apiKey = key
 	}
+	return explicitChoice, forceNonInteractive, nil
+}
 
-	cfg, err := a.loadConfig()
-	if err != nil {
-		return err
-	}
-
-	promptLine := func(label, fallback string) (string, error) {
-		if fallback != "" {
-			fmt.Fprintf(out, "%s [%s]: ", label, fallback)
-		} else {
-			fmt.Fprintf(out, "%s: ", label)
-		}
-		val, err := readBoundedLine(reader, maxSetupSecretBytes)
-		if err != nil {
-			return "", err
-		}
-		if val == "" {
-			return fallback, nil
-		}
-		return val, nil
-	}
-
-	// 1. Choose provider.
+func selectSetupProvider(opts setupOptions, cfg configuration, out io.Writer, promptLine func(string, string) (string, error), interactive bool) (string, llm.Provider, []llm.Model, error) {
 	provider := strings.ToLower(trim(opts.provider))
 	var preloadedMagpie []llm.Model
 	if provider == "" {
 		if !interactive {
-			return errors.New("--provider is required in non-interactive mode (e.g. --provider magpie or --provider custom)")
+			return "", llm.Provider{}, nil, errors.New("--provider is required in non-interactive mode (e.g. --provider magpie or --provider custom)")
 		}
 		magpieURL, magpieModels := probeMagpieQuick(cfg)
 		preloadedMagpie = magpieModels
@@ -385,7 +435,7 @@ func (a app) runSetup(opts setupOptions, in io.Reader, out io.Writer, interactiv
 		}
 		choice, err := promptLine("Provider number or name", defaultIdx)
 		if err != nil {
-			return err
+			return "", llm.Provider{}, nil, err
 		}
 		if idx, convErr := strconv.Atoi(choice); convErr == nil && idx >= 1 && idx <= len(setupProviderOrder) {
 			provider = setupProviderOrder[idx-1]
@@ -395,18 +445,12 @@ func (a app) runSetup(opts setupOptions, in io.Reader, out io.Writer, interactiv
 	}
 	providerDef, ok := llm.Providers[provider]
 	if !ok {
-		return fmt.Errorf("unknown provider %q (supported: %s)", provider, strings.Join(setupProviderOrder, ", "))
+		return "", llm.Provider{}, nil, fmt.Errorf("unknown provider %q (supported: %s)", provider, strings.Join(setupProviderOrder, ", "))
 	}
+	return provider, providerDef, preloadedMagpie, nil
+}
 
-	// Snapshot the selected provider's existing config for CAS conflict detection on save.
-	initialEntry, initialPresent, err := loadProviderEntry(provider, cfg)
-	if err != nil {
-		return err
-	}
-	prevEffectiveURL := effectiveBaseURL(provider, initialEntry)
-	entry := initialEntry
-
-	// 2. Resolve endpoint and protocol first so origin changes are detected before credentials.
+func configureSetupEndpoint(provider string, providerDef llm.Provider, opts setupOptions, entry *providerConfig, prevEffectiveURL string, promptLine func(string, string) (string, error), interactive bool) (string, error) {
 	if opts.baseURL != "" {
 		entry.BaseURL = trim(opts.baseURL)
 	}
@@ -420,50 +464,50 @@ func (a app) runSetup(opts setupOptions, in io.Reader, out io.Writer, interactiv
 	if provider == "custom" {
 		if entry.BaseURL == "" {
 			if !interactive {
-				return errors.New("--base-url is required for --provider custom")
+				return "", errors.New("--base-url is required for --provider custom")
 			}
 			val, err := promptLine("Base URL (e.g. https://api.example.com/v1)", "")
 			if err != nil {
-				return err
+				return "", err
 			}
 			entry.BaseURL = val
 		}
 		if err := validateBaseURL(entry.BaseURL); err != nil {
-			return err
+			return "", err
 		}
 		if entry.Protocol == "" {
 			if !interactive {
-				return errors.New("--protocol is required for --provider custom (chat, messages, responses, or gemini)")
+				return "", errors.New("--protocol is required for --provider custom (chat, messages, responses, or gemini)")
 			}
 			val, err := promptLine("Protocol (chat / messages / responses / gemini)", string(llm.Chat))
 			if err != nil {
-				return err
+				return "", err
 			}
 			entry.Protocol = llm.Protocol(strings.ToLower(val))
 		}
 		if !validProtocol(entry.Protocol) {
-			return fmt.Errorf("invalid protocol %q (expected chat, messages, responses, or gemini)", entry.Protocol)
+			return "", fmt.Errorf("invalid protocol %q (expected chat, messages, responses, or gemini)", entry.Protocol)
 		}
 	} else {
 		if entry.Protocol != "" && !validProtocol(entry.Protocol) {
-			return fmt.Errorf("invalid protocol %q (expected chat, messages, responses, or gemini)", entry.Protocol)
+			return "", fmt.Errorf("invalid protocol %q (expected chat, messages, responses, or gemini)", entry.Protocol)
 		}
 		if entry.BaseURL != "" {
 			if err := validateBaseURL(entry.BaseURL); err != nil {
-				return err
+				return "", err
 			}
 		}
 		if interactive && opts.baseURL == "" {
 			defURL := prevEffectiveURL
 			val, err := promptLine("Base URL", sanitizeBaseURL(defURL))
 			if err != nil {
-				return err
+				return "", err
 			}
 			if val != "" && val != sanitizeBaseURL(defURL) {
 				if err := validateBaseURL(val); err != nil {
-					return err
+					return "", err
 				}
-				if val == providerDef.BaseURL {
+				if val == providerDef.BaseURL && (providerDef.BaseURLEnv == "" || os.Getenv(providerDef.BaseURLEnv) == "") {
 					entry.BaseURL = ""
 				} else {
 					entry.BaseURL = val
@@ -473,19 +517,32 @@ func (a app) runSetup(opts setupOptions, in io.Reader, out io.Writer, interactiv
 	}
 
 	// Validate the effective base URL (including environment-provided overrides) before any request.
-	newEffectiveURL := effectiveBaseURL(provider, entry)
+	newEffectiveURL := effectiveBaseURL(provider, *entry)
 	if newEffectiveURL != "" {
 		if err := validateBaseURL(newEffectiveURL); err != nil {
-			return err
+			return "", err
 		}
 	}
+	return newEffectiveURL, nil
+}
 
-	// Detect origin changes to avoid silently forwarding a saved or ambient key to a new host.
-	originChanged := prevEffectiveURL != "" && newEffectiveURL != "" && !sameOrigin(prevEffectiveURL, newEffectiveURL)
+func promptDualAuth(entry *providerConfig, promptLine func(string, string) (string, error)) error {
+	defDual := "n"
+	if entry.DualAuth {
+		defDual = "y"
+	}
+	ans, err := promptLine("Send both Authorization and x-api-key headers? (y/n)", defDual)
+	if err != nil {
+		return err
+	}
+	entry.DualAuth = strings.HasPrefix(strings.ToLower(ans), "y")
+	return nil
+}
+
+func configureSetupCredentials(provider string, providerDef llm.Provider, opts setupOptions, entry *providerConfig, originChanged, explicitCredChoice, interactive bool, newEffectiveURL string, in io.Reader, reader *bufio.Reader, out io.Writer, promptLine func(string, string) (string, error)) error {
 	if originChanged {
 		entry.APIKey = ""
 	}
-
 	if opts.clearAPIKey {
 		entry.APIKey = ""
 	} else if opts.apiKey != "" {
@@ -498,8 +555,8 @@ func (a app) runSetup(opts setupOptions, in io.Reader, out io.Writer, interactiv
 	}
 
 	if interactive && !explicitCredChoice {
-		if originChanged {
-			// Require explicit credential choice when switching to a different origin interactively.
+		switch {
+		case originChanged:
 			val, err := readSecretPrompt(in, reader, out, "Origin changed — enter API key for new host, or type 'none'", "")
 			if err != nil {
 				return err
@@ -513,17 +570,11 @@ func (a app) runSetup(opts setupOptions, in io.Reader, out io.Writer, interactiv
 				entry.APIKey = val
 			}
 			if provider == "custom" && !opts.dualAuthSet {
-				defDual := "n"
-				if entry.DualAuth {
-					defDual = "y"
-				}
-				ans, err := promptLine("Send both Authorization and x-api-key headers? (y/n)", defDual)
-				if err != nil {
+				if err := promptDualAuth(entry, promptLine); err != nil {
 					return err
 				}
-				entry.DualAuth = strings.HasPrefix(strings.ToLower(ans), "y")
 			}
-		} else if provider == "custom" {
+		case provider == "custom":
 			hint := "blank for none"
 			if entry.APIKey != "" {
 				hint = "Enter to keep existing, 'clear' to remove"
@@ -539,115 +590,59 @@ func (a app) runSetup(opts setupOptions, in io.Reader, out io.Writer, interactiv
 				entry.APIKey = val
 			}
 			if !opts.dualAuthSet {
-				defDual := "n"
-				if entry.DualAuth {
-					defDual = "y"
-				}
-				val, err := promptLine("Send both Authorization and x-api-key headers? (y/n)", defDual)
-				if err != nil {
+				if err := promptDualAuth(entry, promptLine); err != nil {
 					return err
 				}
-				entry.DualAuth = strings.HasPrefix(strings.ToLower(val), "y")
 			}
-		} else if provider != "ollama" {
+		case provider == "magpie":
+			hint := "Enter for default"
+			if entry.APIKey != "" {
+				hint = "Enter to keep existing, 'clear' to reset default"
+			}
+			val, err := readSecretPrompt(in, reader, out, "API key", hint)
+			if err != nil {
+				return err
+			}
+			switch {
+			case strings.EqualFold(val, "clear"):
+				entry.APIKey = ""
+			case val != "":
+				entry.APIKey = val
+			}
+		case provider != "ollama":
 			envName, envVal := detectEnvAPIKey(provider)
-			if provider == "magpie" {
-				hint := "Enter for default"
-				if entry.APIKey != "" {
-					hint = "Enter to keep existing, 'clear' to reset default"
-				}
-				val, err := readSecretPrompt(in, reader, out, "API key", hint)
-				if err != nil {
-					return err
-				}
-				switch {
-				case strings.EqualFold(val, "clear"):
-					entry.APIKey = ""
-				case val != "":
-					entry.APIKey = val
-				}
-			} else {
-				hint := "Enter to skip"
-				switch {
-				case entry.APIKey != "":
-					hint = "Enter to keep existing, 'clear' to remove"
-				case envName != "" && sameOrigin(newEffectiveURL, providerDef.BaseURL):
-					hint = "Enter to import " + envName
-				}
-				val, err := readSecretPrompt(in, reader, out, "API key (saved to owner-only config.json)", hint)
-				if err != nil {
-					return err
-				}
-				switch {
-				case strings.EqualFold(val, "clear"):
-					entry.APIKey = ""
-				case val != "":
-					entry.APIKey = val
-				case entry.APIKey == "" && envName != "" && envVal != "" && sameOrigin(newEffectiveURL, providerDef.BaseURL):
-					entry.APIKey = envVal
-				}
+			hint := "Enter to skip"
+			switch {
+			case entry.APIKey != "":
+				hint = "Enter to keep existing, 'clear' to remove"
+			case envName != "" && sameOrigin(newEffectiveURL, providerDef.BaseURL):
+				hint = "Enter to import " + envName
+			}
+			val, err := readSecretPrompt(in, reader, out, "API key (saved to owner-only config.json)", hint)
+			if err != nil {
+				return err
+			}
+			switch {
+			case strings.EqualFold(val, "clear"):
+				entry.APIKey = ""
+			case val != "":
+				entry.APIKey = val
+			case entry.APIKey == "" && envName != "" && envVal != "" && sameOrigin(newEffectiveURL, providerDef.BaseURL):
+				entry.APIKey = envVal
 			}
 		}
 	}
 
 	// Refuse to silently forward any built-in provider's ambient env key (including OLLAMA_API_KEY)
 	// to a foreign origin.
-	if provider != "custom" && entry.APIKey == "" &&
-		providerDef.BaseURL != "" && newEffectiveURL != "" && !sameOrigin(newEffectiveURL, providerDef.BaseURL) {
-		if envName, _ := detectEnvAPIKey(provider); envName != "" {
-			return fmt.Errorf("refusing to send ambient %s to a different origin (%s); pass --api-key-stdin, --api-key-env, or use --provider custom",
-				envName, sanitizeBaseURL(newEffectiveURL))
-		}
-	}
+	return checkAmbientKeyOrigin(provider, entry.APIKey, newEffectiveURL)
+}
 
-	// Build candidate configuration in memory without touching disk yet.
-	candidateCfg := make(configuration, len(cfg)+2)
-	for k, v := range cfg {
-		candidateCfg[k] = v
-	}
-	candidateProviders, err := loadRawProviderConfigs(cfg)
-	if err != nil {
-		// Unrelated corrupt providers map shouldn't block legacy custom setup.
-		if provider != "custom" {
-			return err
-		}
-		candidateProviders = nil
-	}
-	mergedProviders := make(map[string]json.RawMessage, len(candidateProviders)+1)
-	for k, v := range candidateProviders {
-		mergedProviders[k] = v
-	}
-	if provider == "custom" {
-		rawCustom, err := json.Marshal(entry)
-		if err != nil {
-			return err
-		}
-		candidateCfg["custom"] = rawCustom
-		delete(mergedProviders, "custom")
-	} else if entry.empty() {
-		delete(mergedProviders, provider)
-	} else {
-		rawEntry, err := json.Marshal(entry)
-		if err != nil {
-			return err
-		}
-		mergedProviders[provider] = rawEntry
-	}
-	if len(mergedProviders) > 0 {
-		rawProviders, err := json.Marshal(mergedProviders)
-		if err != nil {
-			return err
-		}
-		candidateCfg["providers"] = rawProviders
-	} else {
-		delete(candidateCfg, "providers")
-	}
-
-	// 3. Choose model(s).
+func selectSetupModels(provider string, opts setupOptions, entry providerConfig, candidateCfg configuration, preloadedMagpie []llm.Model, out io.Writer, promptLine func(string, string) (string, error), interactive bool) ([]string, error) {
 	modelSpec := trim(opts.model)
 	if modelSpec == "" {
 		if !interactive {
-			return errors.New("--model is required in non-interactive mode (e.g. --model deepseek/deepseek-flash:nothink)")
+			return nil, errors.New("--model is required in non-interactive mode (e.g. --model deepseek/deepseek-flash:nothink)")
 		}
 		var offered []llm.Model
 		if provider == "magpie" && entry.empty() && len(preloadedMagpie) > 0 {
@@ -655,7 +650,7 @@ func (a app) runSetup(opts setupOptions, in io.Reader, out io.Writer, interactiv
 		} else {
 			target, err := providerTarget(provider, candidateCfg)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			target.ConnectTimeout = 5 * time.Second
@@ -683,7 +678,7 @@ func (a app) runSetup(opts setupOptions, in io.Reader, out io.Writer, interactiv
 		}
 		choice, err := promptLine("Model number or ID", defaultChoice)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if idx, convErr := strconv.Atoi(choice); convErr == nil && idx >= 1 && idx <= len(shown) {
 			modelSpec = shown[idx-1].ID
@@ -693,6 +688,126 @@ func (a app) runSetup(opts setupOptions, in io.Reader, out io.Writer, interactiv
 	}
 	models, err := qualifySetupModels(provider, modelSpec)
 	if err != nil {
+		return nil, err
+	}
+	for _, id := range models {
+		target, err := configuredTarget(id, candidateCfg)
+		if err != nil {
+			return nil, err
+		}
+		mp := target.Provider
+		mpEntry, _, err := loadProviderEntry(mp, candidateCfg)
+		if err != nil {
+			return nil, err
+		}
+		effURL := effectiveBaseURL(mp, mpEntry)
+		if effURL != "" {
+			if err := validateBaseURL(effURL); err != nil {
+				return nil, err
+			}
+		}
+		if err := checkAmbientKeyOrigin(mp, target.APIKey, effURL); err != nil {
+			return nil, err
+		}
+	}
+	return models, nil
+}
+
+func runSetupProbe(model string, candidateCfg configuration, opts setupOptions, out io.Writer, promptLine func(string, string) (string, error), interactive bool) error {
+	if opts.noProbe {
+		return nil
+	}
+	fmt.Fprintf(out, "Probing %s...\n", model)
+	rec := predict(context.Background(), probePrompt, "", []string{model}, candidateCfg, 25*time.Second, 1)
+	if errMsg := summarizeSetupProbeFailure(model, rec); errMsg != "" {
+		if opts.force {
+			fmt.Fprintf(out, "Probe failed (%s); saving anyway because --force is set.\n", errMsg)
+		} else if interactive {
+			fmt.Fprintf(out, "Probe failed: %s\n", errMsg)
+			ans, pErr := promptLine("Save configuration anyway? (y/n)", "n")
+			if pErr != nil {
+				return pErr
+			}
+			if !strings.HasPrefix(strings.ToLower(ans), "y") {
+				return fmt.Errorf("setup cancelled after failed probe: %s", errMsg)
+			}
+		} else {
+			return fmt.Errorf("probe failed for %s: %s (pass --no-probe to skip or --force to save anyway)", model, errMsg)
+		}
+		return nil
+	}
+	usage, _ := rec["usage"].(llm.Usage)
+	fmt.Fprintf(out, "Probe OK (%dms, %d out-tok)\n", rec["ms"], usage.OutputTokens)
+	return nil
+}
+
+func (a app) runSetup(opts setupOptions, in io.Reader, out io.Writer, interactive bool) error {
+	reader := bufio.NewReader(in)
+	explicitCredChoice, forceNonInteractive, err := resolveSetupCredentialFlags(&opts, reader)
+	if err != nil {
+		return err
+	}
+	if forceNonInteractive {
+		interactive = false
+	}
+
+	cfg, err := a.loadConfig()
+	if err != nil {
+		return err
+	}
+
+	promptLine := func(label, fallback string) (string, error) {
+		if fallback != "" {
+			fmt.Fprintf(out, "%s [%s]: ", label, fallback)
+		} else {
+			fmt.Fprintf(out, "%s: ", label)
+		}
+		val, err := readBoundedLine(reader, maxSetupSecretBytes)
+		if err != nil {
+			return "", err
+		}
+		if val == "" {
+			return fallback, nil
+		}
+		return val, nil
+	}
+
+	// 1. Choose provider.
+	provider, providerDef, preloadedMagpie, err := selectSetupProvider(opts, cfg, out, promptLine, interactive)
+	if err != nil {
+		return err
+	}
+
+	// Snapshot the selected provider's existing config for CAS conflict detection on save.
+	initialEntry, initialPresent, err := loadProviderEntry(provider, cfg)
+	if err != nil {
+		return err
+	}
+	prevEffectiveURL := effectiveBaseURL(provider, initialEntry)
+	entry := initialEntry
+
+	// 2. Resolve endpoint/protocol first so origin changes are detected before credentials.
+	newEffectiveURL, err := configureSetupEndpoint(provider, providerDef, opts, &entry, prevEffectiveURL, promptLine, interactive)
+	if err != nil {
+		return err
+	}
+	originChanged := prevEffectiveURL != "" && newEffectiveURL != "" && !sameOrigin(prevEffectiveURL, newEffectiveURL)
+	if err := configureSetupCredentials(provider, providerDef, opts, &entry, originChanged, explicitCredChoice, interactive, newEffectiveURL, in, reader, out, promptLine); err != nil {
+		return err
+	}
+
+	// Build candidate configuration in memory without touching disk yet.
+	candidateCfg := make(configuration, len(cfg)+2)
+	for k, v := range cfg {
+		candidateCfg[k] = v
+	}
+	if err := applyProviderToConfig(candidateCfg, provider, entry); err != nil {
+		return err
+	}
+
+	// 3. Choose and validate model(s).
+	models, err := selectSetupModels(provider, opts, entry, candidateCfg, preloadedMagpie, out, promptLine, interactive)
+	if err != nil {
 		return err
 	}
 	rawModel, err := json.Marshal(models)
@@ -701,55 +816,9 @@ func (a app) runSetup(opts setupOptions, in io.Reader, out io.Writer, interactiv
 	}
 	candidateCfg["model"] = rawModel
 
-	for _, id := range models {
-		target, err := configuredTarget(id, candidateCfg)
-		if err != nil {
-			return err
-		}
-		mp := target.Provider
-		mpEntry, _, err := loadProviderEntry(mp, candidateCfg)
-		if err != nil {
-			return err
-		}
-		effURL := effectiveBaseURL(mp, mpEntry)
-		if effURL != "" {
-			if err := validateBaseURL(effURL); err != nil {
-				return err
-			}
-		}
-		if mpDef, ok := llm.Providers[mp]; ok && mp != "custom" && target.APIKey == "" &&
-			mpDef.BaseURL != "" && effURL != "" && !sameOrigin(effURL, mpDef.BaseURL) {
-			if envName, _ := detectEnvAPIKey(mp); envName != "" {
-				return fmt.Errorf("refusing to send ambient %s to a different origin (%s); pass --api-key-stdin, --api-key-env, or use --provider custom",
-					envName, sanitizeBaseURL(effURL))
-			}
-		}
-	}
-
 	// 4. Optional live 1-shot test prediction before persisting.
-	if !opts.noProbe {
-		fmt.Fprintf(out, "Probing %s...\n", models[0])
-		rec := predict(context.Background(), probePrompt, "", []string{models[0]}, candidateCfg, 25*time.Second, 1)
-		if rec["text"] == nil {
-			errMsg := summarizeProbeFailure(strings.TrimPrefix(str(rec["error"]), models[0]+": "))
-			if opts.force {
-				fmt.Fprintf(out, "Probe failed (%s); saving anyway because --force is set.\n", errMsg)
-			} else if interactive {
-				fmt.Fprintf(out, "Probe failed: %s\n", errMsg)
-				ans, pErr := promptLine("Save configuration anyway? (y/n)", "n")
-				if pErr != nil {
-					return pErr
-				}
-				if !strings.HasPrefix(strings.ToLower(ans), "y") {
-					return fmt.Errorf("setup cancelled after failed probe: %s", errMsg)
-				}
-			} else {
-				return fmt.Errorf("probe failed for %s: %s (pass --no-probe to skip or --force to save anyway)", models[0], errMsg)
-			}
-		} else {
-			usage, _ := rec["usage"].(llm.Usage)
-			fmt.Fprintf(out, "Probe OK (%dms, %d out-tok)\n", rec["ms"], usage.OutputTokens)
-		}
+	if err := runSetupProbe(models[0], candidateCfg, opts, out, promptLine, interactive); err != nil {
+		return err
 	}
 
 	// 5. Merge only the selected provider into the latest config.json under lock with CAS.
@@ -766,53 +835,7 @@ func (a app) runSetup(opts setupOptions, in io.Reader, out io.Writer, interactiv
 			return err
 		}
 		latest["model"] = rawModels
-
-		latestProviders, provErr := loadRawProviderConfigs(latest)
-		if provErr != nil && provider != "custom" {
-			return provErr
-		}
-		if latestProviders == nil {
-			latestProviders = make(map[string]json.RawMessage)
-		}
-		if provider == "custom" {
-			rawCustom, err := json.Marshal(entry)
-			if err != nil {
-				return err
-			}
-			latest["custom"] = rawCustom
-			if provErr == nil {
-				delete(latestProviders, "custom")
-				if len(latestProviders) > 0 {
-					rawMap, err := json.Marshal(latestProviders)
-					if err != nil {
-						return err
-					}
-					latest["providers"] = rawMap
-				} else {
-					delete(latest, "providers")
-				}
-			}
-		} else {
-			if entry.empty() {
-				delete(latestProviders, provider)
-			} else {
-				rawEntry, err := json.Marshal(entry)
-				if err != nil {
-					return err
-				}
-				latestProviders[provider] = rawEntry
-			}
-			if len(latestProviders) > 0 {
-				rawMap, err := json.Marshal(latestProviders)
-				if err != nil {
-					return err
-				}
-				latest["providers"] = rawMap
-			} else {
-				delete(latest, "providers")
-			}
-		}
-		return nil
+		return applyProviderToConfig(latest, provider, entry)
 	})
 	if err != nil {
 		return err
@@ -844,10 +867,7 @@ func describeProviderTarget(provider string, cfg configuration) string {
 	if proto == "" {
 		proto = def.Protocol
 	}
-	baseURL := target.BaseURL
-	if baseURL == "" {
-		baseURL = stringOr(os.Getenv(def.BaseURLEnv), def.BaseURL)
-	}
+	baseURL := effectiveTargetBaseURL(provider, target.BaseURL)
 	keyState := "none"
 	switch {
 	case target.APIKey != "":

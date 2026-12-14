@@ -400,7 +400,7 @@ func TestCacheMetricsInStatusReportAndReplay(t *testing.T) {
 	}
 	// All-time: 1400 uncached in, 2600 cached (65.0% hit). Last 24h: 2500/3000 (83.3% hit), avg 250 uncached/pred.
 	for _, want := range []string{
-		"tokens spent on predictions: 1400 in / 27 out (cached 2600, 65.0% hit)",
+		"tokens spent on predictions: 1400 uncached in / 27 out (cached 2600, 65.0% hit)",
 		"prompt cache (last 24h): 83.3% hit (2500/3000 tok across 2 preds, avg 250 uncached/pred)",
 	} {
 		if !strings.Contains(statusOut, want) {
