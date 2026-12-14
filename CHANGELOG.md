@@ -2,6 +2,44 @@
 
 All notable changes to `next-prompt` are documented in this file.
 
+## [v0.2.0] - 2026-12-14
+
+### Highlights & Layout Changes
+- **Unified `bin/` & canonical materialized runtime launchers (with backwards-compatible aliases)**:
+  - Removed 6 redundant legacy scripts from the repository `bin/` directory (`bin/agy`, `bin/claude-np`, `bin/devin`, `bin/np-acp`, `bin/t3-devin`, `bin/t3/agy`) and renamed the single embedded T3 launcher to `bin/np-t3` (hardened with POSIX symlink resolution, sentinel-framed `zsh -lic` `PATH` extraction, `t3 pair` exit-code preservation, and prompt crash exit + sleeper reaping).
+  - Canonical materialized paths under `$NEXT_PROMPT_HOME/runtime/` are now `launchers/{np-acp,np-claude,lody/agy,lody/devin,t3/agy,t3/devin}` and `bin/np-t3` (Windows: `launchers/{np-acp.cmd,np-claude.cmd,lody/agy.cmd,lody/devin.cmd}`). Thin manifest-tracked compatibility aliases (`claude-np`, `agy`, `devin`, `t3-devin`, `bin/t3-np`, and Windows `.cmd` equivalents) remain materialized so existing Lody, T3, and LaunchAgent setups keep working without manual edits.
+  - Multicall `argv[0]` dispatch (`main.go`) recognizes both `claude-np` and canonical `np-claude` (`.exe`) on Unix and Windows; `status` derives displayed launchers directly from `runtime_assets.go` and labels `np-claude` as `Claude shim`.
+- **Stricter, fail-loud CLI contracts**:
+  - `next-prompt models` now prints qualified `<provider>:<id>` identifiers, supports substring filtering on qualified IDs, and prints a `--all` hint when output is filtered. `model` / `judge` validate configured protocols and base URLs locally via `validateConfiguredModel` and refuse syntax/config errors instead of silently persisting broken IDs.
+  - `next-prompt probe` exits non-zero when unconfigured or when all probes fail; `setup` and `doctor --probe` reject `empty`, `truncated`, and `error_text` responses (with `doctor --probe` warning on `fallback_from`).
+  - User-facing read-only CLI commands (`status`, `report`, `replay`, `models`, `model`, `probe`, `native`, `history`) fail loudly on corrupt `config.json` without creating `errors.log`; `doctor` validates configured model targets even without `--probe` and reports `shadow_cap` hits alongside `daily_cap`; `status`, `doctor`, and `on` surface `NEXT_PROMPT_DISABLE` pauses clearly; `--days`, `--limit`, `--show`, and `--runs` share strict validation across commands.
+
+### Security, Cross-Platform & Core Fixes
+- **Windows memory safety, DACL & UX hardening**:
+  - Fixed a Go GC use-after-free hazard in `platform_windows.go:createPrivateFileExclusive` using `runtime.KeepAlive(user)`, `sd.ToSelfRelative()`, and `runtime.KeepAlive(acl/relSD)` across `ACLFromEntries` and `CreateFile`.
+  - Added `hideChildWindow` (`CREATE_NO_WINDOW` + `HideWindow`) for background `git`, `recall`, and `powershell` spawns on Windows to prevent console window flashes.
+  - Unified `stagedFile` (`0600`) onto `createPrivateTempFile` (owner-only DACL on Windows), unified `acquireLock` across all 6 exclusive-lock sites, and consolidated path equality / Win32 long-path helpers into `platform*.go`.
+  - Normalized Windows `PATHEXT` suffixes (`.exe`, `.cmd`, `.bat`, `.com`) in `np-acp` source derivation and `npx` cache wiring, and added `-h` / `--help` handling to `np-acp`.
+- **Symlink- & hard-link-safe bounded diagnostic logs + LLM transport cap**:
+  - Bounded `errors.log` and `worker.log` at 1 MiB (trimming in place to 256 KiB under exclusive lock) while rejecting symlinks, non-regular files, TOCTOU swaps, and multiply hard-linked files (`Nlink != 1` / `NumberOfLinks != 1`); `status` reads only a 64 KiB tail of `errors.log`.
+  - Clamped `internal/llm` `normalizeConnectTimeout` floor to `100ms` to prevent unbounded `*http.Transport` pool accumulation on sub-10ms fallback budgets.
+  - Linux and Windows `paste` now record `accepted` (matching macOS), and Linux `paste` avoids leaking open `stderr` pipes to forked `xclip`/`xsel`/`wl-copy` daemons.
+- **Wire, filter, context & evaluation accuracy**:
+  - Split generic streaming JSON scanning into `wire_json.go` and Claude transcript recovery into `claude_transcript.go`; decomposed `runSetup` into cohesive helpers and fixed interactive `BaseURLEnv` reset + scheme-less `OLLAMA_HOST` formatting.
+  - Marked truncated model responses with unclosed `<next>` tags as `"truncated"`; hardened `claudeShim.write` with `outputClosed`/`outputErr` latching, persisted `prediction_alt` `"delivered"` only after stdout writes succeed, added contiguous-subslice + boundary-CRLF resumed-session deduplication, and preserved `s.assistant` across `tool_use`-only frames.
+  - Refined `filter.go` (`hasMultipleSentences` coding/CLI prompt exclusions, exact matching-pair quote/backtick stripping in `cleanModelText`, `[①-⑨]`/`(1)` option replies & bold option lists, URL-safe trailing-window `agentAsks`, curly apostrophe & uncontracted `agentVoice`, `clip(..., 0)`) and `<style_samples>` hygiene.
+  - Fixed `judge.go` verdict word boundaries (`\b(?:SAME|PARTIAL|DIFFERENT)\b`), fallback continuation on empty/unparseable replies, `"stale"` exclusion, and `judgeContexts` prompt clearing; added reverse exposure-bias tracking (`altExposed`) in `report` and delivered-alt exclusion in `replay --scope shadow`.
+- **Install, Paseo plugin, T3 adapter & CI/Release**:
+  - Fixed `paseo_install.go` symlink / Windows-case `uninstall` deadlock, added actionable `uninstall --only t3` guidance, suppressed `grok` no-op noise, and made `backups/` directory creation lazy.
+  - Hardened `paseo-plugin` with `agent.close.after`/`agent.archive.after` cleanup, monotonic `nextGen` tokens across close/reopen, Unix `-child.pid` process-group `SIGKILL` escalation even after cooperative leader exit, `coreEnv()` stripping `NEXT_PROMPT_SHIM`, and pruned `package-lock.json` from 321 packages (150 KB) to 21 packages (10 KB).
+  - Hardened `t3-adapter/hook.mjs` (cross-platform `alert()` + AppleScript control-char sanitization) and `t3-adapter/patch.mjs` (256-entry LRU `sessions` cap, CRLF unminified anchors, comment-aware statement-boundary lexer).
+  - Fixed `.github/workflows/ci.yml` POSIX `sh -n` loop (previously checked only the first script) and added `tests/test_t3_patch.mjs` to Windows CI; added full `sh tests/run.sh` + shell lint to `release.yml`; hardened `.github/scripts/test-windows-e2e.ps1` (Devin `cmd.exe` execution + env restoration); removed duplicate `raycast/templates/paste-next-prompt.sh.in`.
+
+### Tests & Documentation
+- Reorganized all 11 milestone/version-named Go test files (`g1`/`p0`/`p1`/`p2`/`audit`/`v018`/`v019`) into domain-aligned `*_test.go` suites (`0` tests dropped, `+62` new Go tests; `282` total across `cmd/next-prompt` and `internal/llm`).
+- Renamed `tests/go-claude/` to `tests/claude/`, dropped ~240 lines of dead Python-core test branches, hardened `tests/run.sh` env scrubbing & fake-model isolation, and expanded `tests/test_paseo_turn.mjs` and `tests/test_t3_patch.mjs`.
+- Synced `README.md`, `docs/AGENT_SETUP.md`, `docs/ARCHITECTURE.md`, and `paseo-plugin/OVERVIEW.md` with canonical launcher paths, complete CLI commands/flags, environment variables, and history/cache semantics.
+
 ## [v0.1.9] - 2026-12-14
 
 ### Fixes
