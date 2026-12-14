@@ -72,15 +72,27 @@ func main() {
 			fmt.Fprintln(os.Stderr, "next-prompt launcher:", err)
 			os.Exit(1)
 		}
-		name = strings.TrimSuffix(strings.ToLower(name), ".exe")
+		name = multicallCommand(name)
 	}
-	if name == "claude-np" {
+	switch name {
+	case "claude-shim":
 		os.Exit(runClaude(os.Args[1:]))
-	}
-	if name == "np-acp" {
+	case "np-acp":
 		os.Exit(runACPCommand("np-acp", os.Args[1:]))
 	}
 	os.Exit(run(os.Args[1:]))
+}
+
+func multicallCommand(argv0 string) string {
+	base := strings.TrimSuffix(strings.ToLower(filepath.Base(argv0)), ".exe")
+	switch base {
+	case "claude-np", "np-claude":
+		return "claude-shim"
+	case "np-acp":
+		return "np-acp"
+	default:
+		return ""
+	}
 }
 
 func run(args []string) int {

@@ -208,3 +208,25 @@ func TestMainFlagValidationHistoryAndHelpUsage(t *testing.T) {
 		t.Fatalf("history(nil) wrote errors.log on corrupt config.json")
 	}
 }
+
+func TestMulticallCommandDispatch(t *testing.T) {
+	cases := []struct {
+		argv0 string
+		want  string
+	}{
+		{"np-claude", "claude-shim"},
+		{"/usr/local/bin/np-claude", "claude-shim"},
+		{"np-claude.exe", "claude-shim"},
+		{"claude-np", "claude-shim"},
+		{"CLAUDE-NP.EXE", "claude-shim"},
+		{"np-acp", "np-acp"},
+		{"np-acp.exe", "np-acp"},
+		{"next-prompt", ""},
+		{"next-prompt.exe", ""},
+	}
+	for _, tc := range cases {
+		if got := multicallCommand(tc.argv0); got != tc.want {
+			t.Errorf("multicallCommand(%q) = %q, want %q", tc.argv0, got, tc.want)
+		}
+	}
+}
