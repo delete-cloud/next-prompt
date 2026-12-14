@@ -39,10 +39,10 @@ jobs:
 
       - name: Check POSIX shell syntax
         run: |
-          sh -n \
-            bin/agy bin/claude-np bin/devin bin/np-acp bin/t3-devin bin/t3-np bin/t3/agy \
-            raycast/paste-next-prompt.sh raycast/templates/paste-next-prompt.sh.in \
-            tests/run.sh
+          for f in bin/np-t3 raycast/paste-next-prompt.sh tests/run.sh; do
+            sh -n "$f" || exit 1
+          done
+          bash -n raycast/paste-next-prompt.sh
 
       - name: Typecheck paseo-plugin
         working-directory: paseo-plugin
@@ -116,6 +116,10 @@ jobs:
       - name: Test Paseo plugin wire on Windows
         shell: pwsh
         run: node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON tests/test_paseo_turn.mjs .
+
+      - name: Test T3 Code patch on Windows
+        shell: pwsh
+        run: node tests/test_t3_patch.mjs .
 
       - name: Run Windows standalone PowerShell E2E
         shell: powershell

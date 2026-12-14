@@ -25,13 +25,12 @@ func (a app) isOwnedPaseoEntry(entry record) bool {
 	if dir == "" {
 		return false
 	}
-	cleaned := filepath.Clean(dir)
 	for _, owned := range []string{
 		a.paseoManagedPluginPath(),
 		a.path("paseo-plugin"),
 		filepath.Join(a.home, ".local", "share", "next-prompt", "paseo-plugin"),
 	} {
-		if cleaned == filepath.Clean(owned) {
+		if sameResolvedPath(dir, owned) {
 			return true
 		}
 	}

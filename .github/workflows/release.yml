@@ -31,8 +31,13 @@ jobs:
 
       - name: Pre-release checks
         run: |
+          for f in bin/np-t3 raycast/paste-next-prompt.sh tests/run.sh; do
+            sh -n "$f" || exit 1
+          done
+          bash -n raycast/paste-next-prompt.sh
           go vet ./...
           go test -race -count=1 ./...
+          sh tests/run.sh
           (cd paseo-plugin && npm ci && npx tsc --noEmit --incremental false)
 
       - name: Run GoReleaser (snapshot dry-run)

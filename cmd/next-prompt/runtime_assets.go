@@ -29,34 +29,116 @@ func sha256Hex(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func unixRuntimeLaunchers(platform string) []struct{ name, comment, body string } {
-	return []struct{ name, comment, body string }{
-		{"agy", "launcher for Lody's Antigravity ACP provider.", `lody="${LODY_DATA_DIR:-$HOME/.lody}"
-exec "$bin" acp-shim --source agy \
-  --real "$lody/agent-binaries/antigravity/*/` + platform + `/agy:$HOME/.local/bin/agy" -- "$@"
-`},
-		{"devin", "launcher for Lody's Devin ACP provider.", `lody="${LODY_DATA_DIR:-$HOME/.lody}"
+type statusLauncherSpec struct {
+	rel, label, role, host string
+}
+
+type unixLauncherSpec struct {
+	name, comment, body, role, host string
+}
+
+type windowsLauncherSpec struct {
+	name, command, role, host string
+	compat                    bool
+}
+
+func unixRuntimeLaunchers(platform string) []unixLauncherSpec {
+	return []unixLauncherSpec{
+		{"lody/devin", "launcher for Lody's Devin ACP provider.", `lody="${LODY_DATA_DIR:-$HOME/.lody}"
 exec "$bin" acp-shim --source devin \
   --real "$lody/agent-binaries/devin/*/` + platform + `/bin/devin:/opt/homebrew/bin/devin" -- "$@"
-`},
-		{"claude-np", "Lody Claude Code executable override.", "exec \"$bin\" claude-shim \"$@\"\n"},
-		{"np-acp", "executable for a Lody Custom ACP command.", "exec \"$bin\" np-acp \"$@\"\n"},
-		{"t3-devin", "launcher for T3 Code's Devin ACP provider.", `exec "$bin" acp-shim --source devin \
+`, "ACP adapter", "Lody"},
+		{"lody/agy", "launcher for Lody's Antigravity ACP provider.", `lody="${LODY_DATA_DIR:-$HOME/.lody}"
+exec "$bin" acp-shim --source agy \
+  --real "$lody/agent-binaries/antigravity/*/` + platform + `/agy:$HOME/.local/bin/agy" -- "$@"
+`, "ACP adapter", "Lody"},
+		{"t3/devin", "launcher for T3 Code's Devin ACP provider.", `exec "$bin" acp-shim --source devin \
   --real "$HOME/.local/bin/devin:/opt/homebrew/bin/devin" -- "$@"
-`},
+`, "ACP adapter", "T3 Code"},
 		{"t3/agy", "launcher for T3 Code's Antigravity ACP provider.", `exec "$bin" acp-shim --source agy \
   --real "$HOME/.local/bin/agy:/opt/homebrew/bin/agy" -- "$@"
-`},
+`, "ACP adapter", "T3 Code"},
+		{"np-claude", "Lody Claude Code executable override.", "exec \"$bin\" claude-shim \"$@\"\n", "Claude shim", "Lody"},
+		{"np-acp", "executable for a Lody Custom ACP command.", "exec \"$bin\" np-acp \"$@\"\n", "ACP adapter", "Lody"},
 	}
 }
 
-func windowsRuntimeLaunchersFor(platform string) []struct{ name, command string } {
-	return []struct{ name, command string }{
-		{"agy.cmd", `acp-shim --source agy --real "%np_lody%\agent-binaries\antigravity\*\` + platform + `\agy.exe;%USERPROFILE%\.local\bin\agy.exe" --`},
-		{"devin.cmd", `acp-shim --source devin --real "%np_lody%\agent-binaries\devin\*\` + platform + `\bin\devin.exe;%USERPROFILE%\.local\bin\devin.exe" --`},
-		{"claude-np.cmd", "claude-shim"},
-		{"np-acp.cmd", "np-acp"},
+func unixCompatAliases() []struct{ name, comment, target string } {
+	return []struct{ name, comment, target string }{
+		{"launchers/claude-np", "launcher compatibility alias for launchers/np-claude.", "np-claude"},
+		{"launchers/agy", "launcher compatibility alias for launchers/lody/agy.", "lody/agy"},
+		{"launchers/devin", "launcher compatibility alias for launchers/lody/devin.", "lody/devin"},
+		{"launchers/t3-devin", "launcher compatibility alias for launchers/t3/devin.", "t3/devin"},
+		{"bin/t3-np", "compatibility alias for bin/np-t3.", "np-t3"},
 	}
+}
+
+func unixCompatAliasScript(comment, target string) []byte {
+	script := "#!/bin/sh\n" +
+		"# next-prompt: " + comment + "\n" +
+		"_self=$0\n" +
+		"case \"$_self\" in\n" +
+		"  */*) ;;\n" +
+		"  *) _resolved=$(command -v -- \"$_self\" 2>/dev/null) && [ -n \"$_resolved\" ] && _self=$_resolved ;;\n" +
+		"esac\n" +
+		"_hops=0\n" +
+		"while [ -L \"$_self\" ] && [ \"$_hops\" -lt 40 ]; do\n" +
+		"  _hops=$((_hops + 1))\n" +
+		"  _dir=$(CDPATH= cd -- \"$(dirname -- \"$_self\")\" 2>/dev/null && pwd) || break\n" +
+		"  _link=$(readlink -- \"$_self\" 2>/dev/null || readlink \"$_self\" 2>/dev/null) || break\n" +
+		"  case \"$_link\" in\n" +
+		"    /*) _self=$_link ;;\n" +
+		"    *) _self=$_dir/$_link ;;\n" +
+		"  esac\n" +
+		"done\n" +
+		"dir=$(CDPATH= cd -- \"$(dirname -- \"$_self\")\" && pwd -P)\n" +
+		"exec \"$dir/" + target + "\" \"$@\"\n"
+	return []byte(script)
+}
+
+func windowsRuntimeLaunchersFor(platform string) []windowsLauncherSpec {
+	devinCmd := `acp-shim --source devin --real "%np_lody%\agent-binaries\devin\*\` + platform + `\bin\devin.exe;%USERPROFILE%\.local\bin\devin.exe" --`
+	agyCmd := `acp-shim --source agy --real "%np_lody%\agent-binaries\antigravity\*\` + platform + `\agy.exe;%USERPROFILE%\.local\bin\agy.exe" --`
+	return []windowsLauncherSpec{
+		// Canonical launchers.
+		{name: "lody/devin.cmd", command: devinCmd, role: "ACP adapter", host: "Lody"},
+		{name: "lody/agy.cmd", command: agyCmd, role: "ACP adapter", host: "Lody"},
+		{name: "np-claude.cmd", command: "claude-shim", role: "Claude shim", host: "Lody"},
+		{name: "np-acp.cmd", command: "np-acp", role: "ACP adapter", host: "Lody"},
+		// Backwards-compatible aliases.
+		{name: "devin.cmd", command: devinCmd, compat: true},
+		{name: "agy.cmd", command: agyCmd, compat: true},
+		{name: "claude-np.cmd", command: "claude-shim", compat: true},
+	}
+}
+
+func statusLaunchersForOS(goos string) []statusLauncherSpec {
+	platform := lodyPlatform(goos, runtime.GOARCH)
+	if goos == "windows" {
+		var out []statusLauncherSpec
+		for _, l := range windowsRuntimeLaunchersFor(platform) {
+			if l.compat {
+				continue
+			}
+			out = append(out, statusLauncherSpec{
+				rel:   "launchers/" + l.name,
+				label: l.name,
+				role:  l.role,
+				host:  l.host,
+			})
+		}
+		return out
+	}
+	var out []statusLauncherSpec
+	for _, l := range unixRuntimeLaunchers(platform) {
+		out = append(out, statusLauncherSpec{
+			rel:   "launchers/" + l.name,
+			label: l.name,
+			role:  l.role,
+			host:  l.host,
+		})
+	}
+	return out
 }
 
 func windowsLauncher(exe, command string) []byte {
@@ -132,21 +214,46 @@ func (a app) readRuntimeManifest() (*runtimeManifest, error) {
 	return &manifest, nil
 }
 
-func (a app) checkRuntimeAssetWritable(name string, data []byte, existing *runtimeManifest) error {
-	relative := "runtime/" + name
+// verifyRuntimeAncestors walks each directory component of relative under a.data, ensuring none
+// is a symlink or non-directory. When create is true, missing directories are created (0700).
+// It returns (false, nil) only when create is false and an ancestor does not exist.
+func (a app) verifyRuntimeAncestors(relative string, create bool, dirs map[string]struct{}) (bool, error) {
 	dir := a.data
 	for _, component := range strings.Split(path.Dir(relative), "/") {
 		dir = filepath.Join(dir, component)
+		if create {
+			if err := os.Mkdir(dir, 0700); err == nil {
+				if dirs != nil {
+					dirs[dir] = struct{}{}
+				}
+				continue
+			} else if !errors.Is(err, os.ErrExist) {
+				return false, err
+			}
+		}
+		// A pre-existing symlink must not redirect asset checks, writes, or removals outside runtime.
 		info, err := os.Lstat(dir)
 		if errors.Is(err, os.ErrNotExist) {
-			return nil
+			return false, nil
 		}
 		if err != nil {
-			return err
+			return false, err
 		}
 		if !info.IsDir() {
-			return fmt.Errorf("runtime asset directory %s is not a directory", dir)
+			return false, fmt.Errorf("runtime asset directory %s is not a directory", dir)
 		}
+		if dirs != nil {
+			dirs[dir] = struct{}{}
+		}
+	}
+	return true, nil
+}
+
+func (a app) checkRuntimeAssetWritable(name string, data []byte, existing *runtimeManifest) error {
+	relative := "runtime/" + name
+	ancestorsExist, err := a.verifyRuntimeAncestors(relative, false, nil)
+	if err != nil || !ancestorsExist {
+		return err
 	}
 	target := a.path(filepath.FromSlash(relative))
 	info, err := os.Lstat(target)
@@ -221,7 +328,10 @@ func (a app) materializeRuntimeFor(exe, goos string) error {
 		}
 	}
 	if goos != "windows" {
-		add("bin/t3-np", assets.T3LauncherScript, 0755)
+		add("bin/np-t3", assets.T3LauncherScript, 0755)
+		for _, alias := range unixCompatAliases() {
+			add(alias.name, unixCompatAliasScript(alias.comment, alias.target), 0755)
+		}
 	}
 	for _, asset := range planned {
 		if err := a.checkRuntimeAssetWritable(asset.name, asset.data, existing); err != nil {
@@ -246,37 +356,16 @@ func (a app) materializeRuntimeFor(exe, goos string) error {
 // still matches what install wrote, then prunes empty directories. Unknown, pre-existing, or
 // user-modified files inside runtime/ are preserved untouched.
 func (a app) removeRuntimeLocked() (bool, error) {
-	root := a.path("runtime")
-	info, err := os.Lstat(root)
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
+	manifest, err := a.readRuntimeManifest()
 	if err != nil {
 		return false, err
 	}
-	if !info.IsDir() {
-		return false, fmt.Errorf("runtime path %s is not a directory", root)
-	}
-	manifestPath := filepath.Join(root, runtimeManifestName)
-	manifestInfo, err := os.Lstat(manifestPath)
-	if errors.Is(err, os.ErrNotExist) {
+	if manifest == nil {
 		// Never delete files in a runtime directory without an installer manifest.
 		return false, nil
 	}
-	if err != nil {
-		return false, err
-	}
-	if !manifestInfo.Mode().IsRegular() {
-		return false, fmt.Errorf("runtime manifest %s is not a regular file", manifestPath)
-	}
-	raw, err := os.ReadFile(manifestPath)
-	if err != nil {
-		return false, err
-	}
-	var manifest runtimeManifest
-	if err := json.Unmarshal(raw, &manifest); err != nil {
-		return false, fmt.Errorf("runtime manifest %s: %w", manifestPath, err)
-	}
+	root := a.path("runtime")
+	manifestPath := filepath.Join(root, runtimeManifestName)
 	removed := false
 	dirs := map[string]struct{}{root: {}}
 	for name, expectedHash := range manifest.Files {
@@ -286,25 +375,11 @@ func (a app) removeRuntimeLocked() (bool, error) {
 			continue
 		}
 		relative := "runtime/" + clean
-		// Verify no ancestor inside runtime is a symlink before touching the target.
-		dir := a.data
-		escaped := false
-		for _, component := range strings.Split(path.Dir(relative), "/") {
-			dir = filepath.Join(dir, component)
-			dirs[dir] = struct{}{}
-			st, lerr := os.Lstat(dir)
-			if errors.Is(lerr, os.ErrNotExist) {
-				escaped = true
-				break
-			}
-			if lerr != nil {
-				return removed, lerr
-			}
-			if !st.IsDir() {
-				return removed, fmt.Errorf("runtime asset directory %s is not a directory", dir)
-			}
+		ancestorsExist, aerr := a.verifyRuntimeAncestors(relative, false, dirs)
+		if aerr != nil {
+			return removed, aerr
 		}
-		if escaped {
+		if !ancestorsExist {
 			continue
 		}
 		target := a.path(filepath.FromSlash(relative))
@@ -357,22 +432,8 @@ func (a app) removeRuntimeLocked() (bool, error) {
 
 func (a app) writeRuntimeFile(name string, data []byte, mode os.FileMode) error {
 	relative := "runtime/" + name
-	dir := a.data
-	for _, component := range strings.Split(path.Dir(relative), "/") {
-		dir = filepath.Join(dir, component)
-		if err := os.Mkdir(dir, 0700); err == nil {
-			continue
-		} else if !errors.Is(err, os.ErrExist) {
-			return err
-		}
-		// A pre-existing symlink must not redirect asset writes outside runtime.
-		info, err := os.Lstat(dir)
-		if err != nil {
-			return err
-		}
-		if !info.IsDir() {
-			return fmt.Errorf("runtime asset directory %s is not a directory", dir)
-		}
+	if _, err := a.verifyRuntimeAncestors(relative, true, nil); err != nil {
+		return err
 	}
 	target := a.path(filepath.FromSlash(relative))
 	info, err := os.Lstat(target)

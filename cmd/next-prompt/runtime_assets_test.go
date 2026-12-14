@@ -49,20 +49,151 @@ func runtimeCLIApp(t *testing.T) app {
 
 func TestInstallOnlyRuntime(t *testing.T) {
 	a := runtimeCLIApp(t)
-	name := "agy"
-	if runtime.GOOS == "windows" {
-		name += ".cmd"
+	checkRel := func(rel string) {
+		t.Helper()
+		if _, err := os.Stat(a.path("runtime/" + rel)); err != nil {
+			t.Errorf("missing runtime asset %s: %v", rel, err)
+		}
 	}
-	launcher := a.path("runtime/launchers/" + name)
 	code, output := runRuntimeCLI(t, "install", "--only", "runtime")
 	if code != 0 || !strings.Contains(output, "materialized in: "+a.path("runtime")) {
 		t.Fatalf("install --only runtime exited %d:\n%s", code, output)
 	}
-	if _, err := os.Stat(launcher); err != nil {
-		t.Fatal(err)
+	if runtime.GOOS == "windows" {
+		for _, rel := range []string{
+			"launchers/lody/agy.cmd", "launchers/lody/devin.cmd",
+			"launchers/np-claude.cmd", "launchers/np-acp.cmd",
+			"launchers/agy.cmd", "launchers/devin.cmd", "launchers/claude-np.cmd",
+		} {
+			checkRel(rel)
+		}
+	} else {
+		for _, rel := range []string{
+			"launchers/lody/agy", "launchers/lody/devin",
+			"launchers/t3/agy", "launchers/t3/devin",
+			"launchers/np-claude", "launchers/np-acp",
+			"launchers/agy", "launchers/devin", "launchers/claude-np", "launchers/t3-devin",
+			"bin/np-t3", "bin/t3-np",
+		} {
+			checkRel(rel)
+		}
 	}
 	if _, err := os.Stat(a.paseoConfigPath()); !os.IsNotExist(err) {
 		t.Fatalf("runtime-only install created or accessed Paseo config: %v", err)
+	}
+}
+
+func TestStatusLaunchersForOSSingleSourceOfTruth(t *testing.T) {
+	for _, tc := range []struct {
+		goos      string
+		exe       string
+		wantRels  []string
+		claudeRel string
+	}{
+		{
+			goos: "darwin",
+			exe:  "/fixture/next-prompt",
+			wantRels: []string{
+				"launchers/lody/devin",
+				"launchers/lody/agy",
+				"launchers/t3/devin",
+				"launchers/t3/agy",
+				"launchers/np-claude",
+				"launchers/np-acp",
+			},
+			claudeRel: "launchers/np-claude",
+		},
+		{
+			goos: "linux",
+			exe:  "/fixture/next-prompt",
+			wantRels: []string{
+				"launchers/lody/devin",
+				"launchers/lody/agy",
+				"launchers/t3/devin",
+				"launchers/t3/agy",
+				"launchers/np-claude",
+				"launchers/np-acp",
+			},
+			claudeRel: "launchers/np-claude",
+		},
+		{
+			goos: "windows",
+			exe:  `C:\fixture\next-prompt.exe`,
+			wantRels: []string{
+				"launchers/lody/devin.cmd",
+				"launchers/lody/agy.cmd",
+				"launchers/np-claude.cmd",
+				"launchers/np-acp.cmd",
+			},
+			claudeRel: "launchers/np-claude.cmd",
+		},
+	} {
+		t.Run(tc.goos, func(t *testing.T) {
+			a := scratchApp(t)
+			if err := a.materializeRuntimeFor(tc.exe, tc.goos); err != nil {
+				t.Fatal(err)
+			}
+			manifest, err := a.readRuntimeManifest()
+			if err != nil || manifest == nil {
+				t.Fatalf("readRuntimeManifest: %v, %v", manifest, err)
+			}
+			specs := statusLaunchersForOS(tc.goos)
+			if len(specs) != len(tc.wantRels) {
+				t.Fatalf("statusLaunchersForOS(%s) len=%d, want %d: %+v", tc.goos, len(specs), len(tc.wantRels), specs)
+			}
+			for i, spec := range specs {
+				if spec.rel != tc.wantRels[i] {
+					t.Errorf("spec[%d].rel = %q, want %q", i, spec.rel, tc.wantRels[i])
+				}
+				if spec.label != strings.TrimPrefix(spec.rel, "launchers/") {
+					t.Errorf("spec[%d].label = %q, want suffix of %q", i, spec.label, spec.rel)
+				}
+				wantRole := "ACP adapter"
+				if spec.rel == tc.claudeRel {
+					wantRole = "Claude shim"
+				}
+				if spec.role != wantRole {
+					t.Errorf("spec[%d](%s).role = %q, want %q", i, spec.rel, spec.role, wantRole)
+				}
+				if spec.host == "" {
+					t.Errorf("spec[%d](%s) has empty host", i, spec.rel)
+				}
+				if manifest.Files[spec.rel] == "" {
+					t.Errorf("status launcher %s missing from materialized manifest for %s", spec.rel, tc.goos)
+				}
+			}
+		})
+	}
+}
+
+func TestRemoveRuntimeRefusesSymlinkAncestor(t *testing.T) {
+	a := scratchApp(t)
+	if err := a.materializeRuntime("/fixture/next-prompt"); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	victim := filepath.Join(outside, "np-acp")
+	if runtime.GOOS == "windows" {
+		victim = filepath.Join(outside, "np-acp.cmd")
+	}
+	// Replace runtime/launchers with a symlink pointing outside runtime/ after materialization.
+	launchersDir := a.path("runtime/launchers")
+	origData := mustReadRuntimeFile(t, filepath.Join(launchersDir, filepath.Base(victim)))
+	if err := os.RemoveAll(launchersDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, launchersDir); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		t.Fatal(err)
+	}
+	putInstallFixture(t, victim, string(origData), 0755)
+	if _, err := a.removeRuntimeLocked(); err == nil || !strings.Contains(err.Error(), "runtime asset directory") {
+		t.Fatalf("expected symlink ancestor error during removeRuntimeLocked, got %v", err)
+	}
+	if _, err := os.Stat(victim); err != nil {
+		t.Fatalf("removeRuntimeLocked escaped symlink and deleted outside file: %v", err)
 	}
 }
 

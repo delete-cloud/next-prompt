@@ -15,11 +15,18 @@ func TestWindowsRuntimeAssetsAndUninstall(t *testing.T) {
 		t.Fatal(err)
 	}
 	plat := lodyPlatform("windows", runtime.GOARCH)
+	agyCmd := `acp-shim --source agy --real "%np_lody%\agent-binaries\antigravity\*\` + plat + `\agy.exe;%USERPROFILE%\.local\bin\agy.exe" --`
+	devinCmd := `acp-shim --source devin --real "%np_lody%\agent-binaries\devin\*\` + plat + `\bin\devin.exe;%USERPROFILE%\.local\bin\devin.exe" --`
 	commands := map[string]string{
-		"agy.cmd":       `acp-shim --source agy --real "%np_lody%\agent-binaries\antigravity\*\` + plat + `\agy.exe;%USERPROFILE%\.local\bin\agy.exe" --`,
-		"devin.cmd":     `acp-shim --source devin --real "%np_lody%\agent-binaries\devin\*\` + plat + `\bin\devin.exe;%USERPROFILE%\.local\bin\devin.exe" --`,
+		// Canonical launchers.
+		"lody/agy.cmd":   agyCmd,
+		"lody/devin.cmd": devinCmd,
+		"np-claude.cmd":  "claude-shim",
+		"np-acp.cmd":     "np-acp",
+		// Backwards-compatible aliases.
+		"agy.cmd":       agyCmd,
+		"devin.cmd":     devinCmd,
 		"claude-np.cmd": "claude-shim",
-		"np-acp.cmd":    "np-acp",
 	}
 	var manifest runtimeManifest
 	if err := json.Unmarshal(mustReadRuntimeFile(t, a.path("runtime/"+runtimeManifestName)), &manifest); err != nil {
@@ -42,7 +49,13 @@ func TestWindowsRuntimeAssetsAndUninstall(t *testing.T) {
 			t.Errorf("manifest has wrong digest for %s", rel)
 		}
 	}
-	for _, name := range []string{"bin/t3-np", "launchers/agy", "launchers/t3/agy"} {
+	for _, name := range []string{
+		"bin/np-t3", "bin/t3-np",
+		"launchers/lody/agy", "launchers/lody/devin",
+		"launchers/t3/agy", "launchers/t3/devin",
+		"launchers/np-claude", "launchers/np-acp",
+		"launchers/agy", "launchers/devin", "launchers/claude-np", "launchers/t3-devin",
+	} {
 		if exists(a.path("runtime/"+name)) || manifest.Files[name] != "" {
 			t.Errorf("Unix asset included in Windows manifest: %s", name)
 		}

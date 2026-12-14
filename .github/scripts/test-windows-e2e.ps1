@@ -8,6 +8,37 @@ $ErrorActionPreference = 'Stop'
 $BinaryPath = (Resolve-Path $BinaryPath).Path
 $root = Join-Path ([System.IO.Path]::GetTempPath()) ("next-prompt-win-e2e-" + [System.Guid]::NewGuid().ToString("N"))
 
+$managedEnvVars = @(
+    'USERPROFILE',
+    'HOME',
+    'APPDATA',
+    'LOCALAPPDATA',
+    'NEXT_PROMPT_HOME',
+    'NP_SHADOW_HOME',
+    'PASEO_HOME',
+    'LODY_DATA_DIR',
+    'NEXT_PROMPT_T3_STATE',
+    'NEXT_PROMPT_BIN',
+    'NEXT_PROMPT_REPO',
+    'NEXT_PROMPT_DISABLE',
+    'NP_SHADOW_DISABLE',
+    'NEXT_PROMPT_SHIM',
+    'NP_SHADOW_SHIM',
+    'NEXT_PROMPT_LODY_RUNTIMES',
+    'NEXT_PROMPT_LODY_ACP_BIN',
+    'NP_SHADOW_LODY_RUNTIMES',
+    'NP_SHADOW_LODY_ACP_BIN'
+)
+$savedEnv = @{}
+foreach ($name in $managedEnvVars) {
+    $item = Get-Item "Env:$name" -ErrorAction SilentlyContinue
+    if ($null -ne $item) {
+        $savedEnv[$name] = $item.Value
+    } else {
+        $savedEnv[$name] = $null
+    }
+}
+
 try {
     $spaceDir = Join-Path $root 'Program Dir'
     $homeDir = Join-Path $root 'home'
@@ -38,9 +69,14 @@ try {
     $env:NEXT_PROMPT_HOME = $dataDir
     $env:PASEO_HOME = $paseoDir
     $env:LODY_DATA_DIR = $lodyDir
+    Remove-Item Env:NP_SHADOW_HOME -ErrorAction SilentlyContinue
     Remove-Item Env:NEXT_PROMPT_T3_STATE -ErrorAction SilentlyContinue
     Remove-Item Env:NEXT_PROMPT_BIN -ErrorAction SilentlyContinue
     Remove-Item Env:NEXT_PROMPT_REPO -ErrorAction SilentlyContinue
+    Remove-Item Env:NEXT_PROMPT_DISABLE -ErrorAction SilentlyContinue
+    Remove-Item Env:NP_SHADOW_DISABLE -ErrorAction SilentlyContinue
+    Remove-Item Env:NEXT_PROMPT_SHIM -ErrorAction SilentlyContinue
+    Remove-Item Env:NP_SHADOW_SHIM -ErrorAction SilentlyContinue
     Remove-Item Env:NEXT_PROMPT_LODY_RUNTIMES -ErrorAction SilentlyContinue
     Remove-Item Env:NEXT_PROMPT_LODY_ACP_BIN -ErrorAction SilentlyContinue
     Remove-Item Env:NP_SHADOW_LODY_RUNTIMES -ErrorAction SilentlyContinue
@@ -66,6 +102,28 @@ try {
         throw "unexpected Windows APPDATA Devin hook command: $cmdDevin"
     }
     Write-Output ("HOOK_DEVIN=" + $cmdDevin)
+    $devinPsi = New-Object System.Diagnostics.ProcessStartInfo
+    $devinPsi.FileName = 'cmd.exe'
+    $devinPsi.Arguments = '/d /s /c "' + $cmdDevin + '"'
+    $devinPsi.UseShellExecute = $false
+    $devinPsi.RedirectStandardInput = $true
+    $devinPsi.RedirectStandardOutput = $true
+    $devinPsi.RedirectStandardError = $true
+    $devinProc = [System.Diagnostics.Process]::Start($devinPsi)
+    try {
+        $devinErrTask = $devinProc.StandardError.ReadToEndAsync()
+        $devinProc.StandardInput.WriteLine('{"hook_event_name":"UserPromptSubmit","session_id":"win-cmd-devin","prompt":"hello devin"}')
+        $devinProc.StandardInput.Close()
+        $devinOut = $devinProc.StandardOutput.ReadToEnd()
+        $devinProc.WaitForExit()
+        $devinErr = $devinErrTask.GetAwaiter().GetResult()
+        if ($devinProc.ExitCode -ne 0) {
+            throw "devin cmd.exe hook execution failed ($($devinProc.ExitCode)): $devinOut $devinErr"
+        }
+    }
+    finally {
+        $devinProc.Dispose()
+    }
 
     # 2. Install from a no-space path and execute the generated Codex hook command; also verify
     #    explicit --only claude opt-in installs Claude hooks while native=respect skips writes.
@@ -88,12 +146,15 @@ try {
     '{"hook_event_name":"UserPromptSubmit","session_id":"win-ps-claude-respect","prompt":"ignored"}' | powershell -NoProfile -Command $cmdClaude
     if ($LASTEXITCODE -ne 0) { throw "claude respect hook execution failed ($LASTEXITCODE)" }
 
-    # 3. Verify runtime assets, Paseo config, status, and recorded hook events.
+    # 3. Verify runtime assets (canonical launchers + backwards-compatible aliases), Paseo config, status, and recorded hook events.
     foreach ($rel in @(
+        'runtime\launchers\lody\agy.cmd',
+        'runtime\launchers\lody\devin.cmd',
+        'runtime\launchers\np-claude.cmd',
+        'runtime\launchers\np-acp.cmd',
         'runtime\launchers\agy.cmd',
         'runtime\launchers\devin.cmd',
         'runtime\launchers\claude-np.cmd',
-        'runtime\launchers\np-acp.cmd',
         'runtime\paseo-plugin\paseo-plugin.json',
         'runtime\paseo-plugin\server\turn.ts',
         'runtime\t3-adapter\hook.mjs',
@@ -117,7 +178,7 @@ try {
 
     $eventsPath = Join-Path $dataDir 'events.jsonl'
     $ev = Get-Content $eventsPath -Raw
-    if ($ev -notmatch 'win-ps-space' -or $ev -notmatch 'win-ps-plain') {
+    if ($ev -notmatch 'win-ps-space' -or $ev -notmatch 'win-ps-plain' -or $ev -notmatch 'win-cmd-devin') {
         throw "expected hook events not found in events.jsonl: $ev"
     }
     if ($ev -match 'win-ps-claude-respect') {
@@ -161,5 +222,14 @@ try {
     Write-Output 'WINDOWS_E2E_PASSED'
 }
 finally {
+    foreach ($name in $managedEnvVars) {
+        if ($savedEnv.ContainsKey($name)) {
+            if ($null -ne $savedEnv[$name]) {
+                Set-Item -Path "Env:$name" -Value $savedEnv[$name]
+            } else {
+                Remove-Item -Path "Env:$name" -ErrorAction SilentlyContinue
+            }
+        }
+    }
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $root
 }

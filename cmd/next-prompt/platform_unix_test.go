@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -205,20 +206,27 @@ func TestMaterializeRuntime(t *testing.T) {
 	a := runtimeCLIApp(t)
 	exe := filepath.Join(a.home, "bin dir with 'quote' and $sign", "next-prompt")
 	putInstallFixture(t, exe, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n", 0755)
-	putInstallFixture(t, a.path("bin/t3-np"), "checkout file", 0755)
+	putInstallFixture(t, a.path("bin/np-t3"), "checkout file", 0755)
+	putInstallFixture(t, a.path("bin/t3-np"), "legacy checkout file", 0755)
 	lody := filepath.Join(a.home, "lody state")
 	t.Setenv("LODY_DATA_DIR", lody)
 	if err := a.materializeRuntime(exe); err != nil {
 		t.Fatal(err)
 	}
 	plat := lodyPlatform(runtime.GOOS, runtime.GOARCH)
-	launchers := map[string][]string{
-		"agy":       {"acp-shim", "--source", "agy", "--real", lody + "/agent-binaries/antigravity/*/" + plat + "/agy:" + a.home + "/.local/bin/agy", "--"},
-		"devin":     {"acp-shim", "--source", "devin", "--real", lody + "/agent-binaries/devin/*/" + plat + "/bin/devin:/opt/homebrew/bin/devin", "--"},
-		"claude-np": {"claude-shim"},
-		"np-acp":    {"np-acp"},
-		"t3-devin":  {"acp-shim", "--source", "devin", "--real", a.home + "/.local/bin/devin:/opt/homebrew/bin/devin", "--"},
-		"t3/agy":    {"acp-shim", "--source", "agy", "--real", a.home + "/.local/bin/agy:/opt/homebrew/bin/agy", "--"},
+	canonicalLaunchers := map[string][]string{
+		"lody/agy":   {"acp-shim", "--source", "agy", "--real", lody + "/agent-binaries/antigravity/*/" + plat + "/agy:" + a.home + "/.local/bin/agy", "--"},
+		"lody/devin": {"acp-shim", "--source", "devin", "--real", lody + "/agent-binaries/devin/*/" + plat + "/bin/devin:/opt/homebrew/bin/devin", "--"},
+		"t3/devin":   {"acp-shim", "--source", "devin", "--real", a.home + "/.local/bin/devin:/opt/homebrew/bin/devin", "--"},
+		"t3/agy":     {"acp-shim", "--source", "agy", "--real", a.home + "/.local/bin/agy:/opt/homebrew/bin/agy", "--"},
+		"np-claude":  {"claude-shim"},
+		"np-acp":     {"np-acp"},
+	}
+	compatLauncherAliases := map[string]string{
+		"agy":       "lody/agy",
+		"devin":     "lody/devin",
+		"claude-np": "np-claude",
+		"t3-devin":  "t3/devin",
 	}
 	embedded := map[string]fs.FS{
 		"t3-adapter/hook.mjs":                assets.T3AdapterFS,
@@ -249,8 +257,9 @@ func TestMaterializeRuntime(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if len(files) != len(launchers)+len(embedded)+2 {
-		t.Fatalf("unexpected runtime file set: %v", files)
+	// Canonical launchers + compat launcher aliases + embedded assets + bin/np-t3 + bin/t3-np + .manifest.json
+	if len(files) != len(canonicalLaunchers)+len(compatLauncherAliases)+len(embedded)+3 {
+		t.Fatalf("unexpected runtime file set (%d): %v", len(files), files)
 	}
 	check := func(name string, mode os.FileMode) []byte {
 		t.Helper()
@@ -276,27 +285,61 @@ func TestMaterializeRuntime(t *testing.T) {
 			t.Fatalf("%s differs from its embedded file", name)
 		}
 	}
-	if got := check("bin/t3-np", 0755); !bytes.Equal(got, assets.T3LauncherScript) {
-		t.Fatal("t3-np differs from its embedded file")
+	if got := check("bin/np-t3", 0755); !bytes.Equal(got, assets.T3LauncherScript) {
+		t.Fatal("np-t3 differs from its embedded file")
 	}
-	for name, args := range launchers {
-		name = "launchers/" + name
-		script := check(name, 0755)
+	if alias := check("bin/t3-np", 0755); !bytes.Contains(alias, []byte(`exec "$dir/np-t3" "$@"`)) {
+		t.Fatalf("bin/t3-np does not delegate to np-t3:\n%s", alias)
+	}
+	for name, args := range canonicalLaunchers {
+		rel := "launchers/" + name
+		script := check(rel, 0755)
 		if !bytes.Contains(script, []byte("bin="+shellQuote(exe)+"\n")) {
-			t.Errorf("%s does not safely quote the fallback executable", name)
+			t.Errorf("%s does not safely quote the fallback executable", rel)
 		}
-		out, err := exec.Command(filepath.Join(runtimeDir, name), "argument with spaces", "$HOME").CombinedOutput()
+		out, err := exec.Command(filepath.Join(runtimeDir, rel), "argument with spaces", "$HOME").CombinedOutput()
 		want := strings.Join(append(args, "argument with spaces", "$HOME"), "\n") + "\n"
 		if err != nil || string(out) != want {
-			t.Errorf("%s output %q, %v, want %q", name, out, err, want)
+			t.Errorf("%s output %q, %v, want %q", rel, out, err, want)
+		}
+	}
+	for aliasName, targetName := range compatLauncherAliases {
+		rel := "launchers/" + aliasName
+		script := check(rel, 0755)
+		if !bytes.Contains(script, []byte(`exec "$dir/`+targetName+`" "$@"`)) {
+			t.Errorf("%s does not delegate to %s:\n%s", rel, targetName, script)
+		}
+		if ok, err := isACPLauncher(filepath.Join(runtimeDir, rel)); err != nil || !ok {
+			t.Errorf("%s not recognized by isACPLauncher: ok=%v err=%v", rel, ok, err)
+		}
+		args := canonicalLaunchers[targetName]
+		want := strings.Join(append(append([]string(nil), args...), "argument with spaces", "$HOME"), "\n") + "\n"
+		out, err := exec.Command(filepath.Join(runtimeDir, rel), "argument with spaces", "$HOME").CombinedOutput()
+		if err != nil || string(out) != want {
+			t.Errorf("compat alias %s output %q, %v, want %q", rel, out, err, want)
+		}
+		// Also verify symlinked invocation of the compat alias works.
+		symlinkPath := filepath.Join(t.TempDir(), aliasName)
+		if err := os.Symlink(filepath.Join(runtimeDir, rel), symlinkPath); err != nil {
+			t.Fatal(err)
+		}
+		outSym, err := exec.Command(symlinkPath, "argument with spaces", "$HOME").CombinedOutput()
+		if err != nil || string(outSym) != want {
+			t.Errorf("symlinked compat alias %s output %q, %v, want %q", rel, outSym, err, want)
 		}
 	}
 	override := filepath.Join(a.home, "space in override", "next-prompt")
 	putInstallFixture(t, override, "#!/bin/sh\nprintf 'override %s\\n' \"$1\"\n", 0755)
 	t.Setenv("NEXT_PROMPT_BIN", override)
-	out, err := exec.Command(filepath.Join(runtimeDir, "launchers/np-acp")).CombinedOutput()
-	if err != nil || string(out) != "override np-acp\n" {
-		t.Fatalf("launcher override output %q, %v", out, err)
+	for _, rel := range []string{"launchers/np-acp", "launchers/np-claude", "launchers/claude-np"} {
+		out, err := exec.Command(filepath.Join(runtimeDir, rel)).CombinedOutput()
+		want := "override np-acp\n"
+		if rel != "launchers/np-acp" {
+			want = "override claude-shim\n"
+		}
+		if err != nil || string(out) != want {
+			t.Fatalf("%s override output %q, %v, want %q", rel, out, err, want)
+		}
 	}
 	if err := a.materializeRuntime(exe); err != nil {
 		t.Fatal(err)
@@ -307,8 +350,11 @@ func TestMaterializeRuntime(t *testing.T) {
 			t.Errorf("repeated materialization touched %s: %v", name, err)
 		}
 	}
-	if got := string(mustReadRuntimeFile(t, a.path("bin/t3-np"))); got != "checkout file" {
-		t.Fatalf("materialization wrote to the checkout bin directory: %q", got)
+	if got := string(mustReadRuntimeFile(t, a.path("bin/np-t3"))); got != "checkout file" {
+		t.Fatalf("materialization wrote to the checkout bin/np-t3: %q", got)
+	}
+	if got := string(mustReadRuntimeFile(t, a.path("bin/t3-np"))); got != "legacy checkout file" {
+		t.Fatalf("materialization wrote to the checkout bin/t3-np: %q", got)
 	}
 
 	hook := filepath.Join(runtimeDir, "t3-adapter/hook.mjs")
@@ -630,4 +676,296 @@ func TestLinuxPasteNoStderrLeakAndRecordsAccepted(t *testing.T) {
 	if status != 1 || pasteErr == nil || !strings.Contains(pasteErr.Error(), "Can not open display") {
 		t.Fatalf("failing paste = (%d, %v), want error containing stderr diagnostic", status, pasteErr)
 	}
+}
+
+func TestNpT3ScriptFixes(t *testing.T) {
+	scriptSrc := filepath.Join("..", "..", "bin", "np-t3")
+	if _, err := os.Stat(scriptSrc); err != nil {
+		t.Fatalf("expected repo bin/np-t3 to exist: %v", err)
+	}
+
+	// Build a fake checkout layout + fake T3 Code .app bundle in a temp dir.
+	root := t.TempDir()
+	fakeRepo := filepath.Join(root, "repo with space")
+	fakeBin := filepath.Join(fakeRepo, "bin", "np-t3")
+	fakeHook := filepath.Join(fakeRepo, "t3-adapter", "hook.mjs")
+	scriptBytes, err := os.ReadFile(scriptSrc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	putInstallFixture(t, fakeBin, string(scriptBytes), 0755)
+	putInstallFixture(t, fakeHook, "// fake hook\n", 0644)
+
+	fakeApp := filepath.Join(root, "FakeT3.app")
+	fakeExe := filepath.Join(fakeApp, "Contents", "MacOS", "FakeT3")
+	putInstallFixture(t, filepath.Join(fakeApp, "Contents", "Info.plist"),
+		`<?xml version="1.0" encoding="UTF-8"?>`+"\n"+
+			`<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">`+"\n"+
+			`<plist version="1.0"><dict><key>CFBundleVersion</key><string>1.0.0</string></dict></plist>`+"\n",
+		0644)
+	putInstallFixture(t, fakeExe, `#!/bin/sh
+# $1=--import $2=file://.../hook.mjs $3=$ENTRY $4=subcmd ...
+hook_arg=$2
+shift 3
+subcmd=${1:-}
+case "$subcmd" in
+  hook-check)
+    printf 'HOOK=%s\n' "$hook_arg"
+    exit 0
+    ;;
+  pair)
+    case "${FAKE_T3_PAIR_MODE:-ok}" in
+      ok)
+        echo "node_main: noisy warning" >&2
+        echo "codesign_util: ignored"
+        echo "App link: t3://pair?token=abc"
+        exit 0
+        ;;
+      noise-only)
+        echo "node_main: noisy warning" >&2
+        echo "codesign_util: ignored"
+        exit 0
+        ;;
+      fail)
+        echo "node_main: noisy warning" >&2
+        echo "server unreachable" >&2
+        exit 7
+        ;;
+    esac
+    ;;
+  serve)
+    if [ -n "${FAKE_T3_PATH_OUT:-}" ]; then
+      printf '%s' "$PATH" > "$FAKE_T3_PATH_OUT"
+    fi
+    if [ -n "${FAKE_T3_PID_OUT:-}" ]; then
+      printf '%s\n' "$$" > "$FAKE_T3_PID_OUT"
+    fi
+    if [ "${FAKE_T3_SERVE_MODE:-crash}" = "crash" ]; then
+      sleep 0.05
+      exit 42
+    fi
+    exec sleep 30
+    ;;
+esac
+`, 0755)
+
+	emptyData := filepath.Join(root, "empty-data")
+	baseEnv := []string{
+		"HOME=" + filepath.Join(root, "home"),
+		"NEXT_PROMPT_HOME=" + emptyData,
+		"NP_T3_APP=" + fakeApp,
+		"NP_T3_HOME=" + filepath.Join(root, "t3-home"),
+		"PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+	}
+	if err := os.MkdirAll(filepath.Join(root, "home"), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("symlinked_invocation_finds_sibling_hook", func(t *testing.T) {
+		linkDir := filepath.Join(root, "local-bin")
+		if err := os.MkdirAll(linkDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		// Multi-hop symlink: link2 -> relative link1 -> real fakeBin.
+		link1 := filepath.Join(linkDir, "np-t3-hop")
+		link2 := filepath.Join(linkDir, "np-t3")
+		if err := os.Symlink(fakeBin, link1); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("np-t3-hop", link2); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(link2, "hook-check")
+		cmd.Env = baseEnv
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("symlinked np-t3 failed: %v\n%s", err, out)
+		}
+		realHook, err := filepath.EvalSymlinks(fakeHook)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantURL := "HOOK=file://" + strings.ReplaceAll(realHook, " ", "%20") + "\n"
+		if string(out) != wantURL {
+			t.Fatalf("symlinked np-t3 resolved hook %q, want %q", string(out), wantURL)
+		}
+	})
+
+	t.Run("materialized_t3_np_compat_alias_delegates_to_np_t3", func(t *testing.T) {
+		a := runtimeCLIApp(t)
+		if err := a.materializeRuntime("/fixture/next-prompt"); err != nil {
+			t.Fatal(err)
+		}
+		aliasLink := filepath.Join(t.TempDir(), "t3-np")
+		if err := os.Symlink(a.path("runtime/bin/t3-np"), aliasLink); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(aliasLink, "hook-check")
+		cmd.Env = []string{
+			"HOME=" + a.home,
+			"NEXT_PROMPT_HOME=" + emptyData, // Force sibling hook resolution via resolved symlink.
+			"NP_T3_APP=" + fakeApp,
+			"NP_T3_HOME=" + filepath.Join(root, "t3-home-alias"),
+			"PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("symlinked runtime/bin/t3-np failed: %v\n%s", err, out)
+		}
+		realHook, err := filepath.EvalSymlinks(a.path("runtime/t3-adapter/hook.mjs"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantURL := "HOOK=file://" + strings.ReplaceAll(realHook, " ", "%20") + "\n"
+		if string(out) != wantURL {
+			t.Fatalf("symlinked runtime/bin/t3-np resolved hook %q, want %q", string(out), wantURL)
+		}
+	})
+
+	t.Run("pair_preserves_exit_code_and_filters_noise", func(t *testing.T) {
+		if _, err := os.Stat("/usr/bin/grep"); err != nil {
+			t.Skip("/usr/bin/grep unavailable")
+		}
+		for _, tc := range []struct {
+			mode     string
+			wantCode int
+			wantOut  string
+			forbid   string
+		}{
+			{"ok", 0, "App link: t3://pair?token=abc", "node_main"},
+			{"noise-only", 0, "", "node_main"},
+			{"fail", 7, "server unreachable", "node_main"},
+		} {
+			t.Run(tc.mode, func(t *testing.T) {
+				cmd := exec.Command(fakeBin, "pair")
+				cmd.Env = append(append([]string(nil), baseEnv...), "FAKE_T3_PAIR_MODE="+tc.mode)
+				out, err := cmd.CombinedOutput()
+				gotCode := 0
+				if err != nil {
+					if ee, ok := err.(*exec.ExitError); ok {
+						gotCode = ee.ExitCode()
+					} else {
+						t.Fatalf("unexpected exec error: %v", err)
+					}
+				}
+				if gotCode != tc.wantCode {
+					t.Fatalf("pair(%s) exit code = %d, want %d (output=%q)", tc.mode, gotCode, tc.wantCode, out)
+				}
+				if tc.wantOut != "" && !strings.Contains(string(out), tc.wantOut) {
+					t.Fatalf("pair(%s) output %q missing %q", tc.mode, out, tc.wantOut)
+				}
+				if tc.mode == "noise-only" && strings.TrimSpace(string(out)) != "" {
+					t.Fatalf("pair(noise-only) output = %q, want empty", out)
+				}
+				if strings.Contains(string(out), tc.forbid) {
+					t.Fatalf("pair(%s) leaked filtered noise %q in %q", tc.mode, tc.forbid, out)
+				}
+			})
+		}
+	})
+
+	t.Run("service_strips_zshrc_banners_exits_fast_on_crash_and_reaps_sleeper", func(t *testing.T) {
+		if runtime.GOOS != "darwin" {
+			t.Skip("np-t3 service uses macOS /bin/zsh and /usr/bin/defaults")
+		}
+		zdot := filepath.Join(root, "zdot")
+		wantPath := "/custom/np-test/bin:/usr/bin:/bin"
+		putInstallFixture(t, filepath.Join(zdot, ".zshrc"),
+			"printf 'Welcome banner!\\033[32m\\nLoaded nvm v22\\npartial line without newline'\n"+
+				"export PATH="+shellQuote(wantPath)+"\n",
+			0644)
+
+		// 1) Immediate crash with NP_T3_POLL=30: must strip banners from PATH and exit fast with code 42.
+		pathOut := filepath.Join(root, "received-path.txt")
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, fakeBin, "service")
+		cmd.Env = append(append([]string(nil), baseEnv...),
+			"ZDOTDIR="+zdot,
+			"NP_T3_POLL=30",
+			"FAKE_T3_SERVE_MODE=crash",
+			"FAKE_T3_PATH_OUT="+pathOut,
+		)
+		start := time.Now()
+		out, err := cmd.CombinedOutput()
+		elapsed := time.Since(start)
+		gotCode := 0
+		if err != nil {
+			if ee, ok := err.(*exec.ExitError); ok {
+				gotCode = ee.ExitCode()
+			} else {
+				t.Fatalf("service exec error: %v (%s)", err, out)
+			}
+		}
+		if gotCode != 42 {
+			t.Fatalf("service crash exit code = %d, want 42 (elapsed=%s, out=%q)", gotCode, elapsed, out)
+		}
+		if elapsed > 4*time.Second {
+			t.Fatalf("service stalled %s after immediate child crash with NP_T3_POLL=30", elapsed)
+		}
+		gotPath, err := os.ReadFile(pathOut)
+		if err != nil {
+			t.Fatalf("read received PATH: %v", err)
+		}
+		if string(gotPath) != wantPath || strings.ContainsAny(string(gotPath), "\r\n") || strings.Contains(string(gotPath), "Welcome") {
+			t.Fatalf("service PATH corrupted by .zshrc stdout: got %q, want %q", string(gotPath), wantPath)
+		}
+
+		// 2) SIGTERM during sleep: exits promptly with 0 and kills both child and background sleeper.
+		pidOut := filepath.Join(root, "child-pid.txt")
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel2()
+		cmd2 := exec.CommandContext(ctx2, fakeBin, "service")
+		cmd2.Env = append(append([]string(nil), baseEnv...),
+			"ZDOTDIR="+zdot,
+			"NP_T3_POLL=30",
+			"FAKE_T3_SERVE_MODE=sleep",
+			"FAKE_T3_PID_OUT="+pidOut,
+		)
+		if err := cmd2.Start(); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		for !exists(pidOut) && time.Now().Before(deadline) {
+			time.Sleep(30 * time.Millisecond)
+		}
+		if !exists(pidOut) {
+			_ = cmd2.Process.Kill()
+			_ = cmd2.Wait()
+			t.Fatal("fake t3 serve did not start in time")
+		}
+		// Give np-t3 a moment to enter its background sleep, then capture its child PIDs (child + sleeper).
+		time.Sleep(200 * time.Millisecond)
+		var childPIDs []int
+		if pgrep, err := exec.LookPath("pgrep"); err == nil {
+			if out, err := exec.Command(pgrep, "-P", strconv.Itoa(cmd2.Process.Pid)).Output(); err == nil {
+				for _, field := range strings.Fields(string(out)) {
+					if pid, convErr := strconv.Atoi(field); convErr == nil {
+						childPIDs = append(childPIDs, pid)
+					}
+				}
+			}
+		}
+		termStart := time.Now()
+		if err := cmd2.Process.Signal(syscall.SIGTERM); err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd2.Wait(); err != nil {
+			t.Fatalf("np-t3 service on SIGTERM failed: %v", err)
+		}
+		if elapsed := time.Since(termStart); elapsed > 2*time.Second {
+			t.Fatalf("np-t3 service took %s to exit after SIGTERM", elapsed)
+		}
+		// Verify neither fake t3 serve nor the background sleep process was left orphaned.
+		for _, pid := range childPIDs {
+			deadline := time.Now().Add(500 * time.Millisecond)
+			for syscall.Kill(pid, 0) == nil && time.Now().Before(deadline) {
+				time.Sleep(20 * time.Millisecond)
+			}
+			if syscall.Kill(pid, 0) == nil {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+				t.Fatalf("orphan child process pid=%d survived SIGTERM to np-t3", pid)
+			}
+		}
+	})
 }

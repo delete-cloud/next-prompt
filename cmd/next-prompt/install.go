@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -112,6 +114,7 @@ func resolvedExecutablePath() (string, error) {
 }
 
 func installExecutablePath() (string, error) {
+	// NEXT_PROMPT_BIN is Go-era only (no legacy NP_SHADOW_BIN alias).
 	binEnv := os.Getenv("NEXT_PROMPT_BIN")
 	if binEnv != "" {
 		return resolveInstallExecutable(binEnv, "", "", exec.LookPath)
@@ -303,12 +306,30 @@ func encodeHookConfig(config record, before []byte) ([]byte, error) {
 }
 
 func writeExactBackup(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
 	f, err := createPrivateFileExclusive(path)
 	if err != nil {
 		return err
 	}
 	_, writeErr := f.Write(data)
 	return errors.Join(writeErr, f.Close())
+}
+
+func newInstallBackupPath(root string) (string, error) {
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	return filepath.Join(root, time.Now().Format("20060102-150405")+"-"+hex.EncodeToString(raw[:])), nil
+}
+
+func installErrWithBackup(scope, backup string, err error) error {
+	if exists(backup) {
+		return fmt.Errorf("%s (backups: %s): %w", scope, backup, err)
+	}
+	return fmt.Errorf("%s: %w", scope, err)
 }
 
 func decodeInstallConfig(path string, data []byte) (record, error) {
@@ -468,16 +489,14 @@ func (a app) install(only string, remove bool) error {
 			return err
 		}
 	}
-	if err := a.ensureDirs(); err != nil {
-		return err
-	}
-	backup, err := os.MkdirTemp(a.path("backups"), time.Now().Format("20060102-150405")+"-")
+	backup, err := newInstallBackupPath(a.path("backups"))
 	if err != nil {
 		return err
 	}
 	wantRuntime := len(wanted) == 0 || includes(wanted, "runtime")
 	wantMaterialize := !remove && (wantRuntime || includes(wanted, "lody") || includes(wanted, "paseo") || includes(wanted, "t3"))
 	wantPaseo := len(wanted) == 0 || includes(wanted, "paseo")
+	wantHooks := len(wanted) == 0 || includes(wanted, "claude") || includes(wanted, "codex") || includes(wanted, "devin") || includes(wanted, "agy")
 	var runtimeLock *os.File
 	if wantMaterialize || wantPaseo || (remove && wantRuntime) {
 		runtimeLock, err = a.lockRuntime()
@@ -492,8 +511,10 @@ func (a app) install(only string, remove bool) error {
 		}
 		fmt.Printf("%-7s materialized in: %s\n", "runtime", a.path("runtime"))
 	}
-	if err := a.installHostHooks(wanted, exe, backup, remove); err != nil {
-		return err
+	if wantHooks {
+		if err := a.installHostHooks(wanted, exe, backup, remove); err != nil {
+			return err
+		}
 	}
 	if len(wanted) == 0 || includes(wanted, "lody") {
 		cfgPath := a.path("config.json")
@@ -510,7 +531,7 @@ func (a app) install(only string, remove bool) error {
 			fmt.Println(line)
 		}
 		if err != nil {
-			return fmt.Errorf("lody (backups: %s): %w", backup, err)
+			return installErrWithBackup("lody", backup, err)
 		}
 		if len(changes) == 0 {
 			if remove {
@@ -523,14 +544,21 @@ func (a app) install(only string, remove bool) error {
 	if wantPaseo {
 		message, err := a.editPaseoConfig(backup, remove)
 		if err != nil {
-			return fmt.Errorf("paseo (backups: %s): %w", backup, err)
+			return installErrWithBackup("paseo", backup, err)
 		}
 		fmt.Printf("%-7s %s\n", "paseo", message)
+	}
+	if remove && includes(wanted, "t3") {
+		if wantRuntime {
+			fmt.Printf("%-7s shares runtime/ (removed below); unload and remove any user LaunchAgent at ~/Library/LaunchAgents/local.next-prompt.t3.plist manually\n", "t3")
+		} else {
+			fmt.Printf("%-7s shares runtime/ (remove with 'next-prompt uninstall --only runtime'); unload and remove any user LaunchAgent at ~/Library/LaunchAgents/local.next-prompt.t3.plist manually\n", "t3")
+		}
 	}
 	if remove && wantRuntime {
 		referenced, err := a.paseoReferencesManagedRuntime()
 		if err != nil {
-			return fmt.Errorf("runtime (backups: %s): %w", backup, err)
+			return installErrWithBackup("runtime", backup, err)
 		}
 		if referenced {
 			return fmt.Errorf("runtime: paseo config still references %s; remove that plugin entry first (or run uninstall --only paseo,runtime)", a.paseoManagedPluginPath())
@@ -545,8 +573,12 @@ func (a app) install(only string, remove bool) error {
 			fmt.Printf("%-7s nothing to remove\n", "runtime")
 		}
 	}
-	fmt.Println("backups: " + backup)
-	fmt.Println("grok    reads the Claude and Codex hook files itself (compat.claude.hooks / compat.codex.hooks), nothing to install")
+	if exists(backup) {
+		fmt.Println("backups: " + backup)
+	}
+	if !remove && wantHooks {
+		fmt.Println("grok    reads the Claude and Codex hook files itself (compat.claude.hooks / compat.codex.hooks), nothing to install")
+	}
 	return nil
 }
 
@@ -610,7 +642,7 @@ func (a app) installHostHooks(wanted []string, exe, backup string, remove bool) 
 	edit := func(target hostHook) (string, error) {
 		message, err := a.editHostHook(target, exe, backup, remove)
 		if err != nil {
-			return "", fmt.Errorf("%s (backups: %s): %w", target.source, backup, err)
+			return "", installErrWithBackup(target.source, backup, err)
 		}
 		installed[target.source] = strings.HasPrefix(message, "installed in:")
 		return message, nil
