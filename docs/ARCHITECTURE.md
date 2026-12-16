@@ -104,7 +104,7 @@
 
 `next-prompt report` 将每条非 `continuation` 的 `stop` 与同会话下一条人工输入配对，分离统计两个指标：
 
-1. **采纳回执（`taken` / `accepted`）**：统计 `kind="accepted"`（目前由 Paseo 与 `next-prompt paste` 上报）及其实际发出后命中情况。
+1. **采纳回执（`taken` / `accepted`）**：统计 `kind="accepted"`（目前由 Paseo、Herdr GUI 与 `next-prompt paste` 上报）及其实际发出后命中情况。
 2. **文本匹配与语义裁判（覆盖全部宿主）**：
    - 文本匹配（`report.go`）：NFKC 归一化去标点空白后计算 `exact` / `near`（`SequenceMatcher` 比率 `>= 0.7` 或子串规则）/ `miss`，输出 `precision`、覆盖率、`filt-hit`、`late` 与 prompt-cache 命中率（`--all` 额外包含 `sdk-cli` 无头回合）；模型对比按 `(primary, alternative)` 成对分桶，并在主模型可见、备选模型隐藏时标注 `exposure bias`。
    - 语义裁判（`--judge`，标准 `v2`）：调用裁判模型判定 `SAME` / `PARTIAL` / `DIFFERENT`，结果按模型与版本缓存于独立的 `eval.jsonl`（不污染热路径 `events.jsonl`）。
@@ -149,7 +149,7 @@
 ### 7.5 Herdr GUI Mod 与实时状态快照（`herdr_install.go` + `herdr_state.go` + `herdr-mod/`）
 
 - **安装与卸载（`internal/install/herdr_install.go`）**：默认 `next-prompt install` 在检测到 `HERDR_APP_HOME`（默认 `~/.config/herdr-app`）、`PATH` 上的 `herdr-app` 或 macOS `/Applications/Herdr.app` / `~/Applications/Herdr.app` 时自动安装；也支持 `next-prompt install --only herdr` 显式安装。安装器在 `.next-prompt-herdr.lock` 排他锁下向 `$HERDR_APP_HOME/mods/next-prompt/` 写入内嵌的 `mod.json`、`main.js`、`logic.js`、`OVERVIEW.md` 及 SHA-256 `.manifest.json`，执行符号链接祖先检查与写入前 TOCTOU 校验，拒绝覆盖用户修改或无清单的非托管目录。`uninstall [--only herdr]` 仅删除哈希匹配的托管文件以及该托管目录内 Herdr 自动生成的常规文件 `gpui-kit.d.ts` 与 `jsconfig.json`，保留所有用户文件并在目录为空时清理 `mods/next-prompt/`。`status` 与 `doctor` 通过 `install.InspectHerdrMod` 报告 `installed` / `not_installed` / `modified` / `incomplete` / `unmanaged` 状态。
-- **实时状态快照（`internal/engine/herdr_state.go`）**：当 CLI hook 运行在 Herdr 终端（携带 `HC_TERMINAL_ID` 或 `HERDR_PANE_ID`）中时，引擎在 `.next-prompt-herdr-state.lock` 锁下原子更新 `$NEXT_PROMPT_HOME/herdr/state.json`（保留最多 64 个终端槽位，按最旧 `ts` 淘汰；`off`/`on` 同步更新 `paused` 字段；非 Herdr 用户不创建 `herdr/` 目录）。`herdr-mod/` 通过 `watchFolder` 监听本地状态文件并对远端机器使用 `{ on: machine }` 轮询，点击 Insert 或触发 `next-prompt.insert` 时经剪贴板与 `terminal.paste` 粘贴（绝不按 Enter），并在 500 ms 后按原值未变条件还原剪贴板，同时异步上报 `next-prompt accepted <id> --via herdr`。`last`/`paste` 支持 `--terminal <id>` 按窗格过滤，`paste` 支持 `--clipboard-only`。
+- **实时状态快照（`internal/engine/herdr_state.go`）**：当 CLI hook 运行在 Herdr 终端（携带 `HC_TERMINAL_ID` 或 `HERDR_PANE_ID`）中时，引擎在 `.next-prompt-herdr-state.lock` 锁下原子更新 `$NEXT_PROMPT_HOME/herdr/state.json`（保留最多 64 个终端槽位，按最旧 `ts` 淘汰；`off`/`on` 同步更新 `paused` 字段；非 Herdr 用户不创建 `herdr/` 目录）。`herdr-mod/` 通过 `watchFolder` 监听本地状态文件并对远端机器使用 `{ on: machine }` 轮询，点击 Insert 或触发 `next-prompt.insert` 时经剪贴板与 `terminal.paste` 粘贴（绝不按 Enter），在 Herdr 允许读取剪贴板时于 500 ms 后按原值未变条件还原剪贴板，同时异步上报 `next-prompt accepted <id> --via herdr`。`last`/`paste` 支持 `--terminal <id>` 按窗格过滤，`paste` 支持 `--clipboard-only`。
 
 ### 7.6 T3 Code 加载时补丁（macOS Experimental，`t3-adapter/` + `bin/np-t3`）
 

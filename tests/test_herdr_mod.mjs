@@ -3,7 +3,8 @@
 // and syntax/runtime-safety checks on herdr-mod/main.js and herdr-mod/logic.js.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -15,6 +16,7 @@ const logic = await import(pathToFileURL(join(modDir, "logic.js")).href);
 const {
   REMOTE_STATE_FILE,
   buildAcceptedArgs,
+  claimBounded,
   displaySummary,
   parseCommandName,
   parseTerminalAddress,
@@ -31,6 +33,17 @@ let failed = 0;
 function test(name, fn) {
   try {
     fn();
+    console.log(`PASS [herdr-mod] ${name}`);
+    passed += 1;
+  } catch (err) {
+    console.error(`FAIL [herdr-mod] ${name}: ${err?.stack || err}`);
+    failed += 1;
+  }
+}
+
+async function testAsync(name, fn) {
+  try {
+    await fn();
     console.log(`PASS [herdr-mod] ${name}`);
     passed += 1;
   } catch (err) {
@@ -266,6 +279,18 @@ test("rememberBounded enforces FIFO cap without memory leak", () => {
   assert.deepEqual([...s], ["b", "c", "d"]);
 });
 
+test("claimBounded returns true only on first claim and enforces FIFO cap", () => {
+  const s = new Set();
+  assert.equal(claimBounded(s, "a", 2), true);
+  assert.equal(claimBounded(s, " a ", 2), false);
+  assert.equal(claimBounded(s, "", 2), false);
+  assert.equal(claimBounded(s, "b", 2), true);
+  assert.equal(claimBounded(s, "c", 2), true);
+  assert.deepEqual([...s], ["b", "c"]);
+  assert.equal(claimBounded(s, "a", 2), true);
+  assert.deepEqual([...s], ["c", "a"]);
+});
+
 // --- buildAcceptedArgs ---
 
 test("buildAcceptedArgs formats accepted CLI arguments with and without source", () => {
@@ -411,6 +436,356 @@ test("herdr-mod/OVERVIEW.md documents state file, paste without Enter, palette, 
   assert.match(overview, /terminal\.paste/);
   assert.match(overview, /next-prompt\.insert/);
   assert.match(overview, /alt-p/);
+  assert.match(overview, /"global"\s*:\s*\{\s*"alt-p"\s*:\s*"next-prompt\.insert"/);
+  assert.match(overview, /when clipboard read is permitted/i);
+});
+
+// --- Behavioral runtime tests against real herdr-mod/main.js with host stubs ---
+
+let harnessSeq = 0;
+
+async function withMainHarness(hostOverrides, fn) {
+  const tmp = mkdtempSync(join(tmpdir(), "np-herdr-mod-test-"));
+  harnessSeq += 1;
+  try {
+    const logicUrl = pathToFileURL(join(modDir, "logic.js")).href;
+    const rawMain = readFileSync(join(modDir, "main.js"), "utf8");
+    const rewrittenMain = rawMain
+      .replace(/from\s+["']gpui-kit["']/g, 'from "./gpui-kit.mjs"')
+      .replace(/from\s+["']gpui-base["']/g, 'from "./gpui-base.mjs"')
+      .replace(/from\s+["']herdr["']/g, 'from "./herdr.mjs"')
+      .replace(/from\s+["']\.\/logic\.js["']/g, `from ${JSON.stringify(logicUrl)}`);
+
+    writeFileSync(
+      join(tmp, "gpui-kit.mjs"),
+      `export class View {}\n` +
+        `function chainable() {\n` +
+        `  const target = {};\n` +
+        `  return new Proxy(target, { get: (_t, prop) => (prop === "then" ? undefined : () => chainable()) });\n` +
+        `}\n` +
+        `export function div() { return chainable(); }\n`,
+    );
+    writeFileSync(
+      join(tmp, "gpui-base.mjs"),
+      `function chainable() {\n` +
+        `  const target = {};\n` +
+        `  return new Proxy(target, { get: (_t, prop) => (prop === "then" ? undefined : () => chainable()) });\n` +
+        `}\n` +
+        `export function h_flex() { return chainable(); }\n`,
+    );
+    writeFileSync(
+      join(tmp, "herdr.mjs"),
+      `const state = {\n` +
+        `  checking: () => false,\n` +
+        `  closeOverlay: () => {},\n` +
+        `  exec: async () => ({ code: 0, stdout: "", stderr: "" }),\n` +
+        `  focused: () => ({ terminal: "t7", shown: null }),\n` +
+        `  home: () => "/Users/test",\n` +
+        `  nextCommand: () => new Promise(() => {}),\n` +
+        `  props: () => ({}),\n` +
+        `  readTextFile: async () => null,\n` +
+        `  run: () => {},\n` +
+        `  setShared: () => null,\n` +
+        `  theme: () => new Proxy({}, { get: () => "#000" }),\n` +
+        `  watchFolder: () => Object.assign(new Promise(() => {}), { cancel() {} }),\n` +
+        `  window: () => ({ visible: true }),\n` +
+        `};\n` +
+        `export function __setHost(overrides) { Object.assign(state, overrides); }\n` +
+        `export const checking = (...a) => state.checking(...a);\n` +
+        `export const closeOverlay = (...a) => state.closeOverlay(...a);\n` +
+        `export const exec = (...a) => state.exec(...a);\n` +
+        `export const focused = (...a) => state.focused(...a);\n` +
+        `export const home = (...a) => state.home(...a);\n` +
+        `export const nextCommand = (...a) => state.nextCommand(...a);\n` +
+        `export const props = (...a) => state.props(...a);\n` +
+        `export const readTextFile = (...a) => state.readTextFile(...a);\n` +
+        `export const run = (...a) => state.run(...a);\n` +
+        `export const setShared = (...a) => state.setShared(...a);\n` +
+        `export const theme = (...a) => state.theme(...a);\n` +
+        `export const watchFolder = (...a) => state.watchFolder(...a);\n` +
+        `export const window = (...a) => state.window(...a);\n`,
+    );
+    writeFileSync(join(tmp, "main.mjs"), rewrittenMain);
+
+    const herdrMod = await import(pathToFileURL(join(tmp, "herdr.mjs")).href);
+    herdrMod.__setHost(hostOverrides || {});
+    const mainMod = await import(pathToFileURL(join(tmp, "main.mjs")).href);
+    await fn({ NextPromptBar: mainMod.default, setHost: herdrMod.__setHost });
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+function makeMockCx(opts = {}) {
+  const timers = [];
+  const spawns = [];
+  const writes = [];
+  const sleeps = [];
+  let notifyCount = 0;
+
+  const cx = {
+    read_from_clipboard: opts.readClipboard ?? (() => undefined),
+    write_to_clipboard: (text) => {
+      writes.push(text);
+      if (opts.onWriteClipboard) opts.onWriteClipboard(text);
+    },
+    notify: () => {
+      notifyCount += 1;
+    },
+    timer: {
+      after: (ms, cb) => {
+        timers.push({ ms, cb });
+      },
+    },
+    spawn: (fn) => {
+      const p = Promise.resolve().then(() => fn(cx));
+      spawns.push(p);
+      return p;
+    },
+    sleep: (ms) => {
+      sleeps.push(ms);
+      if (opts.onSleep) return opts.onSleep(ms);
+      return Promise.resolve();
+    },
+  };
+  return {
+    cx,
+    timers,
+    spawns,
+    writes,
+    sleeps,
+    get notifyCount() {
+      return notifyCount;
+    },
+  };
+}
+
+function freshSnapshot(entries) {
+  const now = Math.floor(Date.now() / 1000);
+  const terminals = {};
+  for (const [tid, item] of Object.entries(entries)) {
+    terminals[tid] = { ts: now, source: "codex", sid: "s1", ...item };
+  }
+  return JSON.stringify({ v: 1, updated_at: now, paused: false, terminals });
+}
+
+await testAsync("main.js insertActive pastes even when cx.read_from_clipboard throws (herdr-app 0.1.21)", async () => {
+  const ranCommands = [];
+  const execCalls = [];
+  await withMainHarness(
+    {
+      checking: () => true,
+      run: (cmd) => ranCommands.push(cmd),
+      exec: async (bin, args, opts) => {
+        execCalls.push({ bin, args, opts });
+        return { code: 0, stdout: "", stderr: "" };
+      },
+      focused: () => ({ terminal: "t7", shown: null }),
+    },
+    async ({ NextPromptBar }) => {
+      const bar = new NextPromptBar();
+      const mock = makeMockCx({
+        readClipboard: () => {
+          throw new Error("reading the clipboard is not granted; declare capabilities.clipboard.read in the manifest");
+        },
+      });
+      bar.init({}, mock.cx);
+      bar.localRaw = freshSnapshot({ t7: { id: "stop-no-read", text: "go test ./..." } });
+
+      bar.insertActive(mock.cx);
+      await Promise.all(mock.spawns);
+
+      assert.deepEqual(mock.writes, ["go test ./..."]);
+      assert.deepEqual(ranCommands, ["terminal.paste"]);
+      assert.equal(mock.timers.length, 0, "must not schedule restore timer when clipboard read threw");
+      assert.equal(mock.notifyCount, 1);
+      assert.equal(execCalls.length, 1);
+      assert.deepEqual(execCalls[0].args, ["accepted", "stop-no-read", "--via", "herdr", "--source", "codex"]);
+      assert.equal(bar.currentState().status, "empty");
+    },
+  );
+});
+
+await testAsync("main.js insertActive restores clipboard when read succeeds and guards timer read errors", async () => {
+  const ranCommands = [];
+  let clip = "previous clip";
+  let throwOnRestoreRead = false;
+
+  await withMainHarness(
+    {
+      checking: () => true,
+      run: (cmd) => ranCommands.push(cmd),
+      focused: () => ({ terminal: "t7", shown: null }),
+    },
+    async ({ NextPromptBar }) => {
+      const bar = new NextPromptBar();
+      const mock = makeMockCx({
+        readClipboard: () => {
+          if (throwOnRestoreRead) {
+            throw new Error("clipboard read denied");
+          }
+          return clip;
+        },
+        onWriteClipboard: (text) => {
+          clip = text;
+        },
+      });
+      bar.init({}, mock.cx);
+      bar.localRaw = freshSnapshot({ t7: { id: "stop-restore-ok", text: "git status" } });
+
+      bar.insertActive(mock.cx);
+      assert.equal(clip, "git status");
+      assert.deepEqual(ranCommands, ["terminal.paste"]);
+      assert.equal(mock.timers.length, 1);
+      assert.equal(mock.timers[0].ms, 500);
+
+      // Run restore timer while clipboard still holds pasted suggestion -> restores previous clip.
+      mock.timers[0].cb(mock.cx);
+      assert.equal(clip, "previous clip");
+
+      // Second suggestion: timer read throws -> does not throw or overwrite clipboard.
+      bar.localRaw = freshSnapshot({ t7: { id: "stop-restore-throw", text: "git diff" } });
+      bar.insertActive(mock.cx);
+      assert.equal(clip, "git diff");
+      assert.equal(mock.timers.length, 2);
+      throwOnRestoreRead = true;
+      assert.doesNotThrow(() => mock.timers[1].cb(mock.cx));
+      assert.equal(clip, "git diff");
+    },
+  );
+});
+
+await testAsync("main.js prevents double-paste across docked and floating overlay copies", async () => {
+  const ranCommands = [];
+  const execCalls = [];
+  const sharedCalls = [];
+
+  await withMainHarness(
+    {
+      run: (cmd) => ranCommands.push(cmd),
+      exec: async (bin, args) => {
+        execCalls.push({ bin, args });
+        return { code: 0, stdout: "", stderr: "" };
+      },
+      setShared: (key, val) => {
+        sharedCalls.push({ key, val });
+        return null;
+      },
+      focused: () => ({ terminal: "t7", shown: null }),
+    },
+    async ({ NextPromptBar }) => {
+      const docked = new NextPromptBar();
+      const overlay = new NextPromptBar();
+      const cx1 = makeMockCx({ readClipboard: () => { throw new Error("denied"); } });
+      const cx2 = makeMockCx({ readClipboard: () => { throw new Error("denied"); } });
+
+      docked.init({}, cx1.cx);
+      overlay.init({ overlay: "ov-1" }, cx2.cx);
+      // Clear background watch/command loop tasks so we only await spawns from insertActive.
+      cx1.spawns.length = 0;
+      cx2.spawns.length = 0;
+      const snap = freshSnapshot({ t7: { id: "stop-shared-1", text: "run tests" } });
+      docked.localRaw = snap;
+      overlay.localRaw = snap;
+
+      // Both copies receive next-prompt.insert synchronously / back-to-back.
+      docked.insertActive(cx1.cx);
+      overlay.insertActive(cx2.cx);
+      await Promise.all([...cx1.spawns, ...cx2.spawns]);
+
+      assert.deepEqual(ranCommands, ["terminal.paste"], "must paste exactly once across both copies");
+      assert.deepEqual(cx1.writes, ["run tests"]);
+      assert.deepEqual(cx2.writes, [], "second copy must not write clipboard");
+      assert.equal(execCalls.length, 1, "must report accepted exactly once");
+      assert.ok(sharedCalls.length >= 1, "must notify sibling copy via setShared");
+      assert.equal(docked.currentState().status, "empty");
+      assert.equal(overlay.currentState().status, "empty");
+
+      // Shared dismiss also hides suggestion on sibling copy.
+      const snap2 = freshSnapshot({ t7: { id: "stop-shared-2", text: "commit changes" } });
+      docked.localRaw = snap2;
+      overlay.localRaw = snap2;
+      const beforeShared = sharedCalls.length;
+      overlay.dismissActive(cx2.cx);
+      assert.equal(docked.currentState().status, "empty");
+      assert.equal(overlay.currentState().status, "empty");
+      assert.ok(sharedCalls.length > beforeShared, "dismiss must notify sibling copy via setShared");
+
+      await docked.close(cx1.cx);
+      await overlay.close(cx2.cx);
+    },
+  );
+});
+
+await testAsync("main.js prefers focused()?.shown over focused()?.terminal", async () => {
+  await withMainHarness(
+    {
+      checking: () => true,
+      focused: () => ({ terminal: "t1", shown: "t2" }),
+    },
+    async ({ NextPromptBar, setHost }) => {
+      const bar = new NextPromptBar();
+      const mock = makeMockCx();
+      bar.init({}, mock.cx);
+      bar.localRaw = freshSnapshot({
+        t1: { id: "s1", text: "from t1" },
+        t2: { id: "s2", text: "from t2" },
+      });
+
+      assert.equal(bar.currentState().suggestion?.text, "from t2");
+
+      setHost({ focused: () => ({ terminal: "t1", shown: null }) });
+      assert.equal(bar.currentState().suggestion?.text, "from t1");
+    },
+  );
+});
+
+await testAsync("main.js catches synchronous watchFolder throw and pauses retry polling while hidden", async () => {
+  let visible = true;
+  let watchCalls = 0;
+  let failWatch = true;
+
+  await withMainHarness(
+    {
+      window: () => ({ visible }),
+      watchFolder: () => {
+        watchCalls += 1;
+        if (failWatch) {
+          throw new Error("ENOENT: stateDir missing");
+        }
+        return Object.assign(new Promise(() => {}), { cancel() {} });
+      },
+    },
+    async ({ NextPromptBar }) => {
+      const bar = new NextPromptBar();
+      let sleepCount = 0;
+      const mock = makeMockCx({
+        onSleep: async () => {
+          sleepCount += 1;
+          // After first retry sleep while visible, hide window so polling must pause.
+          if (sleepCount === 1) {
+            visible = false;
+          }
+        },
+      });
+      bar.init({}, mock.cx);
+      // Let spawned local watch run through initial sync throw -> sleep -> hide -> pause.
+      await new Promise((r) => setTimeout(r, 20));
+      const callsWhileHidden = watchCalls;
+      assert.equal(callsWhileHidden, 1, "synchronous throw caught and polling paused once hidden");
+      assert.equal(bar.localWatchRunning, false, "watcher loop should stop while hidden");
+
+      // When window becomes visible again and render runs, watcher restarts.
+      failWatch = false;
+      visible = true;
+      bar.render(mock.cx);
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(watchCalls, 2, "render should restart watchFolder when window becomes visible");
+      assert.equal(bar.localWatchRunning, true);
+
+      await bar.close(mock.cx);
+    },
+  );
 });
 
 console.log(`herdr-mod tests: ${passed} passed, ${failed} failed`);

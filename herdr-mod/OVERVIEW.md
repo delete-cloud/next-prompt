@@ -5,7 +5,7 @@ Shows the latest `next-prompt` suggestion for the focused Herdr terminal in a do
 ## How it works
 
 - Watches `~/.local/share/next-prompt/herdr/state.json` (or `.local/share/next-prompt/herdr/state.json` on remote machines via `{ on: machine }`) and matches the focused terminal ID.
-- Clicking **Insert** (or running `next-prompt.insert`) copies the suggestion to the clipboard, calls `terminal.paste` without ever pressing Enter, restores your previous clipboard after 500 ms if unchanged, and records `next-prompt accepted <id> --via herdr`.
+- Clicking **Insert** (or running `next-prompt.insert`) copies the suggestion to the clipboard, calls `terminal.paste` without ever pressing Enter, restores your previous clipboard after 500 ms if unchanged when clipboard read is permitted by Herdr, and records `next-prompt accepted <id> --via herdr`.
 - Clicking **×** (or running `next-prompt.dismiss`) hides the current suggestion until the next turn completes.
 
 ## Palette commands
@@ -18,6 +18,8 @@ Shows the latest `next-prompt` suggestion for the focused Herdr terminal in a do
 
 ```json
 {
-  "alt-p": "next-prompt.insert"
+  "global": {
+    "alt-p": "next-prompt.insert"
+  }
 }
 ```

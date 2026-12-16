@@ -10,6 +10,7 @@ import {
   props,
   readTextFile,
   run,
+  setShared,
   theme,
   watchFolder,
   window,
@@ -17,10 +18,10 @@ import {
 import {
   REMOTE_STATE_FILE,
   buildAcceptedArgs,
+  claimBounded,
   displaySummary,
   parseCommandName,
   parseTerminalAddress,
-  rememberBounded,
   resolveBinaryCandidates,
   selectSuggestion,
   stateDirFor,
@@ -31,6 +32,19 @@ const REMOTE_POLL_MS = 3000;
 const WATCH_RETRY_MS = 2000;
 const CLIPBOARD_RESTORE_MS = 500;
 const EXEC_TIMEOUT_MS = 5000;
+const SHARED_SYNC_KEY = "next-prompt:sync";
+
+// Module-level sets are shared across docked and floating overlay copies in herdr-app
+// without performing any host side effects at import time.
+const sharedDismissedIds = new Set();
+const sharedAcceptedIds = new Set();
+const activeInstances = new Set();
+let sharedSyncSeq = 0;
+
+function focusedTerminalAddress() {
+  const focus = focused();
+  return focus?.shown ?? focus?.terminal ?? null;
+}
 
 function execSucceeded(res) {
   if (res === null || res === undefined) {
@@ -57,23 +71,24 @@ export default class NextPromptBar extends View {
 
     this.closed = false;
     this.watch = null;
+    this.localWatchRunning = false;
     this.localRaw = null;
     this.remoteRawByMachine = new Map();
     this.remoteInFlight = new Set();
-    this.dismissedIds = new Set();
-    this.acceptedIds = new Set();
     this.lastFocusedAddress = null;
     this.remoteTimerScheduled = false;
     this.wasHidden = false;
 
     if (checking()) return;
 
+    activeInstances.add(this);
     this.startLocalWatch(cx);
     this.startCommandLoop(cx);
   }
 
   async close(_cx) {
     this.closed = true;
+    activeInstances.delete(this);
     const activeWatch = this.watch;
     this.watch = null;
     if (activeWatch && typeof activeWatch.cancel === "function") {
@@ -82,32 +97,47 @@ export default class NextPromptBar extends View {
   }
 
   startLocalWatch(cx) {
+    if (this.closed || this.localWatchRunning || window()?.visible === false) {
+      return;
+    }
+    this.localWatchRunning = true;
     cx.spawn(async (cx) => {
-      await this.loadLocal(cx);
-      while (!this.closed) {
-        const pending = watchFolder(this.stateDir);
-        this.watch = pending;
-        let changed;
-        try {
-          changed = await pending;
-        } catch {
-          if (this.closed) break;
-          await cx.sleep(WATCH_RETRY_MS);
-          if (this.closed) break;
-          if (window()?.visible !== false) {
-            await this.loadLocal(cx);
-          }
-          continue;
-        } finally {
-          if (this.watch === pending) {
-            this.watch = null;
-          }
-        }
-        if (this.closed) break;
+      try {
         await this.loadLocal(cx);
-        if (Array.isArray(changed) && changed.length === 0) {
-          await cx.sleep(250);
+        while (!this.closed) {
+          if (window()?.visible === false) {
+            return;
+          }
+          let pending = null;
+          let changed;
+          try {
+            pending = watchFolder(this.stateDir);
+            this.watch = pending;
+            changed = await pending;
+          } catch {
+            if (this.closed) break;
+            if (window()?.visible === false) {
+              return;
+            }
+            await cx.sleep(WATCH_RETRY_MS);
+            if (this.closed || window()?.visible === false) {
+              return;
+            }
+            await this.loadLocal(cx);
+            continue;
+          } finally {
+            if (pending && this.watch === pending) {
+              this.watch = null;
+            }
+          }
+          if (this.closed) break;
+          await this.loadLocal(cx);
+          if (Array.isArray(changed) && changed.length === 0) {
+            await cx.sleep(250);
+          }
         }
+      } finally {
+        this.localWatchRunning = false;
       }
     });
   }
@@ -144,7 +174,7 @@ export default class NextPromptBar extends View {
       if (this.closed || window()?.visible === false) {
         return;
       }
-      const addr = parseTerminalAddress(focused()?.terminal);
+      const addr = parseTerminalAddress(focusedTerminalAddress());
       if (!addr || !addr.machine) {
         return;
       }
@@ -188,7 +218,7 @@ export default class NextPromptBar extends View {
   }
 
   currentState() {
-    const rawAddr = focused()?.terminal ?? null;
+    const rawAddr = focusedTerminalAddress();
     const addr = parseTerminalAddress(rawAddr);
     if (!addr) {
       return { addr: null, status: "empty", suggestion: null };
@@ -201,10 +231,16 @@ export default class NextPromptBar extends View {
       rawSnapshot,
       addr.tid,
       nowSec,
-      this.dismissedIds,
-      this.acceptedIds,
+      sharedDismissedIds,
+      sharedAcceptedIds,
     );
     return { addr, ...result };
+  }
+
+  notifySiblings() {
+    if (activeInstances.size > 1) {
+      setShared(SHARED_SYNC_KEY, `${Date.now()}-${++sharedSyncSeq}`);
+    }
   }
 
   insertActive(cx) {
@@ -213,18 +249,38 @@ export default class NextPromptBar extends View {
       return;
     }
     const { suggestion, addr } = active;
+    if (!claimBounded(sharedAcceptedIds, suggestion.id)) {
+      return;
+    }
+
     const text = suggestion.text;
-    const prev = cx.read_from_clipboard();
+    let prev;
+    let canRestoreClipboard = false;
+    try {
+      const current = cx.read_from_clipboard();
+      if (typeof current === "string") {
+        prev = current;
+        canRestoreClipboard = true;
+      }
+    } catch {
+      // Clipboard read may not be granted to mods by Herdr; paste without restoring.
+    }
     cx.write_to_clipboard(text);
     run("terminal.paste");
-    cx.timer.after(CLIPBOARD_RESTORE_MS, (cx) => {
-      if (prev !== undefined && cx.read_from_clipboard() === text) {
-        cx.write_to_clipboard(prev);
-      }
-    });
+    if (canRestoreClipboard) {
+      cx.timer.after(CLIPBOARD_RESTORE_MS, (cx) => {
+        try {
+          if (cx.read_from_clipboard() === text) {
+            cx.write_to_clipboard(prev);
+          }
+        } catch {
+          // Clipboard read unavailable during restore; leave clipboard untouched.
+        }
+      });
+    }
 
-    rememberBounded(this.acceptedIds, suggestion.id);
     cx.notify();
+    this.notifySiblings();
 
     const machine = addr.machine;
     cx.spawn(async (_cx) => {
@@ -237,8 +293,11 @@ export default class NextPromptBar extends View {
     if (active.status !== "ready" || !active.suggestion) {
       return;
     }
-    rememberBounded(this.dismissedIds, active.suggestion.id);
+    if (!claimBounded(sharedDismissedIds, active.suggestion.id)) {
+      return;
+    }
     cx.notify();
+    this.notifySiblings();
   }
 
   async reportAccepted(suggestion, machine) {
@@ -266,7 +325,7 @@ export default class NextPromptBar extends View {
   render(cx) {
     const t = theme();
     const overlayId = props()?.overlay ?? null;
-    const rawAddr = focused()?.terminal ?? null;
+    const rawAddr = focusedTerminalAddress();
     const addr = parseTerminalAddress(rawAddr);
     const visible = window()?.visible;
 
@@ -276,11 +335,15 @@ export default class NextPromptBar extends View {
       } else {
         const resumed = this.wasHidden;
         this.wasHidden = false;
+        const startedWatch = !this.localWatchRunning;
+        if (startedWatch) {
+          this.startLocalWatch(cx);
+        }
         if (rawAddr !== this.lastFocusedAddress || resumed) {
           this.lastFocusedAddress = rawAddr;
           if (addr && addr.machine) {
             cx.spawn((cx) => this.loadRemote(addr.machine, cx));
-          } else if (addr) {
+          } else if (addr && !startedWatch) {
             cx.spawn((cx) => this.loadLocal(cx));
           }
         }

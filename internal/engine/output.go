@@ -39,18 +39,7 @@ func notification(a store.App, text, source string) bool {
 }
 
 func Paste(a store.App, maxAge float64, source string) (int, error) {
-	pred, _, err := LatestSuggestion(a, maxAge, source)
-	if err != nil {
-		return 1, err
-	}
-	if pred == nil {
-		fmt.Println("no fresh suggestion")
-		return 1, nil
-	}
-	// macOS must record acceptance after the keystroke and before clipboard restoration.
-	return platform.Paste(store.Str(pred["text"]), func() error {
-		return Accepted(a, store.Str(pred["stop_id"]), "paste", "")
-	})
+	return PasteWithOptions(a, maxAge, source, "", false)
 }
 
 func PasteWithOptions(a store.App, maxAge float64, source, terminal string, clipboardOnly bool) (int, error) {

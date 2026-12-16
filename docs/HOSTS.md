@@ -75,7 +75,9 @@ See the [Paseo plugin overview](../paseo-plugin/OVERVIEW.md) for binary lookup o
 
    ```json
    {
-     "alt-p": "next-prompt.insert"
+     "global": {
+       "alt-p": "next-prompt.insert"
+     }
    }
    ```
 
@@ -83,7 +85,7 @@ See the [Paseo plugin overview](../paseo-plugin/OVERVIEW.md) for binary lookup o
 
 Uninstall with `next-prompt uninstall --only herdr`. Uninstall checks the SHA-256 `.manifest.json` inside `mods/next-prompt`, removes unmodified managed files and Herdr's generated `gpui-kit.d.ts` / `jsconfig.json`, and preserves any user-edited or extra files.
 
-See the [Herdr mod overview](../herdr-mod/OVERVIEW.md) for palette commands, state format and clipboard behavior.
+See the [Herdr mod overview](../herdr-mod/OVERVIEW.md) for palette commands, state file path and clipboard behavior.
 
 ## T3 Code
 

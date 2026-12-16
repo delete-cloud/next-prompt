@@ -38,6 +38,11 @@ func TestHerdrAppHomeAndModDir(t *testing.T) {
 		t.Fatalf("override HerdrModDir = %q", got)
 	}
 
+	t.Setenv("HERDR_APP_HOME", custom+string(filepath.Separator))
+	if got := HerdrAppHome(a); got != custom {
+		t.Fatalf("trailing-slash HerdrAppHome = %q, want cleaned %q", got, custom)
+	}
+
 	t.Setenv("HERDR_APP_HOME", "   ")
 	if got := HerdrAppHome(a); got != wantHome {
 		t.Fatalf("whitespace HerdrAppHome = %q, want default %q", got, wantHome)
@@ -228,6 +233,32 @@ func TestHerdrInstallRefusesSymlinksAndTOCTOU(t *testing.T) {
 					t.Fatalf("install escaped symlink %s into %s: %v, %v", kind, outside, entries, err)
 				}
 			})
+		}
+	})
+
+	t.Run("refuses symlinked HERDR_APP_HOME even with trailing path separator", func(t *testing.T) {
+		a := testutil.RuntimeCLIApp(t)
+		outside := t.TempDir()
+		linkPath := filepath.Join(a.Home, "herdr-link")
+		if err := os.Symlink(outside, linkPath); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("symlinks unavailable: %v", err)
+			}
+			t.Fatal(err)
+		}
+		t.Setenv("HERDR_APP_HOME", linkPath+string(filepath.Separator))
+
+		if _, err := installHerdrMod(a, true); err == nil || !strings.Contains(err.Error(), "herdr mod directory") {
+			t.Fatalf("expected symlink error for trailing-slash HERDR_APP_HOME install, got %v", err)
+		}
+		if entries, err := os.ReadDir(outside); err != nil || len(entries) != 0 {
+			t.Fatalf("install escaped trailing-slash symlink into %s: %v, %v", outside, entries, err)
+		}
+		if _, err := uninstallHerdrMod(a); err == nil || !strings.Contains(err.Error(), "herdr mod directory") {
+			t.Fatalf("expected symlink error for trailing-slash HERDR_APP_HOME uninstall, got %v", err)
+		}
+		if _, err := InspectHerdrMod(a); err == nil || !strings.Contains(err.Error(), "herdr mod directory") {
+			t.Fatalf("expected symlink error for trailing-slash HERDR_APP_HOME inspect, got %v", err)
 		}
 	})
 

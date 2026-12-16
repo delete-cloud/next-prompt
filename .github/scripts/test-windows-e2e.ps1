@@ -17,6 +17,7 @@ $managedEnvVars = @(
     'NP_SHADOW_HOME',
     'PASEO_HOME',
     'LODY_DATA_DIR',
+    'HERDR_APP_HOME',
     'NEXT_PROMPT_T3_STATE',
     'NEXT_PROMPT_BIN',
     'NEXT_PROMPT_REPO',
@@ -49,8 +50,9 @@ try {
     $dataDir = Join-Path $root 'data'
     $paseoDir = Join-Path $root 'paseo'
     $lodyDir = Join-Path $root 'lody'
+    $herdrDir = Join-Path $root 'herdr'
 
-    New-Item -ItemType Directory -Force -Path $spaceDir, (Join-Path $homeDir '.claude'), (Join-Path $homeDir '.codex'), $devinDir, $localAppDataDir, $paseoDir, $lodyDir | Out-Null
+    New-Item -ItemType Directory -Force -Path $spaceDir, (Join-Path $homeDir '.claude'), (Join-Path $homeDir '.codex'), $devinDir, $localAppDataDir, $paseoDir, $lodyDir, $herdrDir | Out-Null
 
     $npPlain = Join-Path $root 'next-prompt.exe'
     $npSpace = Join-Path $spaceDir 'next-prompt.exe'
@@ -69,6 +71,7 @@ try {
     $env:NEXT_PROMPT_HOME = $dataDir
     $env:PASEO_HOME = $paseoDir
     $env:LODY_DATA_DIR = $lodyDir
+    $env:HERDR_APP_HOME = $herdrDir
     Remove-Item Env:NP_SHADOW_HOME -ErrorAction SilentlyContinue
     Remove-Item Env:NEXT_PROMPT_T3_STATE -ErrorAction SilentlyContinue
     Remove-Item Env:NEXT_PROMPT_BIN -ErrorAction SilentlyContinue
@@ -157,12 +160,17 @@ try {
         'runtime\launchers\claude-np.cmd',
         'runtime\paseo-plugin\paseo-plugin.json',
         'runtime\paseo-plugin\server\turn.ts',
+        'runtime\herdr-mod\mod.json',
         'runtime\t3-adapter\hook.mjs',
         'runtime\.manifest.json'
     )) {
         if (-not (Test-Path (Join-Path $dataDir $rel))) {
             throw "missing materialized runtime asset: $rel"
         }
+    }
+
+    if (-not (Test-Path (Join-Path $herdrDir 'mods\next-prompt\mod.json'))) {
+        throw "Herdr GUI mod was not installed into isolated HERDR_APP_HOME"
     }
 
     $paseoCfg = Get-Content (Join-Path $paseoDir 'config.json') -Raw | ConvertFrom-Json
@@ -196,6 +204,9 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "uninstall failed ($LASTEXITCODE)" }
     if (Test-Path (Join-Path $dataDir 'runtime')) {
         throw "runtime directory still exists after uninstall"
+    }
+    if (Test-Path (Join-Path $herdrDir 'mods\next-prompt')) {
+        throw "Herdr GUI mod directory still exists after uninstall"
     }
     if (-not (Test-Path $eventsPath)) {
         throw "events.jsonl was deleted by uninstall"

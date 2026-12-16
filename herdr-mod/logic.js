@@ -217,6 +217,28 @@ export function rememberBounded(set, id, max = DEFAULT_BOUNDED_MAX) {
 }
 
 /**
+ * Synchronously claim an ID in a FIFO-bounded Set.
+ * Returns true if the ID was newly claimed, or false if already present or invalid.
+ */
+export function claimBounded(set, id, max = DEFAULT_BOUNDED_MAX) {
+  if (!set || typeof set.add !== "function" || typeof set.has !== "function") {
+    throw new Error("claimBounded requires a Set");
+  }
+  if (typeof id !== "string" || id.trim().length === 0) {
+    return false;
+  }
+  if (typeof max !== "number" || !Number.isFinite(max) || max <= 0) {
+    return false;
+  }
+  const normalized = id.trim();
+  if (set.has(normalized)) {
+    return false;
+  }
+  rememberBounded(set, normalized, max);
+  return true;
+}
+
+/**
  * Build CLI arguments for `next-prompt accepted <id> --via herdr [--source <source>]`.
  */
 export function buildAcceptedArgs(suggestion) {

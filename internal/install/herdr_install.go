@@ -48,9 +48,12 @@ type HerdrModInfo struct {
 	Path   string
 }
 
-// HerdrAppHome returns HERDR_APP_HOME if set, else ~/.config/herdr-app.
+// HerdrAppHome returns cleaned HERDR_APP_HOME if set, else ~/.config/herdr-app.
 func HerdrAppHome(a store.App) string {
-	return store.StringOr(store.Trim(os.Getenv("HERDR_APP_HOME")), filepath.Join(a.Home, ".config", "herdr-app"))
+	if custom := store.Trim(os.Getenv("HERDR_APP_HOME")); custom != "" {
+		return filepath.Clean(custom)
+	}
+	return filepath.Join(a.Home, ".config", "herdr-app")
 }
 
 // HerdrModDir returns the target directory for the bundled Herdr GUI mod.
