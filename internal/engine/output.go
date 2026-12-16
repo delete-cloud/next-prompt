@@ -10,7 +10,11 @@ import (
 )
 
 func Last(a store.App, maxAge float64, source string, asJSON bool) (int, error) {
-	pred, stop, err := LatestSuggestion(a, maxAge, source)
+	return LastForTerminal(a, maxAge, source, "", asJSON)
+}
+
+func LastForTerminal(a store.App, maxAge float64, source, terminal string, asJSON bool) (int, error) {
+	pred, stop, err := LatestSuggestionForTerminal(a, maxAge, source, terminal)
 	if pred == nil || err != nil {
 		return 1, err
 	}
@@ -35,7 +39,11 @@ func notification(a store.App, text, source string) bool {
 }
 
 func Paste(a store.App, maxAge float64, source string) (int, error) {
-	pred, _, err := LatestSuggestion(a, maxAge, source)
+	return PasteWithOptions(a, maxAge, source, "", false)
+}
+
+func PasteWithOptions(a store.App, maxAge float64, source, terminal string, clipboardOnly bool) (int, error) {
+	pred, _, err := LatestSuggestionForTerminal(a, maxAge, source, terminal)
 	if err != nil {
 		return 1, err
 	}
@@ -44,7 +52,7 @@ func Paste(a store.App, maxAge float64, source string) (int, error) {
 		return 1, nil
 	}
 	// macOS must record acceptance after the keystroke and before clipboard restoration.
-	return platform.Paste(store.Str(pred["text"]), func() error {
+	return platform.PasteWithOptions(store.Str(pred["text"]), clipboardOnly, func() error {
 		return Accepted(a, store.Str(pred["stop_id"]), "paste", "")
 	})
 }

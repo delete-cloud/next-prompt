@@ -47,7 +47,11 @@ func TurnStarted(a store.App, turn store.Record) (store.Record, error) {
 	} else {
 		e["kind"], e["ts"] = "start", ts
 	}
-	return clear(base["sid"], ""), a.Append(e)
+	if err := a.Append(e); err != nil {
+		return clear(base["sid"], ""), err
+	}
+	recordHerdrClear(a, HerdrTerminalID(base["host"]), store.Str(base["source"]), store.Str(base["sid"]), nil)
+	return clear(base["sid"], ""), nil
 }
 
 func RecordTurnEnd(a store.App, turn store.Record, cfg store.Configuration) (store.Record, error) {
@@ -73,12 +77,21 @@ func RecordTurnEnd(a store.App, turn store.Record, cfg store.Configuration) (sto
 	stop["kind"], stop["ts"], stop["skip"], stop["outcome"] = "stop", now, skip, outcome
 	stop["reason"], stop["stop_id"] = turn["reason"], stopID(store.Str(base["source"]), store.Str(base["sid"]), now)
 	stop["assistant"], stop["assistant_len"] = Clip(final, 400, 2200), utf8.RuneCountInString(final)
+	var err error
 	if prompt := store.Str(turn["prompt"]); store.Trim(prompt) != "" {
 		late := promptEvent(base, prompt, min(store.Number(turn["started_at"], now), now-0.001))
 		late["late"] = true
-		return stop, a.Append(late, stop)
+		err = a.Append(late, stop)
+	} else {
+		err = a.Append(stop)
 	}
-	return stop, a.Append(stop)
+	if err != nil {
+		return stop, err
+	}
+	if store.Truthy(stop["skip"]) {
+		recordHerdrClear(a, HerdrTerminalID(base["host"]), store.Str(base["source"]), store.Str(base["sid"]), nil)
+	}
+	return stop, nil
 }
 
 func clear(sid any, reason string) store.Record {
@@ -298,12 +311,14 @@ func SuggestWithPrior(a store.App, ctx context.Context, stop store.Record, cfg s
 		if _, _, suppressed := handOver(a, mode, deliver, clear(sid, skip)); suppressed {
 			return store.ErrPolicySuppressed
 		}
+		recordHerdrClear(a, HerdrTerminalID(stop["host"]), source, sid, nil)
 		return nil
 	}
 	base := store.Record{"v": 1, "kind": "prediction", "stop_id": stop["stop_id"], "source": source, "sid": sid}
 	if mode == DeliveryShadow {
 		base["shadow"] = true
 	}
+	var events []store.Record
 	suppress := func(reason string) error {
 		if aborted() {
 			return store.ErrPolicySuppressed
@@ -312,7 +327,11 @@ func SuggestWithPrior(a store.App, ctx context.Context, stop store.Record, cfg s
 			return store.ErrPolicySuppressed
 		}
 		base["text"], base["filter"], base["ts"] = nil, reason, store.Timestamp(time.Now())
-		return a.Append(base)
+		if err := a.Append(base); err != nil {
+			return err
+		}
+		recordHerdrClear(a, herdrTerminalIDForRecord(stop, events), source, sid, nil)
+		return nil
 	}
 	cap := 400
 	if value := store.Env("DAILY_CAP"); value != "" {
@@ -350,7 +369,8 @@ func SuggestWithPrior(a store.App, ctx context.Context, stop store.Record, cfg s
 		stop = store.CopyRecord(stop)
 		stop["assistant"] = assistant
 	}
-	events, err := a.Events(store.EventTail)
+	var err error
+	events, err = a.Events(store.EventTail)
 	if err != nil {
 		return err
 	}
@@ -384,6 +404,7 @@ func SuggestWithPrior(a store.App, ctx context.Context, stop store.Record, cfg s
 		return store.ErrPolicySuppressed
 	}
 	text, filter := store.Str(rec["text"]), store.Str(rec["filter"])
+	var recentAfterStop []store.Record
 	if text != "" && filter == "" {
 		// Anything that supersedes this stop was appended after the stop record itself.
 		stopID := store.Str(stop["stop_id"])
@@ -393,6 +414,7 @@ func SuggestWithPrior(a store.App, ctx context.Context, stop store.Record, cfg s
 		if err != nil {
 			return err
 		}
+		recentAfterStop = recent
 		if aborted() {
 			return store.ErrPolicySuppressed
 		}
@@ -448,10 +470,35 @@ func SuggestWithPrior(a store.App, ctx context.Context, stop store.Record, cfg s
 			base["prefix_style_day"] = ctxParts.StyleDay
 		}
 	}
-	return a.Append(base)
+	if err := a.Append(base); err != nil {
+		return err
+	}
+	tid := herdrTerminalIDForRecord(stop, events)
+	finalFilter := store.Str(rec["filter"])
+	finalStale := store.Truthy(rec["stale"])
+	if (mode == DeliveryHook || mode == DeliveryUI) && text != "" && finalFilter == "" && !finalStale {
+		if tid != "" {
+			recordHerdrSet(a, tid, HerdrTerminalSuggestion{
+				ID:      store.Str(stop["stop_id"]),
+				Text:    text,
+				Source:  source,
+				SID:     sid,
+				TS:      store.Number(base["ts"], store.Timestamp(time.Now())),
+				MS:      int64Field(rec["ms"]),
+				ModelID: store.Str(rec["model_id"]),
+			})
+		}
+	} else {
+		var preserve map[string]bool
+		if finalStale && len(recentAfterStop) > 0 {
+			preserve = newerStopIDs(recentAfterStop, stop)
+		}
+		recordHerdrClear(a, tid, source, sid, preserve)
+	}
+	return nil
 }
 
-func Accepted(a store.App, id, via, source string) error {
+func recordAcceptedEvent(a store.App, id, via, source string) error {
 	if err := a.EnsureDirs(); err != nil {
 		return err
 	}
@@ -483,7 +530,19 @@ func Accepted(a store.App, id, via, source string) error {
 	return store.WriteEvents(f, rec)
 }
 
+func Accepted(a store.App, id, via, source string) error {
+	if err := recordAcceptedEvent(a, id, via, source); err != nil {
+		return err
+	}
+	recordHerdrClearStopID(a, id)
+	return nil
+}
+
 func LatestSuggestion(a store.App, maxAge float64, source string) (prediction, stop store.Record, err error) {
+	return LatestSuggestionForTerminal(a, maxAge, source, "")
+}
+
+func LatestSuggestionForTerminal(a store.App, maxAge float64, source, terminal string) (prediction, stop store.Record, err error) {
 	events, err := a.Events(store.EventTail)
 	if err != nil {
 		return nil, nil, err
@@ -493,14 +552,40 @@ func LatestSuggestion(a store.App, maxAge float64, source string) (prediction, s
 		return nil, nil, err
 	}
 	wantSource := NormalizeSource(source)
-	stops, latest := make(map[string]store.Record), make(map[string]float64)
+	wantTerminal := store.Trim(terminal)
+	stops := make(map[string]store.Record)
+	latest := make(map[string]float64)
+	sessionTerminal := make(map[string]string)
+	stopTerminal := make(map[string]string)
+	latestTerminal := make(map[string]float64)
 	for _, e := range events {
 		kind := store.Str(e["kind"])
-		if kind == "stop" {
-			stops[store.Str(e["stop_id"])] = e
+		key := RecordSessionKey(e)
+		tid := HerdrTerminalID(e["host"])
+		if key != "" && tid != "" && (kind == "prompt" || kind == "start" || kind == "stop") {
+			sessionTerminal[key] = tid
 		}
-		if key := RecordSessionKey(e); key != "" && (kind == "prompt" || kind == "start" || kind == "stop" && !NonSupersedingStop(e)) {
-			latest[key] = max(latest[key], store.Number(e["ts"], 0))
+		if kind == "stop" {
+			id := store.Str(e["stop_id"])
+			stops[id] = e
+			if tid == "" && key != "" {
+				tid = sessionTerminal[key]
+			}
+			if tid != "" {
+				stopTerminal[id] = tid
+			}
+		}
+		if kind == "prompt" || kind == "start" || kind == "stop" && !NonSupersedingStop(e) {
+			ts := store.Number(e["ts"], 0)
+			if key != "" {
+				latest[key] = max(latest[key], ts)
+			}
+			if tid == "" && key != "" {
+				tid = sessionTerminal[key]
+			}
+			if tid != "" {
+				latestTerminal[tid] = max(latestTerminal[tid], ts)
+			}
 		}
 	}
 	now := store.Timestamp(time.Now())
@@ -511,15 +596,23 @@ func LatestSuggestion(a store.App, maxAge float64, source string) (prediction, s
 			(wantSource != "" && NormalizeSource(store.Str(e["source"])) != wantSource) || now-store.Number(e["ts"], 0) > maxAge {
 			continue
 		}
-		st := stops[store.Str(e["stop_id"])]
+		stopID := store.Str(e["stop_id"])
+		st := stops[stopID]
 		if st == nil {
+			continue
+		}
+		if wantTerminal != "" && stopTerminal[stopID] != wantTerminal {
 			continue
 		}
 		sid := store.Str(e["sid"])
 		if ignored[sid] || ignored[store.Str(st["sid"])] || store.IsOrchestrated(store.Object(st["host"])) {
 			continue
 		}
-		if key := RecordSessionKey(st); key != "" && latest[key] > store.Number(st["ts"], 0) {
+		stopTS := store.Number(st["ts"], 0)
+		if key := RecordSessionKey(st); key != "" && latest[key] > stopTS {
+			continue
+		}
+		if wantTerminal != "" && latestTerminal[wantTerminal] > stopTS {
 			continue
 		}
 		return e, st, nil

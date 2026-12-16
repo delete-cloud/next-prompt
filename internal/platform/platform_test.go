@@ -119,8 +119,22 @@ func TestCreatePrivateFileExclusiveWindowsGCHardening(t *testing.T) {
 
 func TestOutputLinuxAndWindowsPasteHardening(t *testing.T) {
 	_, paste := parseFuncBody(t, "../engine/output.go", "Paste")
-	recordsPaste := false
+	delegatesToPasteWithOptions := false
 	ast.Inspect(paste, func(n ast.Node) bool {
+		if call, ok := n.(*ast.CallExpr); ok {
+			if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "PasteWithOptions" {
+				delegatesToPasteWithOptions = true
+			}
+		}
+		return true
+	})
+	if !delegatesToPasteWithOptions {
+		t.Error("Paste must delegate to PasteWithOptions")
+	}
+
+	_, pasteWithOptions := parseFuncBody(t, "../engine/output.go", "PasteWithOptions")
+	recordsPaste := false
+	ast.Inspect(pasteWithOptions, func(n ast.Node) bool {
 		if call, ok := n.(*ast.CallExpr); ok && len(call.Args) == 4 {
 			if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "Accepted" {
 				if lit, ok := call.Args[2].(*ast.BasicLit); ok && lit.Value == `"paste"` {
@@ -131,7 +145,7 @@ func TestOutputLinuxAndWindowsPasteHardening(t *testing.T) {
 		return true
 	})
 	if !recordsPaste {
-		t.Error("paste must record acceptance via paste")
+		t.Error("PasteWithOptions must record acceptance via paste")
 	}
 	t.Run("linux paste avoids os.Stderr inheritance and records accepted", func(t *testing.T) {
 		_, body := parseFuncBody(t, "output_linux.go", "Paste")

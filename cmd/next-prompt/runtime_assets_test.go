@@ -65,8 +65,14 @@ func TestInstallOnlyRuntime(t *testing.T) {
 			checkRel(rel)
 		}
 	}
+	for _, rel := range []string{"herdr-mod/mod.json", "herdr-mod/main.js", "herdr-mod/logic.js", "herdr-mod/OVERVIEW.md"} {
+		checkRel(rel)
+	}
 	if _, err := os.Stat(install.PaseoConfigPath(a)); !os.IsNotExist(err) {
 		t.Fatalf("runtime-only install created or accessed Paseo config: %v", err)
+	}
+	if _, err := os.Stat(install.HerdrModDir(a)); !os.IsNotExist(err) {
+		t.Fatalf("runtime-only install created or accessed Herdr mod dir: %v", err)
 	}
 }
 
@@ -406,5 +412,39 @@ func TestAudit06_ReinstallPreservesUserModifiedAndUnmanagedRuntimeFiles(t *testi
 	}
 	if got := string(testutil.MustReadRuntimeFile(t, preexisting)); got != userEdit {
 		t.Fatalf("pre-existing unmanaged runtime file was overwritten: got %q", got)
+	}
+}
+
+func TestHerdrInstallAndUninstallCLI(t *testing.T) {
+	a := testutil.RuntimeCLIApp(t)
+	herdrHome := filepath.Join(a.Home, "herdr override")
+	t.Setenv("HERDR_APP_HOME", herdrHome)
+	modDir := install.HerdrModDir(a)
+
+	code, out := runRuntimeCLI(t, "install", "--only", "herdr")
+	if code != 0 || !strings.Contains(out, "herdr   installed in: "+modDir) {
+		t.Fatalf("install --only herdr exited %d:\n%s", code, out)
+	}
+	for _, name := range []string{"mod.json", "main.js", "logic.js", "OVERVIEW.md", ".manifest.json"} {
+		if _, err := os.Stat(filepath.Join(modDir, name)); err != nil {
+			t.Fatalf("missing installed herdr mod file %s: %v", name, err)
+		}
+	}
+
+	// Simulate Herdr-generated editor files before uninstall.
+	testutil.PutInstallFixture(t, filepath.Join(modDir, "gpui-kit.d.ts"), "// generated\n", 0644)
+	testutil.PutInstallFixture(t, filepath.Join(modDir, "jsconfig.json"), "{}\n", 0644)
+
+	code, out = runRuntimeCLI(t, "status")
+	if code != 0 || !strings.Contains(out, "herdr mod      installed  ("+modDir+")") {
+		t.Fatalf("status after herdr install exited %d:\n%s", code, out)
+	}
+
+	code, out = runRuntimeCLI(t, "uninstall", "--only", "herdr")
+	if code != 0 || !strings.Contains(out, "herdr   removed: "+modDir) {
+		t.Fatalf("uninstall --only herdr exited %d:\n%s", code, out)
+	}
+	if _, err := os.Lstat(modDir); !os.IsNotExist(err) {
+		t.Fatalf("herdr mod dir survived uninstall: %v", err)
 	}
 }

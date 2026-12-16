@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/delete-cloud/next-prompt/internal/store"
 )
 
 // Independent inventory catches missing, duplicated and misgrouped commands.
@@ -71,13 +73,19 @@ func TestCommandHelpAllForms(t *testing.T) {
 	if _, err := os.Stat(data); !os.IsNotExist(err) {
 		t.Fatalf("help touched the data directory: %v", err)
 	}
+	for _, cmd := range []string{"install", "uninstall"} {
+		code, out := runRuntimeCLI(t, cmd, "--help")
+		if code != 0 || !strings.Contains(out, "herdr") {
+			t.Errorf("%s --help missing herdr target (code=%d):\n%s", cmd, code, out)
+		}
+	}
 }
 
 func TestCommandFlagSets(t *testing.T) {
 	allowed := map[string]string{
 		"setup":   "api-key api-key-env api-key-stdin base-url clear-api-key dual-auth force install model no-probe protocol provider",
 		"install": "only", "uninstall": "only", "doctor": "days probe",
-		"last": "json max-age source", "paste": "max-age source", "models": "all provider", "probe": "runs", "seed": "days",
+		"last": "json max-age source terminal", "paste": "clipboard-only max-age source terminal", "models": "all provider", "probe": "runs", "seed": "days",
 		"report": "all days judge show", "replay": "days judge limit models run scope show since", "ignore": "reason", "prune": "days dry-run",
 		"hook": "event marker source", "accepted": "source via", "acp-shim": "always real runner source", "np-acp": "source",
 	}
@@ -92,7 +100,7 @@ func TestCommandFlagSets(t *testing.T) {
 			}
 		}
 	}
-	for _, args := range [][]string{{"help", "unknown"}, {"unknown"}, {"help", "setup", "extra"}, {"last", "--days", "3"}, {"paste", "--json"}, {"model", "--provider", "custom"}, {"version", "--all"}, {"status", "--probe"}, {"report", "--limit", "1"}, {"setup", "--bogus"}, {"replay", "--show=15"}} {
+	for _, args := range [][]string{{"help", "unknown"}, {"unknown"}, {"help", "setup", "extra"}, {"last", "--days", "3"}, {"last", "--clipboard-only"}, {"paste", "--json"}, {"model", "--provider", "custom"}, {"version", "--all"}, {"status", "--probe"}, {"report", "--limit", "1"}, {"setup", "--bogus"}, {"replay", "--show=15"}} {
 		if code, out := runRuntimeCLI(t, args...); code != 2 || out == "" {
 			t.Errorf("%q = %d, %q", args, code, out)
 		}
@@ -168,6 +176,67 @@ func TestSuggestionMaxAgeValidation(t *testing.T) {
 	}
 	if _, err := os.Stat(data); !os.IsNotExist(err) {
 		t.Fatalf("invalid --max-age touched the data directory: %v", err)
+	}
+}
+
+func TestLastAndPasteTerminalFlagsCLI(t *testing.T) {
+	data := t.TempDir()
+	t.Setenv("NEXT_PROMPT_HOME", data)
+	t.Setenv("NEXT_PROMPT_DISABLE", "")
+	t.Setenv("NP_SHADOW_DISABLE", "")
+
+	// Seed two terminals in events.jsonl via store.App.
+	a := store.App{Home: t.TempDir(), Data: data}
+	if err := a.EnsureDirs(); err != nil {
+		t.Fatal(err)
+	}
+	now := store.Timestamp(time.Now())
+	if err := a.Append(
+		store.Record{"v": 1, "kind": "stop", "source": "codex", "sid": "s1", "stop_id": "st-t1", "ts": now - 10,
+			"cwd": "/repo/one", "assistant": "done 1", "host": store.Record{"host": "herdr", "env": map[string]any{"HC_TERMINAL_ID": "t1"}}},
+		store.Record{"v": 1, "kind": "prediction", "source": "codex", "sid": "s1", "stop_id": "st-t1", "ts": now - 9, "text": "suggestion for t1"},
+		store.Record{"v": 1, "kind": "stop", "source": "codex", "sid": "s2", "stop_id": "st-t2", "ts": now - 5,
+			"cwd": "/repo/two", "assistant": "done 2", "host": store.Record{"host": "herdr", "env": map[string]any{"HERDR_PANE_ID": "t2"}}},
+		store.Record{"v": 1, "kind": "prediction", "source": "codex", "sid": "s2", "stop_id": "st-t2", "ts": now - 4, "text": "suggestion for t2"},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	if code, out := runRuntimeCLI(t, "last", "--terminal", "t1"); code != 0 || strings.TrimSpace(out) != "suggestion for t1" {
+		t.Fatalf("last --terminal t1 = (%d, %q), want (0, %q)", code, out, "suggestion for t1")
+	}
+	if code, out := runRuntimeCLI(t, "last", "--terminal", "t2", "--json"); code != 0 || !strings.Contains(out, `"text": "suggestion for t2"`) || !strings.Contains(out, `"/repo/two"`) {
+		t.Fatalf("last --terminal t2 --json = (%d, %q)", code, out)
+	}
+	if code, out := runRuntimeCLI(t, "last", "--terminal", "t-missing"); code != 1 || out != "" {
+		t.Fatalf("last --terminal t-missing = (%d, %q), want (1, empty)", code, out)
+	}
+	if code, out := runRuntimeCLI(t, "paste", "--terminal", "t-missing", "--clipboard-only"); code != 1 || !strings.Contains(out, "no fresh suggestion") {
+		t.Fatalf("paste --terminal t-missing --clipboard-only = (%d, %q), want (1, no fresh suggestion)", code, out)
+	}
+
+	// Verify off/on syncs herdr/state.json paused flag when state.json exists.
+	herdrDir := filepath.Join(data, "herdr")
+	if err := os.MkdirAll(herdrDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	statePath := filepath.Join(herdrDir, "state.json")
+	if err := os.WriteFile(statePath, []byte(`{"v":1,"updated_at":1,"paused":false,"terminals":{}}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := runRuntimeCLI(t, "off"); code != 0 || strings.TrimSpace(out) != "paused" {
+		t.Fatalf("off = (%d, %q)", code, out)
+	}
+	raw, err := os.ReadFile(statePath)
+	if err != nil || !strings.Contains(string(raw), `"paused": true`) {
+		t.Fatalf("expected paused=true after off, err=%v raw=%q", err, string(raw))
+	}
+	if code, out := runRuntimeCLI(t, "on"); code != 0 || strings.TrimSpace(out) != "enabled" {
+		t.Fatalf("on = (%d, %q)", code, out)
+	}
+	raw, err = os.ReadFile(statePath)
+	if err != nil || !strings.Contains(string(raw), `"paused": false`) {
+		t.Fatalf("expected paused=false after on, err=%v raw=%q", err, string(raw))
 	}
 }
 

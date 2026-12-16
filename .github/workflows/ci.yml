@@ -117,6 +117,10 @@ jobs:
         shell: pwsh
         run: node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON tests/test_paseo_turn.mjs .
 
+      - name: Test Herdr GUI mod on Windows
+        shell: pwsh
+        run: node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON tests/test_herdr_mod.mjs .
+
       - name: Test T3 Code patch on Windows
         shell: pwsh
         run: node tests/test_t3_patch.mjs .

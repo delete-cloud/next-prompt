@@ -24,8 +24,8 @@ type commandGroup struct {
 var groups = []commandGroup{
 	{"Setup & Integrations", []command{
 		{"setup", "[options]", "Configure a provider, credentials and prediction model.", "setup --provider openai --api-key-stdin --model gpt-4o-mini", setupCommand},
-		{"install", "[--only <targets>]", "Install hooks, launchers and plugins.", "install --only codex,paseo", installCommand},
-		{"uninstall", "[--only <targets>]", "Remove managed integrations and restore wrapped agents.", "uninstall --only codex", installCommand},
+		{"install", "[--only <targets>]", "Install hooks, launchers, plugins and mods.", "install --only codex,paseo,herdr", installCommand},
+		{"uninstall", "[--only <targets>]", "Remove managed integrations and restore wrapped agents.", "uninstall --only codex,herdr", installCommand},
 		{"status", "", "Show active settings, integrations and recent activity.", "status", statusCommand},
 		{"doctor", "[options]", "Check configuration, integrations and delivery.", "doctor --days 14 --probe", doctorCommand},
 	}},
@@ -33,8 +33,8 @@ var groups = []commandGroup{
 		{"on", "", "Resume suggestions.", "on", toggleCommand},
 		{"off", "", "Pause suggestions.", "off", toggleCommand},
 		{"native", "[<source> <respect|shadow|override|default>]", "Inspect or set a source's native suggestion policy.", "native claude shadow", nativeCommand},
-		{"last", "[options]", "Print the latest fresh suggestion.", "last --json --source codex", suggestionCommand},
-		{"paste", "[options]", "Copy the latest suggestion and paste it on macOS.", "paste --max-age 60", suggestionCommand},
+		{"last", "[options]", "Print the latest fresh suggestion.", "last --json --source codex --terminal t7", suggestionCommand},
+		{"paste", "[options]", "Copy the latest suggestion and paste it on macOS.", "paste --terminal t7 --clipboard-only", suggestionCommand},
 		{"notify", "<on|off>", "Toggle desktop notifications for hooks.", "notify on", notifyCommand},
 	}},
 	{"Models & History", []command{

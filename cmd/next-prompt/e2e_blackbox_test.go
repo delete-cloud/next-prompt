@@ -357,6 +357,7 @@ func (s *e2eSandbox) env(extra ...string) []string {
 		"NEXT_PROMPT_HOME="+s.data,
 		"LODY_DATA_DIR="+s.lody,
 		"PASEO_HOME="+s.paseo,
+		"HERDR_APP_HOME="+filepath.Join(s.home, ".config", "herdr-app"),
 		"NEXT_PROMPT_BASE_URL="+s.llm.server.URL,
 		"NEXT_PROMPT_TOKEN=test-token",
 		"NEXT_PROMPT_MODEL=stub",

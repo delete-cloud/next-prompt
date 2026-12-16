@@ -30,7 +30,7 @@ unset NEXT_PROMPT_BIN NEXT_PROMPT_REPO NEXT_PROMPT_DISABLE NP_SHADOW_DISABLE \
     NEXT_PROMPT_LODY_RUNTIMES NP_SHADOW_LODY_RUNTIMES \
     NEXT_PROMPT_LODY_ACP_BIN NP_SHADOW_LODY_ACP_BIN \
     NEXT_PROMPT_LODY_REGISTRY NEXT_PROMPT_CORPUS \
-    PASEO_HOME LODY_TITLE_AGENT NP_LIVE_MAGPIE NP_GOLDEN_FILE NP_TEST_BINARY
+    PASEO_HOME HERDR_APP_HOME LODY_TITLE_AGENT NP_LIVE_MAGPIE NP_GOLDEN_FILE NP_TEST_BINARY
 for _np_var in $("$PYTHON" -I -c 'import os; print(" ".join(k for k in os.environ if k.startswith(("NEXT_PROMPT_", "NP_SHADOW_")) and k.isidentifier()))'); do
     unset "$_np_var"
 done
@@ -99,6 +99,13 @@ if command -v node >/dev/null; then
     node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON "$here/test_paseo_turn.mjs" "$repo" || status=1
 else
     echo 'FAIL [paseo] node is required to run test_paseo_turn.mjs' >&2
+    status=1
+fi
+printf '%s\n' '== test_herdr_mod.mjs =='
+if command -v node >/dev/null; then
+    node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON "$here/test_herdr_mod.mjs" "$repo" || status=1
+else
+    echo 'FAIL [herdr-mod] node is required to run test_herdr_mod.mjs' >&2
     status=1
 fi
 reset_fake

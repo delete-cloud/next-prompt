@@ -83,3 +83,14 @@ func Paste(text string, accepted func() error) (int, error) {
 	}
 	return 1, fmt.Errorf("no clipboard tool found on PATH (wl-copy, xclip, or xsel)")
 }
+
+func CopyToClipboard(text string, accepted func() error) (int, error) {
+	return Paste(text, accepted)
+}
+
+func PasteWithOptions(text string, clipboardOnly bool, accepted func() error) (int, error) {
+	if clipboardOnly {
+		return CopyToClipboard(text, accepted)
+	}
+	return Paste(text, accepted)
+}

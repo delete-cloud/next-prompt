@@ -353,3 +353,24 @@ func Paste(text string, accepted func() error) (int, error) {
 	}
 	return 0, acceptedErr
 }
+
+// CopyToClipboard writes text to the clipboard and invokes accepted without synthesizing Cmd+V
+// or restoring the prior clipboard contents.
+func CopyToClipboard(text string, accepted func() error) (int, error) {
+	pb := darwinPasteboardFactory()
+	if _, _, err := pb.WriteString(text); err != nil {
+		return 1, err
+	}
+	fmt.Println("copied to clipboard")
+	if err := accepted(); err != nil {
+		return 1, err
+	}
+	return 0, nil
+}
+
+func PasteWithOptions(text string, clipboardOnly bool, accepted func() error) (int, error) {
+	if clipboardOnly {
+		return CopyToClipboard(text, accepted)
+	}
+	return Paste(text, accepted)
+}

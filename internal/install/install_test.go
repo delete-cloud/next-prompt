@@ -176,13 +176,14 @@ func TestEditHostHookRefusesConcurrentCreate(t *testing.T) {
 func TestV018InstallAmbientEnvIsolation(t *testing.T) {
 	sentinel := t.TempDir()
 	t.Setenv("PASEO_HOME", sentinel)
+	t.Setenv("HERDR_APP_HOME", sentinel)
 	t.Setenv("NEXT_PROMPT_T3_STATE", sentinel)
 	t.Setenv("LODY_DATA_DIR", sentinel)
 	t.Setenv("APPDATA", sentinel)
 
 	testutil.IsolateAmbientEnv(t)
 
-	for _, key := range []string{"PASEO_HOME", "NEXT_PROMPT_T3_STATE", "LODY_DATA_DIR", "APPDATA"} {
+	for _, key := range []string{"PASEO_HOME", "HERDR_APP_HOME", "NEXT_PROMPT_T3_STATE", "LODY_DATA_DIR", "APPDATA"} {
 		if got := os.Getenv(key); got != "" {
 			t.Fatalf("isolateAmbientEnv did not clear %s: got %q", key, got)
 		}
@@ -191,6 +192,9 @@ func TestV018InstallAmbientEnvIsolation(t *testing.T) {
 	a := store.App{Home: home, Data: t.TempDir()}
 	if got := PaseoConfigPath(a); !platform.InsidePath(home, got) {
 		t.Fatalf("paseoConfigPath = %q, want under %q", got, home)
+	}
+	if got := HerdrAppHome(a); !platform.InsidePath(home, got) {
+		t.Fatalf("HerdrAppHome = %q, want under %q", got, home)
 	}
 	rt, reg := LodyRoots(a)
 	if !platform.InsidePath(home, rt) || !platform.InsidePath(home, reg) {

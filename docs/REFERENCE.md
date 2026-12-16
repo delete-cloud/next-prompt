@@ -54,10 +54,10 @@ The tables cover all 30 command names in v0.2.0, with `off` and `on` paired in o
 | Command | Purpose |
 | :--- | :--- |
 | `next-prompt setup [--install]` | Configure a provider, API key and model interactively or [by script](../README.md#2-configure-a-provider). Probe before saving. `--install` runs `next-prompt install` immediately afterward. |
-| `next-prompt install [--only <targets>]` | Write shared runtime assets and register CLI hooks, Lody launchers and the Paseo plugin. See [targets](HOSTS.md). |
-| `next-prompt uninstall [--only <targets>]` | Unregister hooks and Paseo, restore wrapped Lody binaries and remove managed files. See [T3 and shared runtime cleanup](#uninstall). |
+| `next-prompt install [--only <targets>]` | Write shared runtime assets and register CLI hooks, Lody launchers, the Paseo plugin and the Herdr GUI mod (`claude,codex,devin,agy,lody,paseo,herdr,t3,runtime`). See [targets](HOSTS.md). |
+| `next-prompt uninstall [--only <targets>]` | Unregister hooks and Paseo, restore wrapped Lody binaries and remove managed files (including the Herdr GUI mod when `herdr` is included or `--only` is omitted). See [T3 and shared runtime cleanup](#uninstall). |
 | `next-prompt status` | Show integration state, redacted provider and model chain, `NEXT_PROMPT_DISABLE`, prompt-cache hits, event statistics and recent errors. |
-| `next-prompt doctor [--days 7] [--probe]` | Check configuration, `NEXT_PROMPT_DISABLE`, hooks, Paseo, Lody, T3 and delivery outcomes. `--probe` tests the active model chain live. |
+| `next-prompt doctor [--days 7] [--probe]` | Check configuration, `NEXT_PROMPT_DISABLE`, hooks, Paseo, Herdr mod, Lody, T3 and delivery outcomes. `--probe` tests the active model chain live. |
 | `next-prompt native [<source> <respect\|shadow\|override\|default>]` | Inspect or change the [native suggestion policy](#native-suggestion-policy). |
 | `next-prompt off` / `next-prompt on` | Immediately pause or resume hooks, launchers, adapters and running ACP or Claude shims. Shims pass through while paused. `on` warns if `NEXT_PROMPT_DISABLE` still applies. |
 | `next-prompt version` | Print the version. |
@@ -78,8 +78,8 @@ The tables cover all 30 command names in v0.2.0, with `off` and `on` paired in o
 | `next-prompt judge [<id[,fallback...]\|default\|off\|none>]` | Show, set or clear the semantic judge model and its fallbacks. |
 | `next-prompt probe [--runs 1] [id ...]` | Send test predictions per model and report latency and output tokens. Exits nonzero if unconfigured or all probes fail. |
 | `next-prompt history [recall\|none\|hook]` | Show or configure external history. `recall` tries the Recall CLI before falling back to the hook log. `none` and `hook` use only the hook log. |
-| `next-prompt last [--source <name>] [--max-age 1800] [--json]` | Print the latest valid suggestion, optionally filtered by source and maximum age in seconds. |
-| `next-prompt paste [--source <name>] [--max-age 1800]` | Copy the latest valid suggestion with the same filters. Also tries to paste on macOS. |
+| `next-prompt last [--source <name>] [--terminal <id>] [--max-age 1800] [--json]` | Print the latest valid suggestion, optionally filtered by source, Herdr terminal/pane ID (`HC_TERMINAL_ID`/`HERDR_PANE_ID`) and maximum age in seconds. |
+| `next-prompt paste [--source <name>] [--terminal <id>] [--max-age 1800] [--clipboard-only]` | Copy the latest valid suggestion with the same filters and record acceptance. Also tries to paste on macOS unless `--clipboard-only` is set. |
 | `next-prompt notify <on\|off>` | Toggle headless notifications via `terminal-notifier` on macOS or `notify-send` on Linux. Windows prints a warning and takes no action. |
 
 ### Evaluation and maintenance
@@ -122,6 +122,7 @@ Integrations normally invoke these commands for you. See the [wire protocol](ARC
 | `NEXT_PROMPT_BASE_URL` / `NEXT_PROMPT_TOKEN` | Legacy gateway URL and token for unqualified bare model IDs (Anthropic `messages` protocol with dual auth) |
 | `NEXT_PROMPT_CLAUDE_REAL` | Highest-priority path override for the real `claude` (`claude.exe`) executable used by `np-claude` / `claude-shim` |
 | `NEXT_PROMPT_T3_STATE` | Override T3 Code hook state/log directory (default `$NEXT_PROMPT_HOME/t3`) |
+| `HERDR_APP_HOME` | Override Herdr GUI configuration directory for `install --only herdr`, `status` and `doctor` (default `~/.config/herdr-app`) |
 | `OLLAMA_HOST` / `OLLAMA_API_KEY` | Endpoint URL (default `http://127.0.0.1:11434`) and optional API key for the built-in `ollama` provider |
 | `NP_T3_APP` / `NP_T3_PORT` / `NP_T3_HOME` / `NP_T3_LABEL` / `NP_T3_POLL` | T3 Code service settings for `runtime/bin/np-t3` including the `.app` bundle path (default `/Applications/T3 Code (Nightly).app`), port (`3783`), `T3CODE_HOME` (`~/.t3-np`), environment label (`<ComputerName> · next-prompt`), and update poll interval in seconds (`10`) |
 
@@ -149,11 +150,12 @@ Changing the origin of `--base-url` requires an explicit credential choice. Setu
 | `events.jsonl` and `eval.jsonl` | Local turn history, suggestions, acceptance events and evaluation records |
 | `style_seed.json` and `ignored.json` | Writing samples and ignored sessions |
 | `errors.log` | Local diagnostics |
-| `runtime/` | Embedded plugins, adapters, [launchers and aliases](HOSTS.md#launcher-paths-and-compatibility-aliases) |
+| `herdr/state.json` | Live per-terminal suggestion snapshot watched by the Herdr GUI mod (created only when Herdr hooks run) |
+| `runtime/` | Embedded plugins, mods, adapters, [launchers and aliases](HOSTS.md#launcher-paths-and-compatibility-aliases) |
 
 ### Uninstall
 
-`next-prompt uninstall` unregisters CLI hooks and the Paseo entry, restores wrapped Lody binaries and checks SHA-256 hashes in `runtime/.manifest.json`. It removes only unmodified managed runtime files. Your edits, event history, configuration and backups stay intact.
+`next-prompt uninstall` unregisters CLI hooks and the Paseo entry, restores wrapped Lody binaries, removes the managed Herdr GUI mod (checking its SHA-256 `.manifest.json` and cleaning Herdr's generated `gpui-kit.d.ts` / `jsconfig.json`) and checks SHA-256 hashes in `runtime/.manifest.json`. It removes only unmodified managed files. Your edits, event history, configuration and backups stay intact.
 
 `next-prompt uninstall --only t3` leaves the shared runtime in place. Unload and remove your LaunchAgent at `~/Library/LaunchAgents/local.next-prompt.t3.plist` manually. Once no host uses the shared files, remove them with `next-prompt uninstall --only runtime`.
 

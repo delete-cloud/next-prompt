@@ -67,7 +67,7 @@ func TestWindowsRuntimeAssetsAndUninstall(t *testing.T) {
 			t.Errorf("Unix asset included in Windows manifest: %s", name)
 		}
 	}
-	for _, name := range []string{"t3-adapter/hook.mjs", "paseo-plugin/paseo-plugin.json"} {
+	for _, name := range []string{"t3-adapter/hook.mjs", "paseo-plugin/paseo-plugin.json", "herdr-mod/mod.json", "herdr-mod/main.js", "herdr-mod/logic.js", "herdr-mod/OVERVIEW.md"} {
 		data := testutil.MustReadRuntimeFile(t, a.Path("runtime/"+name))
 		if manifest.Files[name] != store.SHA256Hex(data) {
 			t.Errorf("shared embedded asset missing from manifest: %s", name)

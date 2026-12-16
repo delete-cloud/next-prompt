@@ -12,6 +12,7 @@
 !/t3-adapter/
 !/raycast/
 !/paseo-plugin/
+!/herdr-mod/
 !/docs/
 !/go.mod
 !/go.sum
@@ -23,6 +24,9 @@
 __pycache__/
 *.log
 paseo-plugin/node_modules/
-# Runtime assets `next-prompt install` materializes, and T3 Code hook state, when this checkout is NEXT_PROMPT_HOME.
+herdr-mod/gpui-kit.d.ts
+herdr-mod/jsconfig.json
+# Runtime assets `next-prompt install` materializes, and host state, when this checkout is NEXT_PROMPT_HOME.
 /runtime/
 /t3/
+/herdr/

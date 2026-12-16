@@ -307,3 +307,86 @@ func TestM8_DarwinJXANamedPasteboardIntegration(t *testing.T) {
 		t.Fatalf("Paste clobbered user copy: got %q, want %q", got, "user copied during paste")
 	}
 }
+
+func TestDarwinPasteWithOptionsClipboardOnly(t *testing.T) {
+	origFactory := darwinPasteboardFactory
+	origKeystroke := darwinSendPasteKeystroke
+	origDelay := darwinPasteRestoreDelay
+	t.Cleanup(func() {
+		darwinPasteboardFactory = origFactory
+		darwinSendPasteKeystroke = origKeystroke
+		darwinPasteRestoreDelay = origDelay
+	})
+	darwinPasteRestoreDelay = 0
+
+	t.Run("clipboardOnly copies and records accepted without Cmd+V or restore", func(t *testing.T) {
+		priorItems := []map[string]string{
+			{"public.utf8-plain-text": base64.StdEncoding.EncodeToString([]byte("prior clipboard"))},
+		}
+		pb := &fakeDarwinPasteboard{changeCount: 2, items: priorItems}
+		darwinPasteboardFactory = func() darwinPasteboard { return pb }
+		keystrokeCalled := false
+		darwinSendPasteKeystroke = func() error {
+			keystrokeCalled = true
+			return nil
+		}
+
+		acceptedCalled := false
+		code, err := PasteWithOptions("herdr suggestion", true, func() error {
+			acceptedCalled = true
+			return nil
+		})
+		if code != 0 || err != nil {
+			t.Fatalf("PasteWithOptions(clipboardOnly=true) = (%d, %v), want (0, nil)", code, err)
+		}
+		if keystrokeCalled {
+			t.Fatal("clipboardOnly must not synthesize Cmd+V keystroke")
+		}
+		if !acceptedCalled {
+			t.Fatal("clipboardOnly must invoke accepted callback")
+		}
+		if pb.restoreCalled {
+			t.Fatal("clipboardOnly must not restore prior clipboard")
+		}
+		want := []map[string]string{
+			{"public.utf8-plain-text": base64.StdEncoding.EncodeToString([]byte("herdr suggestion"))},
+		}
+		if !reflect.DeepEqual(pb.items, want) {
+			t.Fatalf("clipboard contents = %+v, want %+v", pb.items, want)
+		}
+	})
+
+	t.Run("clipboardOnly propagates accepted error", func(t *testing.T) {
+		pb := &fakeDarwinPasteboard{changeCount: 1}
+		darwinPasteboardFactory = func() darwinPasteboard { return pb }
+		darwinSendPasteKeystroke = func() error {
+			t.Fatal("clipboardOnly must not send keystroke")
+			return nil
+		}
+		wantErr := errors.New("accept failed")
+		code, err := CopyToClipboard("suggestion", func() error { return wantErr })
+		if code != 1 || !errors.Is(err, wantErr) {
+			t.Fatalf("CopyToClipboard = (%d, %v), want (1, %v)", code, err, wantErr)
+		}
+	})
+
+	t.Run("clipboardOnly=false delegates to full paste with keystroke and restore", func(t *testing.T) {
+		priorItems := []map[string]string{
+			{"public.utf8-plain-text": base64.StdEncoding.EncodeToString([]byte("prior"))},
+		}
+		pb := &fakeDarwinPasteboard{changeCount: 5, items: priorItems}
+		darwinPasteboardFactory = func() darwinPasteboard { return pb }
+		keystrokeCalled := false
+		darwinSendPasteKeystroke = func() error {
+			keystrokeCalled = true
+			return nil
+		}
+		code, err := PasteWithOptions("suggestion", false, func() error { return nil })
+		if code != 0 || err != nil {
+			t.Fatalf("PasteWithOptions(clipboardOnly=false) = (%d, %v), want (0, nil)", code, err)
+		}
+		if !keystrokeCalled || !pb.restoreExecuted {
+			t.Fatalf("expected keystroke and restore for full paste: keystroke=%v restore=%v", keystrokeCalled, pb.restoreExecuted)
+		}
+	})
+}

@@ -545,7 +545,7 @@ func Install(a store.App, only string, remove bool) error {
 		return fmt.Errorf("--only requires at least one target")
 	}
 	for _, name := range wanted {
-		if !slices.Contains([]string{"claude", "codex", "devin", "agy", "lody", "paseo", "t3", "runtime"}, name) {
+		if !slices.Contains([]string{"claude", "codex", "devin", "agy", "lody", "paseo", "herdr", "t3", "runtime"}, name) {
 			return fmt.Errorf("unknown install target %q", name)
 		}
 	}
@@ -564,6 +564,7 @@ func Install(a store.App, only string, remove bool) error {
 	wantRuntime := len(wanted) == 0 || slices.Contains(wanted, "runtime")
 	wantMaterialize := !remove && (wantRuntime || slices.Contains(wanted, "lody") || slices.Contains(wanted, "paseo") || slices.Contains(wanted, "t3"))
 	wantPaseo := len(wanted) == 0 || slices.Contains(wanted, "paseo")
+	wantHerdr := len(wanted) == 0 || slices.Contains(wanted, "herdr")
 	wantHooks := len(wanted) == 0 || slices.Contains(wanted, "claude") || slices.Contains(wanted, "codex") || slices.Contains(wanted, "devin") || slices.Contains(wanted, "agy")
 	var runtimeLock *os.File
 	if wantMaterialize || wantPaseo || (remove && wantRuntime) {
@@ -615,6 +616,19 @@ func Install(a store.App, only string, remove bool) error {
 			return installErrWithBackup("paseo", backup, err)
 		}
 		fmt.Printf("%-7s %s\n", "paseo", message)
+	}
+	if wantHerdr {
+		var message string
+		var err error
+		if remove {
+			message, err = uninstallHerdrMod(a)
+		} else {
+			message, err = installHerdrMod(a, slices.Contains(wanted, "herdr"))
+		}
+		if err != nil {
+			return installErrWithBackup("herdr", backup, err)
+		}
+		fmt.Printf("%-7s %s\n", "herdr", message)
 	}
 	if remove && slices.Contains(wanted, "t3") {
 		if wantRuntime {
