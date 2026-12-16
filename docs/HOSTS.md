@@ -107,6 +107,8 @@ CLI hooks predict in the background. For example, `next-prompt install --only co
 
 On Windows, Devin falls back to the legacy `~/.config/devin/config.json` path. Uninstall cleans both locations. Claude Code defaults to [respecting native suggestions](REFERENCE.md#what-clauderespect-changes), including when its hook is present for Grok.
 
+CLI hooks also work inside terminals and multiplexers such as Herdr / Herdr GUI, which are automatically detected and grouped under `herdr` in logs and reports (via `HERDR_ENV`, `HERDR_PANE_ID`, `HC_TERMINAL_ID`, `TERM_PROGRAM=herdr`, or process ancestry) without dedicated composer UI injection.
+
 ### Use a suggestion
 
 Use `next-prompt last` to print the latest valid suggestion or `next-prompt paste` to put it on the clipboard. Both accept `--source` and `--max-age`.
