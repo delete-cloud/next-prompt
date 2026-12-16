@@ -170,6 +170,13 @@ func status(a store.App) error {
 	if paseo.present {
 		fmt.Printf("  paseo plugin   %s  (%s)\n", paseo.label, paseo.display)
 	}
+	herdr, err := install.InspectHerdrMod(a)
+	if err != nil {
+		return err
+	}
+	if herdr.Status != install.HerdrModNotInstalled || install.HerdrDetected(a) {
+		fmt.Printf("  herdr mod      %s  (%s)\n", herdrStatusLabel(herdr.Status), herdr.Path)
+	}
 	if install.LodyEnabled(cfg) {
 		rt, reg := install.LodyRoots(a)
 		for _, entry := range install.LodyEntries(rt, reg) {
@@ -293,6 +300,15 @@ func status(a store.App) error {
 		}
 	}
 	return nil
+}
+
+func herdrStatusLabel(status install.HerdrModStatus) string {
+	switch status {
+	case install.HerdrModNotInstalled:
+		return "not installed"
+	default:
+		return string(status)
+	}
 }
 
 func hookStatusLabel(owned bool, source string, policy store.NativePolicy) string {

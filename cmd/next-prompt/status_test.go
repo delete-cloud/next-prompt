@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/delete-cloud/next-prompt/internal/engine"
+	"github.com/delete-cloud/next-prompt/internal/install"
 	"github.com/delete-cloud/next-prompt/internal/platform"
 	"github.com/delete-cloud/next-prompt/internal/store"
 	"github.com/delete-cloud/next-prompt/internal/testutil"
@@ -234,4 +235,70 @@ func TestMulticallCommandDispatch(t *testing.T) {
 			t.Errorf("multicallCommand(%q) = %q, want %q", tc.argv0, got, tc.want)
 		}
 	}
+}
+
+func TestStatusHerdrModDisplay(t *testing.T) {
+	testutil.ClearModelEnv(t)
+	origDetected := install.HerdrDetected
+	t.Cleanup(func() { install.HerdrDetected = origDetected })
+
+	t.Run("omits herdr mod when Herdr not detected and mod absent", func(t *testing.T) {
+		install.HerdrDetected = func(store.App) bool { return false }
+		a := testutil.RuntimeCLIApp(t)
+		out, err := testutil.CaptureStdout(t, func() error { return status(a) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(out, "herdr mod") {
+			t.Fatalf("status unexpectedly showed herdr mod:\n%s", out)
+		}
+	})
+
+	t.Run("shows not installed when Herdr detected, then installed, incomplete, and modified", func(t *testing.T) {
+		install.HerdrDetected = func(store.App) bool { return true }
+		a := testutil.RuntimeCLIApp(t)
+		t.Setenv("HERDR_APP_HOME", filepath.Join(a.Home, "herdr-home"))
+		modDir := install.HerdrModDir(a)
+
+		out, err := testutil.CaptureStdout(t, func() error { return status(a) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out, "herdr mod      not installed  ("+modDir+")") {
+			t.Fatalf("expected herdr mod not installed in status:\n%s", out)
+		}
+
+		if err := install.Install(a, "herdr", false); err != nil {
+			t.Fatal(err)
+		}
+		out, err = testutil.CaptureStdout(t, func() error { return status(a) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out, "herdr mod      installed  ("+modDir+")") {
+			t.Fatalf("expected herdr mod installed in status:\n%s", out)
+		}
+
+		if err := os.Remove(filepath.Join(modDir, "logic.js")); err != nil {
+			t.Fatal(err)
+		}
+		out, err = testutil.CaptureStdout(t, func() error { return status(a) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out, "herdr mod      incomplete  ("+modDir+")") {
+			t.Fatalf("expected herdr mod incomplete in status:\n%s", out)
+		}
+
+		if err := os.WriteFile(filepath.Join(modDir, "main.js"), []byte("// local edit\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		out, err = testutil.CaptureStdout(t, func() error { return status(a) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out, "herdr mod      modified  ("+modDir+")") {
+			t.Fatalf("expected herdr mod modified in status:\n%s", out)
+		}
+	})
 }

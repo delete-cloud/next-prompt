@@ -1,6 +1,6 @@
 # Host setup
 
-[Quick start](../README.md#quick-start) · [Lody](#lody) · [Paseo](#paseo) · [T3 Code](#t3-code) · [CLI hooks](#cli-hooks-and-terminal-fallback) · [Launcher paths](#launcher-paths-and-compatibility-aliases)
+[Quick start](../README.md#quick-start) · [Lody](#lody) · [Paseo](#paseo) · [Herdr GUI](#herdr-gui-herdr-app) · [T3 Code](#t3-code) · [CLI hooks](#cli-hooks-and-terminal-fallback) · [Launcher paths](#launcher-paths-and-compatibility-aliases)
 
 After `next-prompt setup`, run `next-prompt install` to configure all detected hosts. To limit changes, pass a comma-separated list of targets to `install` or `uninstall`.
 
@@ -10,7 +10,7 @@ next-prompt status
 next-prompt doctor
 ```
 
-The full target list is `--only claude,codex,devin,agy,lody,paseo,t3,runtime`. Installing `lody`, `paseo` or `t3` also writes the shared runtime. For launchers alone, use `next-prompt install --only runtime`.
+The full target list is `--only claude,codex,devin,agy,lody,paseo,herdr,t3,runtime`. Installing `lody`, `paseo` or `t3` also writes the shared runtime. For launchers alone, use `next-prompt install --only runtime`.
 
 Paths starting with `runtime/` are relative to [the data directory](REFERENCE.md#local-files), which defaults to `~/.local/share/next-prompt` on Unix and `%USERPROFILE%\.local\share\next-prompt` on Windows. Use absolute paths in host settings.
 
@@ -64,6 +64,27 @@ Verify manual overrides and Custom ACP in a fresh session. They have no managed 
 
 See the [Paseo plugin overview](../paseo-plugin/OVERVIEW.md) for binary lookup order, lifecycle and data handling.
 
+## Herdr GUI (herdr-app)
+
+**Tier 1 · macOS, Linux and Windows** · Docked bottom suggestion bar or draggable floating window powered by the bundled `herdr-mod/`. Inserts via `terminal.paste` and never presses Enter.
+
+1. Run `next-prompt install` (auto-installs the mod when `~/.config/herdr-app`, `herdr-app` on `PATH`, or `Herdr.app` is detected) or install it explicitly with `next-prompt install --only herdr`. Set `HERDR_APP_HOME` to override `~/.config/herdr-app`.
+2. Ensure CLI hooks are installed for the coding agents you run inside Herdr panes (for example `next-prompt install --only codex,devin,herdr`). Hooks capture Herdr's `HC_TERMINAL_ID` (or `HERDR_PANE_ID`) and write per-pane snapshots to `$NEXT_PROMPT_HOME/herdr/state.json`, so each Herdr terminal shows only its own suggestion.
+3. Restart Herdr to load `~/.config/herdr-app/mods/next-prompt`. The mod appears as a bottom docked bar; open the command palette and run **Next Prompt: Toggle floating bar** (`mod.open` with `{"name": "next-prompt"}`) to switch to a draggable floating window.
+4. Bind a keyboard shortcut in `~/.config/herdr-app/keys.json` if you want one-key insertion without clicking **Insert**:
+
+   ```json
+   {
+     "alt-p": "next-prompt.insert"
+   }
+   ```
+
+5. **Remote spaces**: When focusing a terminal on a remote Herdr machine, install `next-prompt` and its CLI hooks on that remote host as well. The mod automatically reads `.local/share/next-prompt/herdr/state.json` on the focused remote machine via `{ on: machine }` and pastes into the focused terminal.
+
+Uninstall with `next-prompt uninstall --only herdr`. Uninstall checks the SHA-256 `.manifest.json` inside `mods/next-prompt`, removes unmodified managed files and Herdr's generated `gpui-kit.d.ts` / `jsconfig.json`, and preserves any user-edited or extra files.
+
+See the [Herdr mod overview](../herdr-mod/OVERVIEW.md) for palette commands, state format and clipboard behavior.
+
 ## T3 Code
 
 **Experimental · macOS only** · Devin and Antigravity show ghost text in a separate T3 environment.
@@ -107,11 +128,11 @@ CLI hooks predict in the background. For example, `next-prompt install --only co
 
 On Windows, Devin falls back to the legacy `~/.config/devin/config.json` path. Uninstall cleans both locations. Claude Code defaults to [respecting native suggestions](REFERENCE.md#what-clauderespect-changes), including when its hook is present for Grok.
 
-CLI hooks also work inside terminals and multiplexers such as Herdr / Herdr GUI, which are automatically detected and grouped under `herdr` in logs and reports (via `HERDR_ENV`, `HERDR_PANE_ID`, `HC_TERMINAL_ID`, `TERM_PROGRAM=herdr`, or process ancestry) without dedicated composer UI injection.
+CLI hooks also work inside terminals and multiplexers such as Herdr CLI / [Herdr GUI](#herdr-gui-herdr-app), which are automatically detected and grouped under `herdr` in logs and reports (via `HERDR_ENV`, `HERDR_PANE_ID`, `HC_TERMINAL_ID`, `TERM_PROGRAM=herdr`, or process ancestry). In Herdr GUI, install the bundled mod (`next-prompt install --only herdr`) for an interactive suggestion bar matched per pane by `HC_TERMINAL_ID`.
 
 ### Use a suggestion
 
-Use `next-prompt last` to print the latest valid suggestion or `next-prompt paste` to put it on the clipboard. Both accept `--source` and `--max-age`.
+Use `next-prompt last` to print the latest valid suggestion or `next-prompt paste` to put it on the clipboard. Both accept `--source`, `--terminal` (filter by Herdr `HC_TERMINAL_ID`/`HERDR_PANE_ID`), and `--max-age`; `paste` also accepts `--clipboard-only`.
 
 | Platform | `next-prompt paste` | `next-prompt notify on` |
 | :--- | :--- | :--- |

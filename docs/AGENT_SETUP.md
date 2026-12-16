@@ -20,6 +20,7 @@ Before changing anything, inspect the target machine (without printing any secre
 3. **Target hosts present**:
    - **Lody**: `~/.lody` (or `$LODY_DATA_DIR`), and whether `lody` is running.
    - **Paseo**: `$PASEO_HOME/config.json` (default `~/.paseo/config.json`) and installed Paseo version (must be **`>= 0.18.1`** for plugins).
+   - **Herdr GUI**: `$HERDR_APP_HOME` (default `~/.config/herdr-app`), `herdr-app` on `PATH`, or `/Applications/Herdr.app` (`~/Applications/Herdr.app` on macOS).
    - **CLI hooks**: `~/.claude/settings.json`, `~/.codex/hooks.json`, `~/.config/devin/config.json` (or `%APPDATA%\devin\config.json` on Windows), `~/.gemini/config/hooks.json`.
 4. **Available model endpoints** (check existence/names only—never echo key values):
    - **Magpie**: local `GET http://127.0.0.1:3425/v1/models` (2 s timeout), or env vars `MAGPIE_BASE_URL` / `MAGPIE_API_KEY` for a custom-port or remote Magpie gateway.
@@ -171,7 +172,7 @@ Keep `setup`'s default live probe enabled (do not pass `--no-probe` or `--force`
 
 ## Step 3: Install Host Integrations (`next-prompt install`)
 
-Available `--only` targets: `runtime`, `lody`, `paseo`, `claude`, `codex`, `devin`, `agy`, `t3`. Always include `runtime` alongside any host target on first install.
+Available `--only` targets: `runtime`, `lody`, `paseo`, `herdr`, `claude`, `codex`, `devin`, `agy`, `t3`. Always include `runtime` alongside `lody`, `paseo`, or `t3` on first install.
 
 ### Paseo (`>= 0.18.1`, macOS / Linux / Windows)
 1. **Check Paseo version and home directory first**. Resolve `$PASEO_HOME` (default `~/.paseo`). If Paseo is `< 0.18.1`, plugins are not supported—ask the user to upgrade Paseo first (on Windows, `winget upgrade --id Paseo.Paseo -e` upgrades cleanly when installed via winget).
@@ -195,6 +196,16 @@ Available `--only` targets: `runtime`, `lody`, `paseo`, `claude`, `codex`, `devi
    - Remind the user: custom runtime paths manually set in Lody Agent Config bypass managed launchers.
 2. **Claude Code in Lody**: Lody already shows Claude Code's native suggestions. Only if the user wants `next-prompt` to replace (or shadow) them, tell the user to set the Claude Code executable override in Lody to `$NEXT_PROMPT_HOME/runtime/launchers/np-claude` (`np-claude.cmd` on Windows; legacy `claude-np` / `claude-np.cmd` aliases are still materialized and tracked in `.manifest.json`); `np-claude` overrides by default, `next-prompt native claude shadow` keeps Claude's own suggestion visible, and `next-prompt native claude respect` makes it a pure pass-through.
 3. **Custom / `npx` / `uvx` ACP agents in Lody**: Point the Custom ACP command at `$NEXT_PROMPT_HOME/runtime/launchers/np-acp` (`np-acp.cmd` on Windows) with `--source <name> -- <agent-cmd> <args...>`. (Canonical materialized Lody launchers are `runtime/launchers/lody/devin`, `runtime/launchers/lody/agy`, `runtime/launchers/np-claude`, and `runtime/launchers/np-acp`—with `.cmd` equivalents on Windows; thin backwards-compatible aliases `devin`, `agy`, `claude-np` and `.cmd` equivalents remain materialized in `runtime/.manifest.json`.)
+
+### Herdr GUI (`herdr-app`, macOS / Linux / Windows)
+1. Install the bundled mod into `$HERDR_APP_HOME/mods/next-prompt` (default `~/.config/herdr-app/mods/next-prompt`) together with the CLI hooks for any agents the user runs inside Herdr panes, e.g.:
+   ```sh
+   next-prompt install --only herdr,codex,devin
+   ```
+   - A bare `next-prompt install` also installs the mod automatically whenever Herdr GUI is detected, and materializes a copy under `$NEXT_PROMPT_HOME/runtime/herdr-mod/`.
+   - Hooks write live per-pane snapshots keyed by `HC_TERMINAL_ID` (or `HERDR_PANE_ID`) to `$NEXT_PROMPT_HOME/herdr/state.json`.
+2. Remind the user to restart Herdr so it loads `mods/next-prompt`. Optionally mention the command palette action **Next Prompt: Toggle floating bar** (`mod.open`) and the `keys.json` binding `"alt-p": "next-prompt.insert"`.
+3. Clean rollback: `next-prompt uninstall --only herdr` verifies `.manifest.json`, removes unmodified managed files and Herdr's generated `gpui-kit.d.ts` / `jsconfig.json`, and preserves any user-edited or extra files.
 
 ### CLI Hooks (macOS / Linux / Windows)
 Install only the CLIs the user actually uses, e.g.:
@@ -227,6 +238,7 @@ Confirm all of the following before reporting done:
 2. Target host state matches what was installed:
    - Auto-wrapped Lody agents show `Lody <agent> ... (launcher)` (manual Lody Custom ACP and Claude Code overrides do not print a `Lody ... (launcher)` row—verify those by running a fresh turn).
    - Paseo shows `paseo plugin configured` (note: `status` checks disk config only; confirm runtime loading via `$PASEO_HOME/daemon.log` and a fresh turn).
+   - Herdr GUI shows `herdr mod installed` (and `doctor` reports no `modified`, `incomplete`, or `unmanaged` Herdr mod warnings).
    - CLI hooks show `installed` (not `MISSING` or `BROKEN`). For Claude Code under the default policy, `native (respect)` (no hook) or `installed (native=respect; idle for claude)` (kept for Grok compat) is expected; the `native policy:` line shows each source's effective policy.
 3. `provider:` shows the expected provider/base URL with key redacted (`key=default`, `key=config`, `key=env:...`, or `key=none` for keyless local endpoints such as Ollama), and `model:` shows the configured chain.
 4. On Windows, optionally confirm `icacls "<resolved-data-dir>\config.json"` (default `%USERPROFILE%\.local\share\next-prompt\config.json`) lists only the current user account.

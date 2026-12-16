@@ -51,7 +51,7 @@ for directory in (home / ".claude", home / ".codex", paseo, lody):
 (paseo / "config.json").write_text(json.dumps({"pluginsEnabled": True, "plugins": {"other": {"enabled": True}}}, indent=2) + "\n")
 
 env = {k: v for k, v in os.environ.items()
-       if not k.startswith(("NEXT_PROMPT", "NP_SHADOW", "PASEO", "LODY", "T3CODE", "NP_T3", "NP_TEST"))}
+       if not k.startswith(("NEXT_PROMPT", "NP_SHADOW", "PASEO", "LODY", "T3CODE", "NP_T3", "NP_TEST", "HERDR"))}
 env.update(HOME=str(home), NEXT_PROMPT_HOME=str(data), PASEO_HOME=str(paseo), LODY_DATA_DIR=str(lody),
            PATH="/usr/bin:/bin:/usr/sbin:/sbin", LANG="C.UTF-8", NEXT_PROMPT_NOTIFIER=shutil.which("true", path="/usr/bin:/bin"))
 check(bool(env["NEXT_PROMPT_NOTIFIER"]), "a `true` binary exists in /usr/bin or /bin for the notifier", env["NEXT_PROMPT_NOTIFIER"])
@@ -127,8 +127,10 @@ for name in LAUNCHERS:
     check(str(np) in text and "cellar" not in text, f"launcher {name} runs the stable Homebrew symlink", text)
     check(str(REPO) not in text and "NEXT_PROMPT_REPO" not in text, f"launcher {name} names no source repository", text)
 
-ASSETS = ["t3-adapter/hook.mjs", "t3-adapter/patch.mjs", *(f"paseo-plugin/{f}" for f in (
-    "paseo-plugin.json", "OVERVIEW.md", "index.client.tsx", "index.server.ts", "server/turn.ts", "shared/suggestions.ts"))]
+ASSETS = ["t3-adapter/hook.mjs", "t3-adapter/patch.mjs",
+          *(f"paseo-plugin/{f}" for f in (
+              "paseo-plugin.json", "OVERVIEW.md", "index.client.tsx", "index.server.ts", "server/turn.ts", "shared/suggestions.ts")),
+          *(f"herdr-mod/{f}" for f in ("mod.json", "main.js", "logic.js", "OVERVIEW.md"))]
 for name in ASSETS:
     asset = runtime / name
     check(asset.is_file() and mode(asset) == 0o644, f"{name} is materialized 0644",

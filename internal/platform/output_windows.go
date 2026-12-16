@@ -26,3 +26,14 @@ func Paste(text string, accepted func() error) (int, error) {
 	}
 	return 0, nil
 }
+
+func CopyToClipboard(text string, accepted func() error) (int, error) {
+	return Paste(text, accepted)
+}
+
+func PasteWithOptions(text string, clipboardOnly bool, accepted func() error) (int, error) {
+	if clipboardOnly {
+		return CopyToClipboard(text, accepted)
+	}
+	return Paste(text, accepted)
+}

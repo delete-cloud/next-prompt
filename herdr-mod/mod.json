@@ -1,0 +1,33 @@
+{
+  "place": "bottom",
+  "size": 38,
+  "title": "Next Prompt",
+  "overlay": {
+    "kind": "window",
+    "width": 560,
+    "height": 46,
+    "frame": "none",
+    "key": "next-prompt",
+    "keep": true
+  },
+  "palette": [
+    {
+      "title": "Next Prompt: Toggle floating bar",
+      "command": "mod.open",
+      "args": {
+        "name": "next-prompt"
+      },
+      "words": "suggestion prompt bar floating overlay"
+    },
+    {
+      "title": "Next Prompt: Insert suggestion",
+      "command": "next-prompt.insert",
+      "words": "paste suggestion prompt"
+    },
+    {
+      "title": "Next Prompt: Dismiss suggestion",
+      "command": "next-prompt.dismiss",
+      "words": "hide clear suggestion prompt"
+    }
+  ]
+}

@@ -100,6 +100,20 @@ func doctor(a store.App, days float64, runProbe bool) (int, error) {
 		}
 	}
 
+	herdr, herdrErr := install.InspectHerdrMod(a)
+	if herdrErr != nil {
+		hardErrors = append(hardErrors, fmt.Sprintf("herdr mod invalid: %v", herdrErr))
+	} else {
+		switch herdr.Status {
+		case install.HerdrModModified:
+			warnings = append(warnings, fmt.Sprintf("herdr mod has local modifications (%s); move or remove modified files before running 'next-prompt install --only herdr'", herdr.Path))
+		case install.HerdrModIncomplete:
+			warnings = append(warnings, fmt.Sprintf("herdr mod is incomplete (%s); run 'next-prompt install --only herdr' to repair", herdr.Path))
+		case install.HerdrModUnmanaged:
+			warnings = append(warnings, fmt.Sprintf("herdr mod directory is unmanaged (%s); move or remove it if you want next-prompt to manage it", herdr.Path))
+		}
+	}
+
 	if state := t3PatchState(a); strings.HasPrefix(state, "NOT APPLIED") || strings.HasPrefix(state, "ERROR") {
 		warnings = append(warnings, "T3 Code patch "+state)
 	}

@@ -115,6 +115,10 @@ func TestMaterializeRuntime(t *testing.T) {
 		"paseo-plugin/index.server.ts":       assets.PaseoPluginFS,
 		"paseo-plugin/server/turn.ts":        assets.PaseoPluginFS,
 		"paseo-plugin/shared/suggestions.ts": assets.PaseoPluginFS,
+		"herdr-mod/mod.json":                 assets.HerdrModFS,
+		"herdr-mod/main.js":                  assets.HerdrModFS,
+		"herdr-mod/logic.js":                 assets.HerdrModFS,
+		"herdr-mod/OVERVIEW.md":              assets.HerdrModFS,
 	}
 	runtimeDir := a.Path("runtime")
 	files := make(map[string]os.FileInfo)

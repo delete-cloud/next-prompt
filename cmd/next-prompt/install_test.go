@@ -118,7 +118,7 @@ func TestUninstallOnlyT3ActionableMessageAndNoEmptyBackup(t *testing.T) {
 
 func TestInstallSuppressesGrokNoiseAndCreatesBackupsLazily(t *testing.T) {
 	t.Run("non-hook install targets suppress grok line and skip empty backups", func(t *testing.T) {
-		for _, target := range []string{"runtime", "t3", "paseo", "lody"} {
+		for _, target := range []string{"runtime", "t3", "paseo", "herdr", "lody"} {
 			t.Run(target, func(t *testing.T) {
 				a := testutil.RuntimeCLIApp(t)
 				code, output := runRuntimeCLI(t, "install", "--only", target)

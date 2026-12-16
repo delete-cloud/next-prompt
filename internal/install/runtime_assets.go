@@ -332,6 +332,7 @@ func materializeRuntimeFor(a store.App, exe, goos string) error {
 	}{
 		{assets.T3AdapterFS, "t3-adapter"},
 		{assets.PaseoPluginFS, "paseo-plugin"},
+		{assets.HerdrModFS, "herdr-mod"},
 	} {
 		err := fs.WalkDir(asset.files, asset.dir, func(name string, entry fs.DirEntry, err error) error {
 			if err != nil || entry.IsDir() {

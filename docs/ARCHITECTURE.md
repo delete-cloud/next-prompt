@@ -10,7 +10,7 @@
 
 | 包 | 职责 | 直接依赖的项目包 |
 | --- | --- | --- |
-| 根包 `nextprompt` | 通过 `assets.go` 嵌入 T3 和 Paseo 资源 | 无 |
+| 根包 `nextprompt` | 通过 `assets.go` 嵌入 T3、Paseo 和 Herdr GUI 资源 | 无 |
 | `internal/platform` | 文件锁、私有文件、原子替换、路径、子进程、剪贴板和通知 | 无 |
 | `internal/llm` | 模型客户端、协议和提供商定义 | 无 |
 | `internal/store` | `App` 路径、配置更新、JSONL、日志、忽略记录、清理、宿主识别及原生建议策略 | platform |
@@ -22,7 +22,7 @@
 
 `internal/testutil` 只供测试使用。各包就近测试自身逻辑，CLI 分派、跨包命令及真实二进制黑盒测试保留在 `cmd/next-prompt`。Windows 入口优先处理同名 sidecar，再按可执行文件名和命令分派。宿主程序的参数由代理透传。
 
-- **内嵌资源（`assets.go` + `internal/install/runtime_assets.go`）**：仓库 `bin/` 仅保留随二进制内嵌的 `bin/np-t3`（已移除冗余仓库脚本副本）；通过 `//go:embed` 将 `paseo-plugin/` 的 6 个运行期文件（`paseo-plugin.json`、`OVERVIEW.md`、`index.client.tsx`、`index.server.ts`、`server/turn.ts`、`shared/suggestions.ts`）、`t3-adapter/{hook.mjs,patch.mjs}` 与 `bin/np-t3` 打入二进制。
+- **内嵌资源（`assets.go` + `internal/install/runtime_assets.go`）**：仓库 `bin/` 仅保留随二进制内嵌的 `bin/np-t3`（已移除冗余仓库脚本副本）；通过 `//go:embed` 将 `paseo-plugin/` 的 6 个运行期文件（`paseo-plugin.json`、`OVERVIEW.md`、`index.client.tsx`、`index.server.ts`、`server/turn.ts`、`shared/suggestions.ts`）、`herdr-mod/` 的 4 个运行期文件（`mod.json`、`main.js`、`logic.js`、`OVERVIEW.md`）、`t3-adapter/{hook.mjs,patch.mjs}` 与 `bin/np-t3` 打入二进制。
 - **运行期释放与清单校验**：`next-prompt install` 在数据目录 `$NEXT_PROMPT_HOME/runtime/` 下生成当前平台的规范路径并解出内置插件/适配器：
   - Unix：`runtime/launchers/np-acp`、`runtime/launchers/np-claude`、`runtime/launchers/lody/agy`、`runtime/launchers/lody/devin`、`runtime/launchers/t3/agy`、`runtime/launchers/t3/devin` 与 `runtime/bin/np-t3`。
   - Windows：`runtime\launchers\np-acp.cmd`、`runtime\launchers\np-claude.cmd`、`runtime\launchers\lody\agy.cmd` 与 `runtime\launchers\lody\devin.cmd`。
@@ -146,7 +146,12 @@
 - `next-prompt install` 在排他锁下读取、备份并更新 `~/.paseo/config.json`：写入 `plugins.next-prompt`（首次默认 `enabled: true`，已有受管条目保留其 `enabled` 值，并严格校验归属以免误动非托管条目）。安装器不会擅自修改全局 `pluginsEnabled`；当 Paseo `0.18.1+` 的 `pluginsEnabled` 为 `false` 或缺失时仅打印提示，需用户自行开启并重启 Paseo。
 - `paseo-plugin/server/turn.ts` 按固定优先级解析核心命令：`NEXT_PROMPT_BIN` → `NEXT_PROMPT_SCRIPT`（可选配 `NEXT_PROMPT_PYTHON`；若仅设 `NEXT_PROMPT_PYTHON` 而未设 `NEXT_PROMPT_SCRIPT` 则直接抛错）→ `PATH`（含 Windows `;` 分隔与带引号 `PATH`/`Path`、`next-prompt.exe`）→ 各平台标准安装路径（无隐式 Python 回退），并以 `windowsHide: true` 启动子进程；`coreEnv()` 在调用核心 CLI 时会剥离 `NEXT_PROMPT_SHIM` / `NP_SHADOW_SHIM`。`index.server.ts` 注册 `agent.close.after` / `agent.archive.after` 钩子以中止在途预测子进程并清理活跃状态。
 
-### 7.5 T3 Code 加载时补丁（macOS Experimental，`t3-adapter/` + `bin/np-t3`）
+### 7.5 Herdr GUI Mod 与实时状态快照（`herdr_install.go` + `herdr_state.go` + `herdr-mod/`）
+
+- **安装与卸载（`internal/install/herdr_install.go`）**：默认 `next-prompt install` 在检测到 `HERDR_APP_HOME`（默认 `~/.config/herdr-app`）、`PATH` 上的 `herdr-app` 或 macOS `/Applications/Herdr.app` / `~/Applications/Herdr.app` 时自动安装；也支持 `next-prompt install --only herdr` 显式安装。安装器在 `.next-prompt-herdr.lock` 排他锁下向 `$HERDR_APP_HOME/mods/next-prompt/` 写入内嵌的 `mod.json`、`main.js`、`logic.js`、`OVERVIEW.md` 及 SHA-256 `.manifest.json`，执行符号链接祖先检查与写入前 TOCTOU 校验，拒绝覆盖用户修改或无清单的非托管目录。`uninstall [--only herdr]` 仅删除哈希匹配的托管文件以及该托管目录内 Herdr 自动生成的常规文件 `gpui-kit.d.ts` 与 `jsconfig.json`，保留所有用户文件并在目录为空时清理 `mods/next-prompt/`。`status` 与 `doctor` 通过 `install.InspectHerdrMod` 报告 `installed` / `not_installed` / `modified` / `incomplete` / `unmanaged` 状态。
+- **实时状态快照（`internal/engine/herdr_state.go`）**：当 CLI hook 运行在 Herdr 终端（携带 `HC_TERMINAL_ID` 或 `HERDR_PANE_ID`）中时，引擎在 `.next-prompt-herdr-state.lock` 锁下原子更新 `$NEXT_PROMPT_HOME/herdr/state.json`（保留最多 64 个终端槽位，按最旧 `ts` 淘汰；`off`/`on` 同步更新 `paused` 字段；非 Herdr 用户不创建 `herdr/` 目录）。`herdr-mod/` 通过 `watchFolder` 监听本地状态文件并对远端机器使用 `{ on: machine }` 轮询，点击 Insert 或触发 `next-prompt.insert` 时经剪贴板与 `terminal.paste` 粘贴（绝不按 Enter），并在 500 ms 后按原值未变条件还原剪贴板，同时异步上报 `next-prompt accepted <id> --via herdr`。`last`/`paste` 支持 `--terminal <id>` 按窗格过滤，`paste` 支持 `--clipboard-only`。
+
+### 7.6 T3 Code 加载时补丁（macOS Experimental，`t3-adapter/` + `bin/np-t3`）
 
 - 使用已安装 T3 Code 的 Electron 运行时，以 `ELECTRON_RUN_AS_NODE=1` 和 `--import file://<percent-encoded-hook.mjs>` 启动独立服务端（端口 `NP_T3_PORT` 默认 `3783`，`T3CODE_HOME` 由 `NP_T3_HOME` 控制、默认 `~/.t3-np`，支持 `NP_T3_APP` / `NP_T3_LABEL` / `NP_T3_POLL`）。
 - `t3-adapter/hook.mjs` 通过 Node `module.registerHooks` 在内存中应用 `patch.mjs`（同时支持未压缩及压缩版 rolldown T3 Code Nightly bundle，并在生效前通过 `node --input-type=module --check` 校验 ESM 语法），不改动磁盘上的 `.app` 包；任意匹配点不唯一或语法校验未通过时安全跳过并记录状态到 `$NEXT_PROMPT_T3_STATE/hook.log`（默认 `$NEXT_PROMPT_HOME/t3/hook.log`）。
@@ -190,7 +195,7 @@
 
 ## 8. 测试与发布流水线
 
-- **Unix 全量套件（`sh tests/run.sh`）**：运行 `go vet`、`go test -race ./...`、CLI/ACP/Lody/Standalone/T3/Claude 黑盒脚本以及 Node `test_paseo_turn.mjs` / `test_t3_patch.mjs`。
+- **Unix 全量套件（`sh tests/run.sh`）**：运行 `go vet`、`go test -race ./...`、CLI/ACP/Lody/Standalone/T3/Claude 黑盒脚本以及 Node `test_paseo_turn.mjs` / `test_t3_patch.mjs` / `test_herdr_mod.mjs`。
 - **跨平台纯 Go 黑盒 E2E（`cmd/next-prompt/e2e_blackbox_test.go`）**：零 Python/Node 依赖，通过 `TestMain` fixture 模式与本地 `httptest` 假模型，在 macOS / Linux / Windows 上直接驱动真实 `next-prompt(.exe)` 验证 `hook -> detached worker -> prediction`、`turn/turn-start`、`np-acp` + `runtime/launchers/np-acp(.cmd)`（含双空格路径）、`claude-shim`、Lody 原生包装与还原，以及 `setup --api-key-stdin` 鉴权闭环。
 - **Windows 独立 PowerShell E2E（`.github/scripts/test-windows-e2e.ps1`）**：在 Windows PowerShell 5.1 下验证空格路径安装、hook 管道执行、Paseo 配置与卸载。
 - **CI & 发版（`.github/workflows/{ci,release}.yml` + `.goreleaser.yaml`）**：PR 与 `main` 自动跑 `ubuntu-latest` / `macos-latest` / `windows-latest` + 6 平台交叉编译 + GoReleaser 配置校验；打 `v*` tag 时由 GoReleaser v2 发布 6 平台压缩包、SHA-256 校验和及可选 Homebrew Cask。

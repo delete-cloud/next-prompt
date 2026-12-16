@@ -51,7 +51,7 @@ func setupCommand(flags *flag.FlagSet) invocation {
 }
 
 func installCommand(f *flag.FlagSet) invocation {
-	only := f.String("only", "", "comma-separated install targets")
+	only := f.String("only", "", "comma-separated install targets (claude,codex,devin,agy,lody,paseo,herdr,t3,runtime)")
 	return invocation{
 		validate: func([]string) error {
 			if setFlag(f, "only") && len(store.CommaList(*only)) == 0 {
@@ -80,6 +80,7 @@ func toggleCommand(f *flag.FlagSet) invocation {
 	return simple(func(a store.App) error {
 		err := a.Toggle("disabled", cmd == "off")
 		if err == nil {
+			engine.SyncHerdrPaused(a)
 			if cmd == "off" {
 				fmt.Println("paused")
 			} else if _, _, envVar := pauseDetail(a); envVar != "" {
@@ -107,12 +108,18 @@ func checkMaxAge(age *float64) func([]string) error {
 
 func suggestionCommand(f *flag.FlagSet) invocation {
 	source := f.String("source", "", "only show this source")
+	terminal := f.String("terminal", "", "only match suggestions from this Herdr terminal/pane ID")
 	age := f.Float64("max-age", 1800, "maximum age in seconds")
 	if f.Name() == "paste" {
-		return invocation{validate: checkMaxAge(age), run: func(a store.App, _ []string) (int, error) { return engine.Paste(a, *age, *source) }}
+		clipboardOnly := f.Bool("clipboard-only", false, "copy to clipboard and record acceptance without pressing Cmd+V")
+		return invocation{validate: checkMaxAge(age), run: func(a store.App, _ []string) (int, error) {
+			return engine.PasteWithOptions(a, *age, *source, *terminal, *clipboardOnly)
+		}}
 	}
 	json := f.Bool("json", false, "print a JSON object")
-	return invocation{validate: checkMaxAge(age), run: func(a store.App, _ []string) (int, error) { return engine.Last(a, *age, *source, *json) }}
+	return invocation{validate: checkMaxAge(age), run: func(a store.App, _ []string) (int, error) {
+		return engine.LastForTerminal(a, *age, *source, *terminal, *json)
+	}}
 }
 
 func notifyCommand(*flag.FlagSet) invocation {

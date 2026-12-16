@@ -637,3 +637,98 @@ func TestV019DoctorPaseoWarningDistinguishesUnmanagedCustomPath(t *testing.T) {
 		t.Fatalf("doctor advised 'next-prompt install --only paseo' for an unmanaged Paseo path that install refuses to overwrite:\n%s", out)
 	}
 }
+
+func TestDoctorHerdrModDiagnostics(t *testing.T) {
+	testutil.ClearModelEnv(t)
+
+	setupApp := func(t *testing.T) store.App {
+		t.Helper()
+		a := testutil.RuntimeCLIApp(t)
+		if err := a.UpdateConfig("model", []string{"magpie:stub"}); err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+
+	t.Run("installed herdr mod produces no warnings", func(t *testing.T) {
+		a := setupApp(t)
+		if err := install.Install(a, "herdr", false); err != nil {
+			t.Fatal(err)
+		}
+		var code int
+		out, err := testutil.CaptureStdout(t, func() error {
+			var dErr error
+			code, dErr = doctor(a, 7, false)
+			return dErr
+		})
+		if err != nil || code != 0 || strings.Contains(out, "warnings:") || !strings.Contains(out, "status: OK\n") {
+			t.Fatalf("expected clean OK for installed herdr mod: code=%d err=%v\n%s", code, err, out)
+		}
+	})
+
+	t.Run("incomplete herdr mod warns with repair command", func(t *testing.T) {
+		a := setupApp(t)
+		if err := install.Install(a, "herdr", false); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(install.HerdrModDir(a), "logic.js")); err != nil {
+			t.Fatal(err)
+		}
+		var code int
+		out, err := testutil.CaptureStdout(t, func() error {
+			var dErr error
+			code, dErr = doctor(a, 7, false)
+			return dErr
+		})
+		if err != nil || code != 0 || !strings.Contains(out, "herdr mod is incomplete") || !strings.Contains(out, "next-prompt install --only herdr") {
+			t.Fatalf("expected incomplete warning with exit 0: code=%d err=%v\n%s", code, err, out)
+		}
+	})
+
+	t.Run("modified herdr mod warns with exit 0", func(t *testing.T) {
+		a := setupApp(t)
+		if err := install.Install(a, "herdr", false); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(install.HerdrModDir(a), "main.js"), []byte("// local edit\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		var code int
+		out, err := testutil.CaptureStdout(t, func() error {
+			var dErr error
+			code, dErr = doctor(a, 7, false)
+			return dErr
+		})
+		if err != nil || code != 0 || !strings.Contains(out, "herdr mod has local modifications") || !strings.Contains(out, "move or remove") {
+			t.Fatalf("expected modified warning with exit 0: code=%d err=%v\n%s", code, err, out)
+		}
+	})
+
+	t.Run("unmanaged herdr mod warns with exit 0", func(t *testing.T) {
+		a := setupApp(t)
+		testutil.PutInstallFixture(t, filepath.Join(install.HerdrModDir(a), "main.js"), "// custom\n", 0644)
+		var code int
+		out, err := testutil.CaptureStdout(t, func() error {
+			var dErr error
+			code, dErr = doctor(a, 7, false)
+			return dErr
+		})
+		if err != nil || code != 0 || !strings.Contains(out, "herdr mod directory is unmanaged") {
+			t.Fatalf("expected unmanaged warning with exit 0: code=%d err=%v\n%s", code, err, out)
+		}
+	})
+
+	t.Run("corrupt herdr manifest fails doctor with exit 1", func(t *testing.T) {
+		a := setupApp(t)
+		testutil.PutInstallFixture(t, filepath.Join(install.HerdrModDir(a), ".manifest.json"), "{broken", 0600)
+		var code int
+		out, err := testutil.CaptureStdout(t, func() error {
+			var dErr error
+			code, dErr = doctor(a, 7, false)
+			return dErr
+		})
+		if err != nil || code != 1 || !strings.Contains(out, "herdr mod invalid") || !strings.Contains(out, "status: FAIL") {
+			t.Fatalf("expected hard failure on corrupt manifest: code=%d err=%v\n%s", code, err, out)
+		}
+	})
+}

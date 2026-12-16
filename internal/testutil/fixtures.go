@@ -136,6 +136,7 @@ func RuntimeCLIApp(t *testing.T) store.App {
 	t.Setenv("NEXT_PROMPT_HOME", a.Data)
 	t.Setenv("NEXT_PROMPT_BIN", "")
 	t.Setenv("PASEO_HOME", "")
+	t.Setenv("HERDR_APP_HOME", "")
 	t.Setenv("NEXT_PROMPT_T3_STATE", "")
 	t.Setenv("LODY_DATA_DIR", filepath.Join(a.Home, ".lody"))
 	t.Setenv("NEXT_PROMPT_LODY_RUNTIMES", filepath.Join(a.Home, ".lody", "agent-binaries"))
@@ -197,6 +198,7 @@ func IsolateAmbientEnv(t *testing.T) {
 	t.Helper()
 	for _, key := range []string{
 		"PASEO_HOME",
+		"HERDR_APP_HOME",
 		"NEXT_PROMPT_T3_STATE",
 		"LODY_DATA_DIR",
 		"APPDATA",
