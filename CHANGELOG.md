@@ -2,6 +2,27 @@
 
 All notable changes to `next-prompt` are documented in this file.
 
+## [v0.2.2] - 2026-12-16
+
+### Security & Integrity Hardening
+- **Runtime credential ↔ endpoint origin binding**: Saved built-in provider API keys now bind to their approved `base_url` origin on save (`setup`) and at runtime (`internal/llm.Resolve`), refusing cross-origin `*_BASE_URL` redirects on saved keys and stopping non-default endpoints from silently absorbing built-in ambient environment keys across `predict`, `models`, `probe`, `judge`, and `setup`.
+- **Symlink & hard-link protection for data and toggle files**: Unified `openRegularLocked` (`Lstat` + `SameFile` + `SingleLinkRegularFile`) across `events.jsonl`, `eval.jsonl`, `errors.log`, and `worker.log`; added `SingleLinkRegularFile` checks in `WriteEvents` and `Prune`; hardened `Toggle` (`disabled`, `notify`) with exclusive creation (`CreatePrivateFileExclusive`) without `O_TRUNC`.
+- **Fail-closed Lody original-binary protection & runtime TOCTOU verification**: Validated replacement entries (`verifyValidLodyReplacement` — PE `MZ` header on `.exe`, regular executable on Unix), preserved `.next-prompt-orig` on missing/corrupt Windows sidecars or anomalous targets, atomically staged valid Unix in-place repairs with rollback, and re-verified pre-checked file identity + SHA-256 right before replacing materialized runtime assets (`runtime_assets.go`).
+- **AGY hook per-entry ownership**: `rewriteHooks` now strips only owned entries inside `next-prompt`, `np-shadow`, and `hooks` rather than deleting whole top-level keys, preserving foreign user hooks and refusing unknown shapes.
+
+### Session Isolation, Adapters & Lifecycle Fixes
+- **Composite `(source, sid)` session isolation**: Scoped history turns, prefix-cache pins, `MovedOn` stale checks, `LatestSuggestion`, `report`, `replay`, and `judgeContexts` by normalized `(source, sid)` and prevented cross-turn correlation for empty/`"unknown"` session IDs.
+- **Immediate `off` / policy abort for adapters & Claude shim**: Wired live pause and `native_suggestions` policy checks (`PredictionAbort`) into `handleAdapterEnd` (Paseo `turn`) before primary call, fallback, delivery, and persistence; froze pause admission state on Claude shim turns at `readInput` so turns started under `off` never persist or predict after `on`; conservatively passed through unlinked native `prompt_suggestion` notifications in `shadow` mode.
+- **ACP process exit, hook dedupe, HTTP 200 fallback & T3 isolation**:
+  - Ran `cmd.Wait()` concurrently with stdout pumping in `acp_process.go` with a bounded 300ms post-exit drain window so grandchildren inheriting stdout cannot hang the proxy.
+  - Scoped 20s hook dedupe to host event IDs / turn boundaries so repeated short prompts (e.g. `"继续"`) across distinct turns are never swallowed.
+  - Treated HTTP 200 normal completions with no usable text as fallback-eligible protocol errors across all 4 protocols (preserving `"NONE"`, refusals, and truncation).
+  - Isolated T3 Code's `REGISTRY` per ACP adapter instance (`WeakMap` + per-connection 256-entry LRU, non-enumerable `Symbol` scope tag invisible to wire JSON) across both unminified and minified Nightly bundles, and switched `bin/np-t3` to direct `exec` in the background subshell so `$!` tracks the real service PID with zero orphans.
+
+### Evaluation, Setup, Platform & Packaging Fixes
+- **`style_seed.json` provenance & judge cache isolation**: Stored structured `{text, sid, ts}` seed entries (reading legacy string arrays transparently for live use), excluded `ignored` sessions at both seed and read time, enforced `ts <= before` (skipping provenance-less legacy seeds) during historical `replay`, and keyed `eval.jsonl` judge cache entries by effective provider, model, and secret-free canonical endpoint.
+- **`setup`, CLI flags, macOS clipboard & release archives**: Included initial `model` snapshot in `setup` CAS conflict detection; bound interactive numbered model selection directly to the chosen provider; upgraded macOS `Paste` to zero-CGO JXA (`NSPasteboard`) multi-type capture/restore guarded by `changeCount`; enforced strict boolean parsing for `acp-shim --always=<val>` and finite positive validation for `--max-age`; bundled `docs/*.md` and `docs/assets/*` in `.goreleaser.yaml` release archives.
+
 ## [v0.2.1] - 2026-12-15
 
 ### CLI & Documentation
