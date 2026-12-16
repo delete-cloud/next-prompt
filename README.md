@@ -22,8 +22,7 @@
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/preview-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/preview-light.svg">
     <img src="docs/assets/preview-light.svg" width="860" alt="After the tests pass, ghost text suggests asking the agent to run git diff --stat and draft a commit message. Tab inserts the text.">
-  </picture><br>
-  <em>Example session with illustrative cache and latency figures.</em>
+  </picture>
 </p>
 
 > [!TIP]
