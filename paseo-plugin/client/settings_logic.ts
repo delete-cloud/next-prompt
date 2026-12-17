@@ -52,10 +52,29 @@ function cleanEditableUrl(url: string | undefined): string {
   return trimmed;
 }
 
+export function urlOrigin(raw: string | undefined): string {
+  const clean = cleanEditableUrl(raw);
+  if (!clean) return "";
+  try {
+    const parsed = new URL(clean);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+    return parsed.origin.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+export function hasOriginChange(candidateUrl: string | undefined, referenceUrl: string | undefined): boolean {
+  const a = urlOrigin(candidateUrl);
+  const b = urlOrigin(referenceUrl);
+  return Boolean(a && b && a !== b);
+}
+
 export interface ProviderFormState {
   provider: ProviderId;
   protocol: ProtocolId;
   baseUrl: string;
+  pinnedBaseUrl: string;
   dualAuth: boolean;
   model: string;
   hasMalformedSavedUrl: boolean;
@@ -69,6 +88,9 @@ export function initialFormForProvider(provider: ProviderId, status: CoreStatus 
   const hasMalformedSavedUrl = info?.saved_base_url === INVALID_URL_SENTINEL;
   const savedClean = cleanEditableUrl(info?.saved_base_url);
   const defaultClean = cleanEditableUrl(info?.default_base_url);
+  const effectiveClean = cleanEditableUrl(info?.effective_base_url);
+  const pinnedBaseUrl =
+    provider === "custom" ? savedClean : effectiveClean || defaultClean;
   const baseUrl =
     provider === "custom"
       ? savedClean
@@ -84,6 +106,7 @@ export function initialFormForProvider(provider: ProviderId, status: CoreStatus 
     provider,
     protocol,
     baseUrl,
+    pinnedBaseUrl,
     dualAuth: info?.dual_auth ?? false,
     model,
     hasMalformedSavedUrl,
@@ -95,6 +118,7 @@ export interface SaveFormInput {
   status: CoreStatus | null;
   model: string;
   baseUrl: string;
+  pinnedBaseUrl?: string;
   protocol: ProtocolId;
   apiKey: string;
   clearApiKey: boolean;
@@ -130,13 +154,15 @@ export function buildSaveRequest(
 
   const info = input.status?.providers.find((p) => p.id === input.provider);
 
-  // Always bind built-in provider saves to the explicit URL shown in the form
-  // so a stale screen cannot send a newly entered API key to a concurrently changed foreign host.
-  const displayedFallbackUrl =
+  // Always bind built-in provider saves to the pinned endpoint displayed when the user edited the form,
+  // never a concurrently refreshed endpoint from an unrelated toggle/policy update.
+  const pinnedFallbackUrl =
     input.provider !== "custom"
-      ? cleanEditableUrl(info?.effective_base_url) || cleanEditableUrl(info?.default_base_url)
+      ? cleanEditableUrl(input.pinnedBaseUrl) ||
+        cleanEditableUrl(info?.effective_base_url) ||
+        cleanEditableUrl(info?.default_base_url)
       : "";
-  const effectiveBaseUrl = typedBaseUrl || displayedFallbackUrl || undefined;
+  const effectiveBaseUrl = typedBaseUrl || pinnedFallbackUrl || undefined;
 
   // Always send protocol when custom, when non-default, or when resetting a saved override back to default.
   const hasSavedProtocolOverride = Boolean(

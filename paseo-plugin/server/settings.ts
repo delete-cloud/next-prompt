@@ -150,7 +150,7 @@ function firstNonEmpty(a: string, b: string, fallback: string): string {
 
 function friendlySetupError(message: string): string {
   if (/base URL origin changed;/i.test(message)) {
-    return 'Base URL changed to a different host. Enter an API key for the new host, or turn on "Clear saved API key".';
+    return 'Base URL changed to a different host. Enter an API key for the new host, or turn on "Clear saved API key" / "Proceed without API key".';
   }
   return message;
 }
@@ -340,7 +340,7 @@ export async function probeCurrentModel(input: RpcInput<typeof settingsProbe> = 
   if (model && /[\r\n\0]/.test(model)) {
     return { ok: false, output: "Model ID must be a single line." };
   }
-  const args = model ? ["probe", "--runs", "1", model] : ["probe", "--runs", "1"];
+  const args = model ? ["probe", "--runs", "1", "--", model] : ["probe", "--runs", "1"];
   const res = await runCore(args, { timeoutMs: 55000 });
   if (res.missing) {
     return { ok: false, output: res.spawnError || "next-prompt CLI was not found on this host." };

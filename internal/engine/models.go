@@ -186,17 +186,13 @@ func ResolveModelsTarget(provider, primary string, cfg store.Configuration) (llm
 	return llm.Target{}, fmt.Errorf("no model configured; run `next-prompt setup` or pass `--provider <name>`")
 }
 
-// minRedactSecretLen matches internal/llm/redaction_fuzz_test.go's leakWindow so
-// short dummy keys (e.g. "k" in tests or "magpie") do not mangle legitimate model IDs.
-const minRedactSecretLen = 8
-
 func resolvedSecretForTarget(target llm.Target) string {
 	resolved, _, _, err := llm.Resolve(target)
 	if err != nil {
 		return ""
 	}
 	key := strings.TrimSpace(resolved.APIKey)
-	if len(key) < minRedactSecretLen {
+	if key == "" {
 		return ""
 	}
 	if def, ok := llm.Providers[resolved.Provider]; ok && def.DefaultAPIKey != "" && key == def.DefaultAPIKey {

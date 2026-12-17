@@ -34,6 +34,7 @@ import {
   CLAUDE_POLICY_OPTIONS,
   describeKeyHint,
   describeStatusHint,
+  hasOriginChange,
   initialFormForProvider,
   INVALID_URL_SENTINEL,
   isClaudePolicy,
@@ -68,6 +69,7 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
   const [provider, setProvider] = useState<ProviderId>("deepseek");
   const [protocol, setProtocol] = useState<ProtocolId>("chat");
   const [baseUrl, setBaseUrl] = useState("");
+  const [pinnedBaseUrl, setPinnedBaseUrl] = useState("");
   const [hasMalformedSavedUrl, setHasMalformedSavedUrl] = useState(false);
   const [apiKey, setApiKey] = useState("");
   const [clearApiKey, setClearApiKey] = useState(false);
@@ -94,6 +96,7 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
       setProvider(form.provider);
       setProtocol(form.protocol);
       setBaseUrl(form.baseUrl);
+      setPinnedBaseUrl(form.pinnedBaseUrl);
       setHasMalformedSavedUrl(form.hasMalformedSavedUrl);
       setApiKey("");
       setClearApiKey(false);
@@ -184,6 +187,29 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
     [toast],
   );
 
+  // If an unrelated refresh (toggle / Claude policy) observes a different endpoint origin for the
+  // active provider while the user has an unsaved API key draft, invalidate the draft key immediately.
+  const applyRefreshedSnapshot = useCallback(
+    (next: SettingsSnapshot) => {
+      setSnapshot(next);
+      if (next.cliState !== "ready" || !next.status) return;
+      const nextInfo = next.status.providers.find((p) => p.id === provider);
+      const nextEndpoint = nextInfo?.effective_base_url || nextInfo?.default_base_url || "";
+      if (hasOriginChange(nextEndpoint, pinnedBaseUrl)) {
+        const hadDraftKey = Boolean((apiKeyInputRef.current?.getText() ?? apiKey).trim());
+        setPinnedBaseUrl(nextEndpoint);
+        if (hadDraftKey) {
+          setApiKey("");
+          apiKeyInputRef.current?.replaceText("");
+          toast.show("Provider endpoint changed on this host; cleared unsaved API key draft.", {
+            variant: "warning",
+          });
+        }
+      }
+    },
+    [apiKey, pinnedBaseUrl, provider, toast],
+  );
+
   const handleToggle = useCallback(
     async (nextEnabled: boolean) => {
       const hostGen = hostGenRef.current;
@@ -191,7 +217,7 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
       try {
         const res = await runToggle({ enabled: nextEnabled });
         if (isStaleGeneration(hostGenRef.current, hostGen)) return;
-        setSnapshot(res.settings);
+        applyRefreshedSnapshot(res.settings);
         if (res.ok) {
           toast.show(nextEnabled ? "Next prompt enabled" : "Next prompt paused", { variant: "success" });
         } else {
@@ -204,7 +230,7 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
         if (!isStaleGeneration(hostGenRef.current, hostGen)) setBusy(false);
       }
     },
-    [runToggle, toast],
+    [applyRefreshedSnapshot, runToggle, toast],
   );
 
   const handleProbe = useCallback(async () => {
@@ -289,6 +315,7 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
         status,
         model: currentModel,
         baseUrl: currentBaseUrl,
+        pinnedBaseUrl,
         protocol,
         apiKey: currentApiKey,
         clearApiKey,
@@ -331,7 +358,7 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
         if (!isStaleGeneration(hostGenRef.current, hostGen)) setBusy(false);
       }
     },
-    [apiKey, baseUrl, clearApiKey, dualAuth, model, protocol, provider, runSave, status, syncFormForProvider, toast],
+    [apiKey, baseUrl, clearApiKey, dualAuth, model, pinnedBaseUrl, protocol, provider, runSave, status, syncFormForProvider, toast],
   );
 
   const handleClaudePolicyChange = useCallback(
@@ -341,7 +368,7 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
       try {
         const res = await runNativeClaude({ policy });
         if (isStaleGeneration(hostGenRef.current, hostGen)) return;
-        setSnapshot(res.settings);
+        applyRefreshedSnapshot(res.settings);
         if (res.ok) {
           toast.show("Updated global Claude suggestion policy", { variant: "success" });
         } else {
@@ -354,7 +381,7 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
         if (!isStaleGeneration(hostGenRef.current, hostGen)) setBusy(false);
       }
     },
-    [runNativeClaude, toast],
+    [applyRefreshedSnapshot, runNativeClaude, toast],
   );
 
   if (loading && !snapshot) {
@@ -461,11 +488,18 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
   const showProtocolSelect =
     provider === "custom" || Boolean(providerInfo?.saved_protocol && providerInfo.saved_protocol !== providerInfo.default_protocol);
   const displayedDefaultUrl =
-    providerInfo?.effective_base_url && providerInfo.effective_base_url !== INVALID_URL_SENTINEL
-      ? providerInfo.effective_base_url
+    pinnedBaseUrl && pinnedBaseUrl !== INVALID_URL_SENTINEL
+      ? pinnedBaseUrl
       : providerInfo?.default_base_url && providerInfo.default_base_url !== INVALID_URL_SENTINEL
         ? providerInfo.default_base_url
         : "";
+  const originChanged = hasOriginChange(baseUrl, displayedDefaultUrl);
+  const canResetBaseUrl =
+    provider !== "custom" &&
+    Boolean(providerInfo?.default_base_url) &&
+    providerInfo?.default_base_url !== INVALID_URL_SENTINEL &&
+    (Boolean(baseUrl && baseUrl !== providerInfo?.default_base_url) ||
+      Boolean(pinnedBaseUrl && pinnedBaseUrl !== providerInfo?.default_base_url));
 
   return (
     <ScrollView contentContainerStyle={{ padding: contentPadding, gap: 16 }}>
@@ -521,10 +555,14 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
               setSaveError(null);
             }}
           />
-          {providerInfo?.has_saved_key ? (
+          {providerInfo?.has_saved_key || originChanged ? (
             <SettingsSwitch
-              label="Clear saved API key"
-              hint="Remove the stored key for this provider when saving."
+              label={providerInfo?.has_saved_key ? "Clear saved API key" : "Proceed without API key"}
+              hint={
+                providerInfo?.has_saved_key
+                  ? "Remove the stored key for this provider when saving."
+                  : "Required when changing to a different host without entering an API key."
+              }
               value={clearApiKey}
               disabled={busy}
               onValueChange={(next) => {
@@ -602,6 +640,20 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
               setSaveError(null);
             }}
           />
+          {canResetBaseUrl && providerInfo?.default_base_url ? (
+            <SettingsAction
+              label="Reset Base URL to default"
+              hint={`Restore ${providerInfo.default_base_url} in the Base URL field before saving.`}
+              actionLabel="Reset"
+              disabled={busy}
+              onPress={() => {
+                const defUrl = providerInfo.default_base_url;
+                setBaseUrl(defUrl);
+                setHasMalformedSavedUrl(false);
+                baseUrlInputRef.current?.replaceText(defUrl);
+              }}
+            />
+          ) : null}
           {showProtocolSelect ? (
             <SettingsSelect
               label="Protocol"

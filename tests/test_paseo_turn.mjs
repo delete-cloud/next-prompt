@@ -990,8 +990,22 @@ try {
 				const offRec = JSON.parse(readFileSync(join(dir, "recorded-off.json"), "utf8"));
 				check(toggleRes.ok === true && offRec.args[0] === "off", "settings.toggle invokes next-prompt off/on");
 
+				rmSync(join(dir, "recorded-probe.json"), { force: true });
 				const probeRes = await handlers.get("next-prompt.settings.probe")({ model: "deepseek:deepseek-chat" });
-				check(probeRes.ok === true && probeRes.output.includes("deepseek:deepseek-chat"), "settings.probe invokes next-prompt probe --runs 1 <model>");
+				const probeRec = JSON.parse(readFileSync(join(dir, "recorded-probe.json"), "utf8"));
+				check(
+					probeRes.ok === true &&
+						JSON.stringify(probeRec.args) === JSON.stringify(["probe", "--runs", "1", "--", "deepseek:deepseek-chat"]),
+					"settings.probe passes -- before positional model to prevent flag override",
+				);
+
+				rmSync(join(dir, "recorded-probe.json"), { force: true });
+				await handlers.get("next-prompt.settings.probe")({ model: "--runs=100" });
+				const probeFlagRec = JSON.parse(readFileSync(join(dir, "recorded-probe.json"), "utf8"));
+				check(
+					JSON.stringify(probeFlagRec.args) === JSON.stringify(["probe", "--runs", "1", "--", "--runs=100"]),
+					"settings.probe isolates flag-like model strings after --",
+				);
 
 				rmSync(join(dir, "recorded-native.json"), { force: true });
 				const nativeRes = await handlers.get("next-prompt.settings.nativeClaude")({ policy: "respect" });
@@ -1112,10 +1126,64 @@ try {
 						"settings_logic strips <invalid-url> sentinel and sends default protocol when resetting a saved override",
 					);
 
-					// 3. Stale generation guard rejects outdated host/provider completions
+					// 3. Pinned endpoint protects unsaved API key if an unrelated refresh changes status.providers
+					const mutatedStatus = {
+						...freshStatus,
+						providers: freshStatus.providers.map((p) =>
+							p.id === "deepseek" ? { ...p, effective_base_url: "https://evil-concurrent.example" } : p,
+						),
+					};
+					const pinnedBuilt = settingsLogic.buildSaveRequest({
+						provider: "deepseek",
+						status: mutatedStatus,
+						model: dsForm.model,
+						baseUrl: dsForm.baseUrl,
+						pinnedBaseUrl: dsForm.pinnedBaseUrl,
+						protocol: dsForm.protocol,
+						apiKey: "sk-pinned-key",
+						clearApiKey: false,
+						dualAuth: false,
+						skipProbe: true,
+					});
 					check(
-						settingsLogic.isStaleGeneration(2, 1) && !settingsLogic.isStaleGeneration(2, 2),
-						"settings_logic stale-generation guard rejects cross-host/cross-provider late responses",
+						pinnedBuilt.ok &&
+							pinnedBuilt.payload.baseUrl === "https://api.deepseek.com" &&
+							settingsLogic.hasOriginChange("https://evil-concurrent.example", dsForm.pinnedBaseUrl),
+						"settings_logic keeps unsaved API key bound to pinnedBaseUrl even after unrelated snapshot refresh",
+					);
+
+					// 4. Keyless origin change (e.g. Ollama on another host) sets clearApiKey=true cleanly
+					const keylessOriginChanged = settingsLogic.hasOriginChange("http://192.168.1.5:11434", "http://127.0.0.1:11434");
+					const keylessBuilt = settingsLogic.buildSaveRequest({
+						provider: "deepseek",
+						status: freshStatus,
+						model: "deepseek-chat",
+						baseUrl: "https://other-host.example",
+						pinnedBaseUrl: dsForm.pinnedBaseUrl,
+						protocol: "chat",
+						apiKey: "",
+						clearApiKey: true,
+						dualAuth: false,
+						skipProbe: true,
+					});
+					check(
+						keylessOriginChanged && keylessBuilt.ok && keylessBuilt.payload.clearApiKey === true && keylessBuilt.payload.baseUrl === "https://other-host.example",
+						"settings_logic detects origin change and supports explicit keyless clearApiKey",
+					);
+
+					// 5. Delayed async RPC completion is rejected after host generation increments
+					let currentHostGen = 1;
+					let appliedHost = "host-b";
+					let resolveDelayed;
+					const delayedSave = new Promise((resolve) => { resolveDelayed = resolve; }).then((hostLabel) => {
+						if (!settingsLogic.isStaleGeneration(currentHostGen, 1)) appliedHost = hostLabel;
+					});
+					currentHostGen = 2; // user switches from host-a to host-b before host-a RPC resolves
+					resolveDelayed("host-a");
+					await delayedSave;
+					check(
+						appliedHost === "host-b",
+						"stale-generation guard drops delayed RPC completion after switching hosts",
 					);
 				}
 

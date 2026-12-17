@@ -171,50 +171,65 @@ func TestModelsJSON(t *testing.T) {
 
 func TestModelsAndProbeRedactEchoedCredentialsOn200(t *testing.T) {
 	testutil.ClearModelEnv(t)
-	a := store.App{Home: t.TempDir(), Data: t.TempDir()}
-	t.Setenv("NEXT_PROMPT_HOME", a.Data)
-	t.Setenv("HOME", a.Home)
-	secret := "sk-echoed-secret-never-return-12345"
+	// Test both a standard long key and a short 7-character token to ensure no length cutoff leaks credentials.
+	for _, secret := range []string{"sk-echoed-secret-never-return-12345", "tok1234"} {
+		t.Run("secret_"+secret, func(t *testing.T) {
+			a := store.App{Home: t.TempDir(), Data: t.TempDir()}
+			t.Setenv("NEXT_PROMPT_HOME", a.Data)
+			t.Setenv("HOME", a.Home)
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/models" {
-			fmt.Fprintf(w, `{"data":[{"id":"m-%s","name":"Echo %s"}]}`, secret, secret)
-			return
-		}
-		fmt.Fprintf(w, `{"model":"m","choices":[{"message":{"content":"<next>use %s now</next>"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":4}}`, secret)
-	}))
-	defer server.Close()
-	if err := a.MutateConfig(func(cfg store.Configuration) error {
-		cfg["model"] = json.RawMessage(`["deepseek:deepseek-chat"]`)
-		cfg["providers"] = json.RawMessage(`{"deepseek":{"base_url":` + fmt.Sprintf("%q", server.URL) + `,"api_key":` + fmt.Sprintf("%q", secret) + `}}`)
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/models" {
+					fmt.Fprintf(w, `{"data":[{"id":"m-%s","display_name":"Echo %s"}]}`, secret, secret)
+					return
+				}
+				fmt.Fprintf(w, `{"model":"m","choices":[{"message":{"content":"<next>use %s now</next>"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":4}}`, secret)
+			}))
+			defer server.Close()
+			if err := a.MutateConfig(func(cfg store.Configuration) error {
+				cfg["model"] = json.RawMessage(`["deepseek:deepseek-chat"]`)
+				cfg["providers"] = json.RawMessage(`{"deepseek":{"base_url":` + fmt.Sprintf("%q", server.URL) + `,"api_key":` + fmt.Sprintf("%q", secret) + `}}`)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
 
-	modelsOut, err := testutil.CaptureStdout(t, func() error {
-		if code := run([]string{"models", "--provider", "deepseek", "--all", "--json"}); code != 0 {
-			return fmt.Errorf("models exit %d", code)
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(modelsOut, secret) || !strings.Contains(modelsOut, "[redacted]") {
-		t.Fatalf("models --json failed to redact echoed secret:\n%s", modelsOut)
-	}
+			modelsOut, err := testutil.CaptureStdout(t, func() error {
+				if code := run([]string{"models", "--provider", "deepseek", "--all", "--json"}); code != 0 {
+					return fmt.Errorf("models exit %d", code)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got struct {
+				Models []struct {
+					ID          string `json:"id"`
+					DisplayID   string `json:"display_id"`
+					DisplayName string `json:"display_name"`
+				} `json:"models"`
+			}
+			if err := json.Unmarshal([]byte(modelsOut), &got); err != nil {
+				t.Fatalf("invalid models json: %v\n%s", err, modelsOut)
+			}
+			if len(got.Models) != 1 || strings.Contains(modelsOut, secret) ||
+				got.Models[0].ID != "m-[redacted]" || got.Models[0].DisplayName != "Echo [redacted]" {
+				t.Fatalf("models --json failed to redact echoed secret in id and display_name:\n%s", modelsOut)
+			}
 
-	probeOut, err := testutil.CaptureStdout(t, func() error {
-		if code := run([]string{"probe", "--runs", "1", "deepseek:deepseek-chat"}); code != 0 {
-			return fmt.Errorf("probe exit %d", code)
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(probeOut, secret) || !strings.Contains(probeOut, "[redacted]") {
-		t.Fatalf("probe failed to redact echoed secret:\n%s", probeOut)
+			probeOut, err := testutil.CaptureStdout(t, func() error {
+				if code := run([]string{"probe", "--runs", "1", "--", "deepseek:deepseek-chat"}); code != 0 {
+					return fmt.Errorf("probe exit %d", code)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(probeOut, secret) || !strings.Contains(probeOut, "[redacted]") {
+				t.Fatalf("probe failed to redact echoed secret:\n%s", probeOut)
+			}
+		})
 	}
 }
