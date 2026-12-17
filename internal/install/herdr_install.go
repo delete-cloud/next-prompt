@@ -221,10 +221,8 @@ func checkHerdrAssetWritable(a store.App, name string, data []byte, existing *ru
 	if bytes.Equal(current, data) {
 		return state, nil
 	}
-	if existing != nil {
-		if expectedHash, ok := existing.Files[name]; ok && currentHash == expectedHash {
-			return state, nil
-		}
+	if expectedHash, ok := manifestExpectedHashForFile(HerdrModDir(a), name, info, existing); ok && currentHash == expectedHash {
+		return state, nil
 	}
 	return runtimeAssetState{}, fmt.Errorf("herdr mod file %s was modified locally or is unmanaged; move or remove it before reinstalling", target)
 }
@@ -695,10 +693,13 @@ func InspectHerdrMod(a store.App) (HerdrModInfo, error) {
 		if rerr != nil {
 			return HerdrModInfo{Path: modDir}, rerr
 		}
-		if store.SHA256Hex(current) != plannedHash[asset.name] {
-			modified = true
-		} else {
+		diskHash := store.SHA256Hex(current)
+		if diskHash == plannedHash[asset.name] {
 			outdated = true
+		} else if expectedHash, ok := manifestExpectedHashForFile(modDir, asset.name, st, manifest); ok && diskHash == expectedHash {
+			outdated = true
+		} else {
+			modified = true
 		}
 	}
 	res := HerdrModInfo{Path: modDir, ManifestVersion: manifest.Version}

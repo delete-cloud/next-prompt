@@ -586,16 +586,17 @@ func Install(a store.App, only string, remove bool) error {
 	wantPaseo := len(wanted) == 0 || slices.Contains(wanted, "paseo")
 	wantHerdr := len(wanted) == 0 || slices.Contains(wanted, "herdr")
 	wantHooks := len(wanted) == 0 || slices.Contains(wanted, "claude") || slices.Contains(wanted, "codex") || slices.Contains(wanted, "devin") || slices.Contains(wanted, "agy")
+	rtApp := bindRuntimeApp(a)
 	var runtimeLock *os.File
 	if wantMaterialize || wantPaseo || (remove && wantRuntime) {
-		runtimeLock, err = a.LockRuntime()
+		runtimeLock, err = rtApp.LockRuntime()
 		if err != nil {
 			return err
 		}
 		defer runtimeLock.Close()
 	}
 	if wantMaterialize {
-		if err := materializeRuntimeLocked(a, exe); err != nil {
+		if err := materializeRuntimeLocked(rtApp, exe); err != nil {
 			return err
 		}
 		fmt.Printf("%-7s materialized in: %s\n", "runtime", a.Path("runtime"))
@@ -713,18 +714,19 @@ func Refresh(a store.App, only string) error {
 	refreshed := false
 
 	if wantRuntime {
-		manifest, err := readRuntimeManifest(a)
+		rtApp := bindRuntimeApp(a)
+		manifest, err := readRuntimeManifest(rtApp)
 		if err != nil {
 			return err
 		}
 		if isManagedManifest(manifest) {
-			runtimeLock, lerr := a.LockRuntime()
+			runtimeLock, lerr := rtApp.LockRuntime()
 			if lerr != nil {
 				return lerr
 			}
-			manifest, err = readRuntimeManifest(a)
+			manifest, err = readRuntimeManifest(rtApp)
 			if err == nil && isManagedManifest(manifest) {
-				err = materializeRuntimeLocked(a, exe)
+				err = materializeRuntimeLocked(rtApp, exe)
 			}
 			_ = runtimeLock.Close()
 			if err != nil {

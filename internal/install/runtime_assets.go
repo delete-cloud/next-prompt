@@ -188,6 +188,7 @@ func windowsLauncher(exe, command string) []byte {
 }
 
 func materializeRuntime(a store.App, exe string) error {
+	a = bindRuntimeApp(a)
 	lock, err := a.LockRuntime()
 	if err != nil {
 		return err
@@ -408,10 +409,13 @@ func InspectRuntimeFor(a store.App, exe, goos string) (RuntimeInfo, error) {
 		if rerr != nil {
 			return RuntimeInfo{Path: root}, rerr
 		}
-		if store.SHA256Hex(current) != plannedHash[asset.name] {
-			modified = true
-		} else {
+		diskHash := store.SHA256Hex(current)
+		if diskHash == plannedHash[asset.name] {
 			outdated = true
+		} else if expectedHash, ok := manifestExpectedHashForFile(root, asset.name, st, manifest); ok && diskHash == expectedHash {
+			outdated = true
+		} else {
+			modified = true
 		}
 	}
 
@@ -557,12 +561,50 @@ func checkRuntimeAssetWritable(a store.App, name string, data []byte, existing *
 	if bytes.Equal(current, data) {
 		return state, nil
 	}
-	if existing != nil {
-		if expectedHash, ok := existing.Files[name]; ok && currentHash == expectedHash {
-			return state, nil
-		}
+	if expectedHash, ok := manifestExpectedHashForFile(a.Path("runtime"), name, info, existing); ok && currentHash == expectedHash {
+		return state, nil
 	}
 	return runtimeAssetState{}, fmt.Errorf("runtime asset %s was modified locally or is unmanaged; move or remove it before reinstalling", target)
+}
+
+// bindRuntimeApp resolves a.Data once (when it exists) so lock acquisition, manifest
+// reads, asset writes, and obsolete pruning all stay bound to the same physical directory
+// even if a symlinked NEXT_PROMPT_HOME is retargeted concurrently.
+func bindRuntimeApp(a store.App) store.App {
+	if resolved, err := filepath.EvalSymlinks(a.Data); err == nil && resolved != "" {
+		a.Data = resolved
+	}
+	return a
+}
+
+// manifestExpectedHashForFile returns the recorded manifest hash for name, falling back to
+// a case-equivalent manifest entry that resolves to the same underlying file (os.SameFile)
+// on case-insensitive filesystems.
+func manifestExpectedHashForFile(root, name string, targetInfo os.FileInfo, existing *runtimeManifest) (string, bool) {
+	if existing == nil {
+		return "", false
+	}
+	if expectedHash, ok := existing.Files[name]; ok {
+		return expectedHash, true
+	}
+	if targetInfo == nil {
+		return "", false
+	}
+	cleanName := path.Clean(name)
+	for k, expectedHash := range existing.Files {
+		cleanK := path.Clean(k)
+		if cleanK == cleanName || !strings.EqualFold(cleanK, cleanName) {
+			continue
+		}
+		if cleanK == "." || !filepath.IsLocal(filepath.FromSlash(cleanK)) ||
+			runtime.GOOS == "windows" && strings.ContainsRune(cleanK, '\\') {
+			continue
+		}
+		if oldInfo, err := os.Lstat(filepath.Join(root, filepath.FromSlash(cleanK))); err == nil && os.SameFile(targetInfo, oldInfo) {
+			return expectedHash, true
+		}
+	}
+	return "", false
 }
 
 // aliasesPlannedFile reports whether clean refers to the same underlying file as any planned
@@ -598,13 +640,9 @@ func pruneObsoleteRuntimeFiles(a store.App, existing *runtimeManifest, planned m
 	if !isManagedManifest(existing) {
 		return nil, nil
 	}
-	// Resolve a.Data once so a user-configured symlinked NEXT_PROMPT_HOME still works while
-	// keeping strict non-symlink confinement on runtime/ and every subdirectory beneath it.
+	// Caller has already bound a.Data before reading existing, so do not re-resolve symlinks here.
 	anchor := a.Data
-	if resolved, err := filepath.EvalSymlinks(a.Data); err == nil && resolved != "" {
-		anchor = resolved
-	}
-	root := filepath.Join(anchor, "runtime")
+	root := a.Path("runtime")
 	plannedByLower := indexPlannedByLower(planned)
 	kept := make(map[string]string)
 	dirs := map[string]struct{}{}
@@ -664,6 +702,7 @@ func materializeRuntimeFor(a store.App, exe, goos string) error {
 	if err := os.MkdirAll(a.Data, 0700); err != nil {
 		return err
 	}
+	a = bindRuntimeApp(a)
 	existing, manifestState, err := readRuntimeManifestWithState(a)
 	if err != nil {
 		return err

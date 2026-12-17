@@ -459,6 +459,45 @@ func TestPruneObsoleteRuntimeWorksWithSymlinkedDataDir(t *testing.T) {
 	if info, err := InspectRuntimeFor(a, exe, runtime.GOOS); err != nil || info.Status != RuntimeCurrent {
 		t.Fatalf("InspectRuntimeFor after refresh on symlinked data dir = (%+v, %v), want current", info, err)
 	}
+
+	// Retargeting the NEXT_PROMPT_HOME symlink mid-materialization must NEVER redirect pruning to target B.
+	otherData := filepath.Join(t.TempDir(), "other-unmanaged-data")
+	otherVictim := filepath.Join(otherData, "runtime", filepath.FromSlash(obsRel))
+	if err := os.MkdirAll(filepath.Dir(otherVictim), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(otherVictim, obsData, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(obsPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(obsPath, obsData, 0644); err != nil {
+		t.Fatal(err)
+	}
+	manifest, _ = readRuntimeManifest(a)
+	manifest.Files[obsRel] = store.SHA256Hex(obsData)
+	writeManifestFile(t, filepath.Join(a.Path("runtime"), runtimeManifestName), manifest)
+
+	prevHook := beforeRuntimeFileWrite
+	t.Cleanup(func() { beforeRuntimeFileWrite = prevHook })
+	swapped := false
+	beforeRuntimeFileWrite = func(name, _ string) {
+		if !swapped && name != runtimeManifestName {
+			swapped = true
+			_ = os.Remove(linkData)
+			_ = os.Symlink(otherData, linkData)
+		}
+	}
+	if err := materializeRuntimeFor(a, exe, runtime.GOOS); err != nil {
+		t.Fatalf("materializeRuntimeFor failed during symlink retarget test: %v", err)
+	}
+	if _, err := os.Stat(otherVictim); err != nil {
+		t.Fatalf("retargeted data dir victim was deleted: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(realData, "runtime", filepath.FromSlash(obsRel))); !os.IsNotExist(err) {
+		t.Fatalf("original bound data dir obsolete file was not pruned: %v", err)
+	}
 }
 
 func TestCaseOnlyAssetRenameDoesNotDeletePlannedAsset(t *testing.T) {
@@ -496,6 +535,31 @@ func TestCaseOnlyAssetRenameDoesNotDeletePlannedAsset(t *testing.T) {
 	}
 	if info, err := InspectHerdrMod(a); err != nil || info.Status != HerdrModInstalled {
 		t.Fatalf("InspectHerdrMod after case-only rename = (%+v, %v), want installed", info, err)
+	}
+
+	// Case-only rename COMBINED with a content update: old Main.js has older bytes matching its
+	// manifest hash, while new embedded main.js has updated bytes. Must inspect as outdated (not
+	// modified) and refresh cleanly without deleting main.js.
+	oldBytes := []byte("// older Main.js build\n")
+	if err := os.WriteFile(lowerPath, oldBytes, 0644); err != nil {
+		t.Fatal(err)
+	}
+	_, manifest, _, err = readHerdrManifestWithState(a)
+	if err != nil || manifest == nil {
+		t.Fatalf("readHerdrManifestWithState = (%v, %v)", manifest, err)
+	}
+	manifest.Files["Main.js"] = store.SHA256Hex(oldBytes)
+	delete(manifest.Files, "main.js")
+	writeManifestFile(t, filepath.Join(modDir, herdrModManifestName), manifest)
+
+	if info, err := InspectHerdrMod(a); err != nil || info.Status != HerdrModOutdated {
+		t.Fatalf("InspectHerdrMod for case-only rename + content update = (%+v, %v), want outdated", info, err)
+	}
+	if _, err := installHerdrMod(a, true); err != nil {
+		t.Fatalf("installHerdrMod failed on case-only rename + content update: %v", err)
+	}
+	if info, err := InspectHerdrMod(a); err != nil || info.Status != HerdrModInstalled {
+		t.Fatalf("InspectHerdrMod after case-only rename + update refresh = (%+v, %v), want installed", info, err)
 	}
 }
 
