@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>next-prompt settings</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/app.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <strong>next-prompt</strong>
+      <span id="version" class="muted"></span>
+    </div>
+    <label class="switch" title="Pause or resume suggestions">
+      <input id="enabled" type="checkbox" disabled>
+      <span id="enabled-label">…</span>
+    </label>
+  </header>
+
+  <div id="banner" class="banner" hidden></div>
+
+  <main id="app" hidden>
+    <section class="card status">
+      <div id="status-hint"></div>
+      <div id="status-error" class="error" hidden></div>
+      <div class="row">
+        <label for="claude-policy">Claude Code suggestions</label>
+        <select id="claude-policy"></select>
+      </div>
+      <div id="data-dir" class="muted small"></div>
+    </section>
+
+    <div class="columns">
+      <nav class="card providers" aria-label="Providers">
+        <h2>Providers</h2>
+        <ul id="provider-list"></ul>
+      </nav>
+
+      <section class="card editor">
+        <h2 id="editor-title">Provider</h2>
+        <form id="form" autocomplete="off" novalidate>
+          <div class="field">
+            <label for="model">Model</label>
+            <div class="inline">
+              <input id="model" type="text" spellcheck="false" placeholder="model-id, fallback-id">
+              <button id="fetch-models" type="button" class="secondary">Fetch models</button>
+            </div>
+            <select id="model-picker" hidden></select>
+            <p class="hint">Comma-separate IDs for a fallback chain.</p>
+          </div>
+
+          <div class="field">
+            <label for="base-url">Base URL</label>
+            <input id="base-url" type="url" spellcheck="false">
+            <p id="base-url-hint" class="hint"></p>
+          </div>
+
+          <div class="field">
+            <label for="protocol">Protocol</label>
+            <select id="protocol"></select>
+          </div>
+
+          <div class="field">
+            <label for="api-key">API key</label>
+            <input id="api-key" type="password" spellcheck="false" autocomplete="new-password">
+            <p id="key-hint" class="hint"></p>
+            <label class="check" id="clear-key-row"><input id="clear-key" type="checkbox"> Clear saved API key</label>
+          </div>
+
+          <div class="field" id="dual-auth-row" hidden>
+            <label class="check"><input id="dual-auth" type="checkbox"> Send both <code>Authorization</code> and <code>x-api-key</code></label>
+          </div>
+
+          <div class="actions">
+            <button id="save" type="submit">Save &amp; test</button>
+            <button id="save-no-probe" type="button" class="secondary">Save without test</button>
+            <button id="probe" type="button" class="secondary">Test active model</button>
+          </div>
+        </form>
+        <pre id="output" class="output" hidden></pre>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

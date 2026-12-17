@@ -15,7 +15,7 @@ import (
 
 // Independent inventory catches missing, duplicated and misgrouped commands.
 var helpGroups = []struct{ title, names string }{
-	{"Setup & Integrations", "setup install uninstall status doctor"},
+	{"Setup & Integrations", "setup ui install uninstall status doctor"},
 	{"Daily Controls", "on off native last paste notify"},
 	{"Models & History", "model models judge probe history seed"},
 	{"Evaluation & Maintenance", "report replay ignore prune version update"},
@@ -87,7 +87,7 @@ func TestCommandFlagSets(t *testing.T) {
 		"install": "only refresh", "uninstall": "only", "status": "json", "doctor": "days probe",
 		"last": "json max-age source terminal", "paste": "clipboard-only max-age source terminal", "models": "all json provider", "probe": "runs", "seed": "days",
 		"report": "all days judge show", "replay": "days judge limit models run scope show since", "ignore": "reason", "prune": "days dry-run", "version": "check", "update": "check",
-		"hook": "event marker source", "accepted": "source via", "acp-shim": "always real runner source", "np-acp": "source",
+		"hook": "event marker source", "accepted": "source via", "acp-shim": "always real runner source", "np-acp": "source", "ui": "no-open port",
 	}
 	for _, group := range groups {
 		for _, c := range group.commands {
