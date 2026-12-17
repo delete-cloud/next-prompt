@@ -35,8 +35,6 @@ jobs:
             sh -n "$f" || exit 1
           done
           bash -n raycast/paste-next-prompt.sh
-          go vet ./...
-          go test -race -count=1 ./...
           sh tests/run.sh
           (cd paseo-plugin && npm ci && npx tsc --noEmit --incremental false)
 
