@@ -262,6 +262,9 @@ func predictWithCacheAbort(parent context.Context, parts contextParts, cacheKey,
 		}
 		text := cleanModelText(result.Text)
 		reason := FilterReason(text, assistant)
+		if reason == "" && isStyleSampleCopy(text, parts.StyleSamples, parts.groundingText(assistant)) {
+			reason = "style_copy"
+		}
 		if result.Truncated && (text == "" || !nextTag.MatchString(result.Text)) {
 			reason = "truncated"
 		}
