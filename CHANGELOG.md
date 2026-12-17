@@ -2,6 +2,11 @@
 
 All notable changes to `next-prompt` are documented in this file.
 
+## [v0.2.4] - 2026-12-18
+
+### Bug Fixes
+- **Paseo plugin RPC method naming (#11)**: Renamed `next-prompt.settings.nativeClaude` → `next-prompt.settings.native_claude` and `next-prompt.settings.listModels` → `next-prompt.settings.list_models` to match Paseo SDK's `/^[a-z][a-z0-9._-]*$/` `defineRpc` validator (fixing plugin load failure on Paseo 0.19.1), and added a static contract check in `tests/test_paseo_turn.mjs`.
+
 ## [v0.2.3] - 2026-12-17
 
 ### New Host Integrations & Settings UI
