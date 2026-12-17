@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -299,6 +300,101 @@ func TestStatusHerdrModDisplay(t *testing.T) {
 		}
 		if !strings.Contains(out, "herdr mod      modified  ("+modDir+")") {
 			t.Fatalf("expected herdr mod modified in status:\n%s", out)
+		}
+	})
+}
+
+func TestStatusJSONReadOnlyAndNoSecretLeak(t *testing.T) {
+	testutil.ClearModelEnv(t)
+
+	t.Run("missing data dir stays absent and reports unconfigured", func(t *testing.T) {
+		root := t.TempDir()
+		dataDir := filepath.Join(root, "never-created")
+		a := store.App{Home: root, Data: dataDir}
+		t.Setenv("HOME", a.Home)
+		t.Setenv("NEXT_PROMPT_HOME", a.Data)
+
+		var code int
+		out, err := testutil.CaptureStdout(t, func() error {
+			code = run([]string{"status", "--json"})
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if code != 0 {
+			t.Fatalf("status --json exited %d, out:\n%s", code, out)
+		}
+		if platform.Exists(dataDir) {
+			t.Fatalf("status --json must be read-only, created %s", dataDir)
+		}
+		var payload statusPayloadJSON
+		if err := json.Unmarshal([]byte(out), &payload); err != nil {
+			t.Fatalf("invalid status --json: %v\n%s", err, out)
+		}
+		if payload.Configured || !payload.Enabled || payload.Paused || len(payload.Models) != 0 {
+			t.Fatalf("unexpected unconfigured payload: %+v", payload)
+		}
+		if len(payload.Providers) != len(setupProviderOrder) {
+			t.Fatalf("providers count = %d, want %d", len(payload.Providers), len(setupProviderOrder))
+		}
+		if payload.NativeClaude != "override" || payload.NativeClaudeBy != "default" {
+			t.Fatalf("unexpected native claude defaults: %q (%q)", payload.NativeClaude, payload.NativeClaudeBy)
+		}
+	})
+
+	t.Run("configured provider never leaks API key and reports pause and native policy", func(t *testing.T) {
+		a := store.App{Home: t.TempDir(), Data: t.TempDir()}
+		t.Setenv("HOME", a.Home)
+		t.Setenv("NEXT_PROMPT_HOME", a.Data)
+		t.Setenv("OPENAI_API_KEY", "sk-env-secret-should-never-appear")
+		secret := "sk-saved-deepseek-super-secret-value"
+		if err := a.MutateConfig(func(cfg store.Configuration) error {
+			cfg["model"] = json.RawMessage(`["deepseek:deepseek-chat"]`)
+			cfg["providers"] = json.RawMessage(`{"deepseek":{"base_url":"https://api.deepseek.com","api_key":"` + secret + `"}}`)
+			cfg["native_suggestions"] = json.RawMessage(`{"claude":"respect"}`)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Toggle("disabled", true); err != nil {
+			t.Fatal(err)
+		}
+
+		out, err := testutil.CaptureStdout(t, func() error {
+			if code := run([]string{"status", "--json"}); code != 0 {
+				return fmt.Errorf("exit %d", code)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(out, secret) || strings.Contains(out, "sk-env-secret") {
+			t.Fatalf("status --json leaked API key:\n%s", out)
+		}
+		var payload statusPayloadJSON
+		if err := json.Unmarshal([]byte(out), &payload); err != nil {
+			t.Fatalf("invalid status --json: %v\n%s", err, out)
+		}
+		if !payload.Configured || payload.Enabled || !payload.Paused || !payload.PauseViaFile {
+			t.Fatalf("unexpected status flags: %+v", payload)
+		}
+		if payload.ActiveProvider != "deepseek" || len(payload.Models) != 1 || payload.Models[0] != "deepseek:deepseek-chat" {
+			t.Fatalf("unexpected active model: %+v", payload)
+		}
+		if payload.NativeClaude != "respect" || payload.NativeClaudeBy != "config" {
+			t.Fatalf("unexpected native claude policy: %q (%q)", payload.NativeClaude, payload.NativeClaudeBy)
+		}
+		byID := map[string]statusProviderJSON{}
+		for _, p := range payload.Providers {
+			byID[p.ID] = p
+		}
+		if ds := byID["deepseek"]; ds.KeySource != "config" || !ds.HasSavedKey {
+			t.Fatalf("unexpected deepseek provider status: %+v", ds)
+		}
+		if oa := byID["openai"]; oa.KeySource != "env:OPENAI_API_KEY" || oa.HasSavedKey {
+			t.Fatalf("unexpected openai provider status: %+v", oa)
 		}
 	})
 }

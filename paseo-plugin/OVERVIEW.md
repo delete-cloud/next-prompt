@@ -19,7 +19,9 @@ Requires the next-prompt CLI, resolved in this exact order:
    - macOS and Linux: `/opt/homebrew/bin/next-prompt`, `/usr/local/bin/next-prompt`, `~/.local/bin/next-prompt`, and `~/go/bin/next-prompt`.
    - Windows: `%USERPROFILE%\.local\bin\next-prompt.exe`, `%USERPROFILE%\go\bin\next-prompt.exe`, `%USERPROFILE%\scoop\shims\next-prompt.exe`, and `%LOCALAPPDATA%\next-prompt\next-prompt.exe`.
 
-If none is executable (on Windows, if none is a regular file), the plugin reports `next-prompt binary not found` in the daemon log and shows no suggestions; there is no implicit Python fallback. `next-prompt install` keeps a copy of this plugin in `$NEXT_PROMPT_HOME/runtime/paseo-plugin` and registers that copy in Paseo's config. The model, its fallbacks and the model endpoint are next-prompt settings.
+If none is executable (on Windows, if none is a regular file), the plugin reports `next-prompt binary not found` in the daemon log and shows a setup card in **Settings > Plugins > Next prompt** with install instructions; there is no implicit Python fallback.
+
+Once the `next-prompt` CLI is installed on the daemon host, open **Settings > Plugins > Next prompt** on desktop, web, iOS, or Android to pick a provider (DeepSeek, Magpie, OpenAI, Anthropic, OpenRouter, Google Gemini, Moonshot, Z.ai, Ollama, or a custom endpoint), enter or clear the API key, choose or fetch a prediction model, test the connection, pause or resume suggestions, and adjust the Claude native suggestion policy. Credentials are sent to `next-prompt setup --api-key-stdin` on the daemon host and saved to owner-only `config.json` (`0600`); raw API keys are never returned to the Paseo client. `next-prompt install` keeps a copy of this plugin in `$NEXT_PROMPT_HOME/runtime/paseo-plugin` and registers that copy in Paseo's config.
 
 ## Data
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -300,6 +301,152 @@ func status(a store.App) error {
 		}
 	}
 	return nil
+}
+
+type statusProviderJSON struct {
+	ID               string   `json:"id"`
+	Protocol         string   `json:"protocol"`
+	DefaultProtocol  string   `json:"default_protocol"`
+	SavedProtocol    string   `json:"saved_protocol"`
+	DefaultBaseURL   string   `json:"default_base_url"`
+	SavedBaseURL     string   `json:"saved_base_url"`
+	EffectiveBaseURL string   `json:"effective_base_url"`
+	KeySource        string   `json:"key_source"`
+	HasSavedKey      bool     `json:"has_saved_key"`
+	DualAuth         bool     `json:"dual_auth"`
+	APIKeyEnvs       []string `json:"api_key_envs"`
+}
+
+type statusCache24hJSON struct {
+	HitRate float64 `json:"hit_rate"`
+	Summary string  `json:"summary"`
+}
+
+type statusPayloadJSON struct {
+	Version        string               `json:"version"`
+	DataDir        string               `json:"data_dir"`
+	Enabled        bool                 `json:"enabled"`
+	Paused         bool                 `json:"paused"`
+	PauseViaFile   bool                 `json:"pause_via_file"`
+	PauseEnv       string               `json:"pause_env"`
+	Configured     bool                 `json:"configured"`
+	ConfigError    string               `json:"config_error"`
+	Models         []string             `json:"models"`
+	ActiveProvider string               `json:"active_provider"`
+	Providers      []statusProviderJSON `json:"providers"`
+	NativeClaude   string               `json:"native_claude"`
+	NativeClaudeBy string               `json:"native_claude_origin"`
+	Cache24h       *statusCache24hJSON  `json:"cache_24h,omitempty"`
+}
+
+func providerStatusJSON(provider string, cfg store.Configuration) statusProviderJSON {
+	def := llm.Providers[provider]
+	entry, _, loadErr := engine.LoadProviderEntry(provider, cfg)
+	// Preserve a valid empty entry when an individual provider block is unreadable;
+	// config_error on the active model will surface the configuration failure.
+	if loadErr != nil {
+		entry = engine.ProviderConfig{}
+	}
+	proto := entry.Protocol
+	if proto == "" {
+		proto = def.Protocol
+	}
+	effURL := engine.EffectiveTargetBaseURL(provider, entry.BaseURL)
+	keySource := "none"
+	switch {
+	case entry.APIKey != "":
+		keySource = "config"
+	default:
+		if envName, _ := engine.DetectEnvAPIKey(provider); envName != "" && (provider == "custom" || engine.SameOrigin(effURL, def.BaseURL)) {
+			keySource = "env:" + envName
+		} else if def.DefaultAPIKey != "" {
+			keySource = "default"
+		}
+	}
+	envs := append([]string(nil), def.APIKeyEnv...)
+	if envs == nil {
+		envs = []string{}
+	}
+	return statusProviderJSON{
+		ID:               provider,
+		Protocol:         string(proto),
+		DefaultProtocol:  string(def.Protocol),
+		SavedProtocol:    string(entry.Protocol),
+		DefaultBaseURL:   engine.SanitizeBaseURL(def.BaseURL),
+		SavedBaseURL:     engine.SanitizeBaseURL(entry.BaseURL),
+		EffectiveBaseURL: engine.SanitizeBaseURL(effURL),
+		KeySource:        keySource,
+		HasSavedKey:      entry.APIKey != "",
+		DualAuth:         entry.DualAuth,
+		APIKeyEnvs:       envs,
+	}
+}
+
+func statusJSON(a store.App) error {
+	cfg, err := a.LoadConfig()
+	if err != nil {
+		return err
+	}
+	paused, viaFile, pauseEnv := pauseDetail(a)
+	models := engine.ModelChain(cfg)
+	if models == nil {
+		models = []string{}
+	}
+	activeProvider := ""
+	configured := false
+	configError := ""
+	if len(models) > 0 {
+		target, err := engine.ConfiguredTarget(models[0], cfg)
+		if err != nil {
+			configError = err.Error()
+		} else {
+			activeProvider = target.Provider
+			if _, _, _, err := llm.Resolve(target); err != nil {
+				configError = err.Error()
+			} else {
+				configured = true
+			}
+		}
+	}
+	providers := make([]statusProviderJSON, 0, len(setupProviderOrder))
+	for _, p := range setupProviderOrder {
+		providers = append(providers, providerStatusJSON(p, cfg))
+	}
+	claudePolicy, claudeOrigin := store.ResolveNativePolicy(cfg, store.EntryAdapter, "claude", nil)
+	payload := statusPayloadJSON{
+		Version:        resolveVersion(),
+		DataDir:        a.Data,
+		Enabled:        !paused,
+		Paused:         paused,
+		PauseViaFile:   viaFile,
+		PauseEnv:       pauseEnv,
+		Configured:     configured,
+		ConfigError:    configError,
+		Models:         models,
+		ActiveProvider: activeProvider,
+		Providers:      providers,
+		NativeClaude:   string(claudePolicy),
+		NativeClaudeBy: claudeOrigin,
+	}
+	if _, events, err := a.EventsWithEval(); err == nil {
+		var dayCache eval.CacheTotals
+		day := store.Timestamp(time.Now().Add(-24 * time.Hour))
+		for _, e := range events {
+			if store.Str(e["kind"]) == "prediction" && store.Number(e["ts"], 0) >= day {
+				dayCache.Add(eval.RecordUsage(e["usage"]))
+			}
+		}
+		if dayCache.TotalInput() > 0 {
+			rate, _ := dayCache.HitRate()
+			payload.Cache24h = &statusCache24hJSON{
+				HitRate: rate,
+				Summary: dayCache.Summary("pred"),
+			}
+		}
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetEscapeHTML(false)
+	return enc.Encode(payload)
 }
 
 func herdrStatusLabel(status install.HerdrModStatus) string {

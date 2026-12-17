@@ -2,8 +2,10 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -185,6 +187,10 @@ func ResolveModelsTarget(provider, primary string, cfg store.Configuration) (llm
 }
 
 func Models(a store.App, options []string, provider string, all bool) error {
+	return ModelsWithJSON(a, options, provider, all, false)
+}
+
+func ModelsWithJSON(a store.App, options []string, provider string, all, jsonOut bool) error {
 	cfg, err := a.LoadConfig()
 	if err != nil {
 		return err
@@ -248,6 +254,37 @@ func Models(a store.App, options []string, provider string, all bool) error {
 		if len(groups) != 0 {
 			shown = groups
 		}
+	}
+	if jsonOut {
+		type modelItemJSON struct {
+			ID          string `json:"id"`
+			DisplayID   string `json:"display_id"`
+			DisplayName string `json:"display_name"`
+			Role        string `json:"role,omitempty"`
+		}
+		outItems := make([]modelItemJSON, 0, len(shown))
+		for _, item := range shown {
+			role := ""
+			switch marks[item.ID] {
+			case "*":
+				role = "primary"
+			case "f":
+				role = "fallback"
+			}
+			outItems = append(outItems, modelItemJSON{
+				ID:          item.ID,
+				DisplayID:   formatDisplayID(item.ID),
+				DisplayName: item.DisplayName,
+				Role:        role,
+			})
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetEscapeHTML(false)
+		return enc.Encode(map[string]any{
+			"provider": target.Provider,
+			"total":    len(items),
+			"models":   outItems,
+		})
 	}
 	for _, item := range shown {
 		fmt.Printf("%s %-58s %s\n", store.StringOr(marks[item.ID], " "), formatDisplayID(item.ID), item.DisplayName)

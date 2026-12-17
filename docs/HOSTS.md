@@ -60,7 +60,8 @@ Verify manual overrides and Custom ACP in a fresh session. They have no managed 
 1. Start Paseo once so `~/.paseo/config.json` exists. Set `PASEO_HOME` for a different directory. Installation skips registration if the file is missing.
 2. Run `next-prompt install --only paseo`. It writes the embedded plugin to `$NEXT_PROMPT_HOME/runtime/paseo-plugin`, backs up the config under `$NEXT_PROMPT_HOME/backups/` and registers `plugins.next-prompt`. The first install sets `enabled: true`. Reinstalling preserves an existing disabled state.
 3. **Enable plugins and restart Paseo.** The global switch defaults to off and the installer leaves it alone. Enable it in Paseo Settings or set `"pluginsEnabled": true` at the top level of the config. Check that `plugins.next-prompt.enabled` is also true.
-4. Check `$PASEO_HOME/daemon.log` for `"pluginId":"next-prompt"` and `[paseo] Plugin ready`, then complete a turn. `status` checks the configuration on disk.
+4. **Configure API key and model right in Paseo (desktop or mobile).** Open **Settings > Plugins > Next prompt** to choose a provider (DeepSeek, Magpie, OpenAI, Anthropic, OpenRouter, Google Gemini, Moonshot, Z.ai, Ollama, or custom), enter your API key (saved to owner-only `config.json` via `next-prompt setup --api-key-stdin` and never sent back to the client), pick or fetch a model, test the connection, pause/resume suggestions, or adjust the Claude policy.
+5. Check `$PASEO_HOME/daemon.log` for `"pluginId":"next-prompt"` and `[paseo] Plugin ready`, then complete a turn. `status` checks the configuration on disk.
 
 See the [Paseo plugin overview](../paseo-plugin/OVERVIEW.md) for binary lookup order, lifecycle and data handling.
 

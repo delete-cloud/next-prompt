@@ -1,4 +1,5 @@
 import type { PluginButtonRegistration, PluginClientContext } from "@getpaseo/plugin/client";
+import { NextPromptSettingsScreen } from "./client/settings";
 import { suggestionAccepted, suggestionFeed, type Suggestion } from "./shared/suggestions";
 
 const MAX_ACCEPTED = 500;
@@ -61,6 +62,13 @@ export default function contribute(client: PluginClientContext) {
     pills.set(agentId, { id, registration });
   };
 
+  const removeSettings = client.addSettingsScreen({
+    id: "next-prompt-settings",
+    title: "Next prompt",
+    icon: "Sparkles",
+    Component: NextPromptSettingsScreen,
+  });
+
   const stop = client.subscribe(suggestionFeed, {}, (event) => {
     if (event.type === "snapshot") {
       const keep = new Set(event.items.map((item) => item.agentId));
@@ -75,6 +83,7 @@ export default function contribute(client: PluginClientContext) {
 
   return () => {
     stop();
+    removeSettings();
     for (const agentId of [...pills.keys()]) clear(agentId);
     accepted.clear();
   };

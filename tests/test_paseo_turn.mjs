@@ -86,6 +86,101 @@ if (mode === "answer" || mode === "suggestion" || mode === "record") {
 	};
 	waitGc();
 	setTimeout(() => {}, 30000);
+} else if (mode === "settings-ready") {
+	let stdin = "";
+	process.stdin.setEncoding("utf8");
+	process.stdin.on("data", (c) => { stdin += c; });
+	process.stdin.on("end", () => {
+		const cmd = args[0];
+		writeAtomic("recorded-" + cmd + ".json", JSON.stringify({ args, stdin, shimKeys }));
+		if (cmd === "status" && args.includes("--json")) {
+			process.stdout.write(JSON.stringify({
+				version: "0.2.3-dev+test",
+				data_dir: "/tmp/np",
+				enabled: true,
+				paused: false,
+				pause_via_file: false,
+				pause_env: "",
+				configured: true,
+				config_error: "",
+				models: ["deepseek:deepseek-chat"],
+				active_provider: "deepseek",
+				providers: [{
+					id: "deepseek",
+					protocol: "chat",
+					default_protocol: "chat",
+					saved_protocol: "",
+					default_base_url: "https://api.deepseek.com",
+					saved_base_url: "https://api.deepseek.com",
+					effective_base_url: "https://api.deepseek.com",
+					key_source: "config",
+					has_saved_key: true,
+					dual_auth: false,
+					api_key_envs: ["DEEPSEEK_API_KEY"],
+				}],
+				native_claude: "override",
+				native_claude_origin: "default",
+				cache_24h: { hit_rate: 66.5, summary: "66.5% hit (100/150 tok across 2 preds, avg 25 uncached/pred)" },
+			}) + "\\n");
+		} else if (cmd === "setup") {
+			process.stdout.write("Probing deepseek:deepseek-chat...\\nProbe OK (320ms, 5 out-tok)\\nSaved configuration\\n");
+		} else if (cmd === "off") {
+			process.stdout.write("paused\\n");
+		} else if (cmd === "on") {
+			process.stdout.write("enabled\\n");
+		} else if (cmd === "probe") {
+			process.stdout.write("deepseek:deepseek-chat  310ms  run tests\\n");
+		} else if (cmd === "native") {
+			process.stdout.write("claude: respect\\n");
+		} else if (cmd === "models") {
+			process.stdout.write(JSON.stringify({
+				provider: "deepseek",
+				total: 2,
+				models: [
+					{ id: "deepseek-chat", display_id: "deepseek:deepseek-chat", display_name: "DeepSeek Chat", role: "primary" },
+					{ id: "deepseek-reasoner", display_id: "deepseek:deepseek-reasoner", display_name: "" },
+				],
+			}) + "\\n");
+		} else if (cmd === "version") {
+			process.stdout.write("next-prompt 0.2.3-dev+test\\n");
+		}
+		writePid();
+	});
+} else if (mode === "settings-outdated") {
+	if (args[0] === "status" && args.includes("--json")) {
+		process.stderr.write("next-prompt status: error: flag provided but not defined: -json\\n");
+		process.exitCode = 2;
+	} else if (args[0] === "version") {
+		process.stdout.write("next-prompt 0.2.2\\n");
+	}
+	writePid();
+} else if (mode === "settings-setup-fail-echo") {
+	let stdin = "";
+	process.stdin.setEncoding("utf8");
+	process.stdin.on("data", (c) => { stdin += c; });
+	process.stdin.on("end", () => {
+		if (args[0] === "setup") {
+			process.stderr.write("probe failed: upstream rejected " + stdin.trim() + "\\n");
+			process.exitCode = 1;
+		} else if (args[0] === "status") {
+			process.stdout.write(JSON.stringify({
+				version: "0.2.3-dev+test",
+				data_dir: "/tmp/np",
+				enabled: true,
+				paused: false,
+				pause_via_file: false,
+				pause_env: "",
+				configured: false,
+				config_error: "",
+				models: [],
+				active_provider: "",
+				providers: [],
+				native_claude: "override",
+				native_claude_origin: "default",
+			}) + "\\n");
+		}
+		writePid();
+	});
 } else {
 	process.exitCode = 2;
 	writePid();
@@ -96,7 +191,7 @@ if (WIN) {
 	// spawns without one. So the core is node.exe itself: turnEnded runs `<core> turn`, turnStarted runs
 	// `<core> turn-start`, accepted runs `<core> accepted <id> --via paseo`, and with cwd set to dir,
 	// node.exe runs the stub saved under each subcommand name.
-	for (const sub of ["turn", "turn-start", "accepted"]) writeFileSync(join(dir, sub), stubJs);
+	for (const sub of ["turn", "turn-start", "accepted", "status", "version", "setup", "on", "off", "probe", "native", "models"]) writeFileSync(join(dir, sub), stubJs);
 	process.chdir(dir);
 	process.env.NEXT_PROMPT_BIN = process.execPath;
 } else {
@@ -109,6 +204,7 @@ if (WIN) {
 }
 process.env.NP_STUB_DIR = dir;
 const turnTsUrl = pathToFileURL(join(repo, "paseo-plugin/server/turn.ts")).href;
+const settingsServerTsUrl = pathToFileURL(join(repo, "paseo-plugin/server/settings.ts")).href;
 const serverTsUrl = pathToFileURL(join(repo, "paseo-plugin/index.server.ts")).href;
 const clientTsxUrl = pathToFileURL(join(repo, "paseo-plugin/index.client.tsx")).href;
 const suggestionsVirtualUrl =
@@ -117,6 +213,21 @@ const suggestionsVirtualUrl =
 		'export const suggestionFeed = { name: "next-prompt.feed" };\n' +
 			'export const suggestionAccepted = { name: "next-prompt.accepted" };\n',
 	);
+const settingsSharedVirtualUrl =
+	"data:text/javascript," +
+	encodeURIComponent(
+		'export const settingsGet = { name: "next-prompt.settings.get" };\n' +
+			'export const settingsToggle = { name: "next-prompt.settings.toggle" };\n' +
+			'export const settingsSave = { name: "next-prompt.settings.save" };\n' +
+			'export const settingsProbe = { name: "next-prompt.settings.probe" };\n' +
+			'export const settingsNativeClaude = { name: "next-prompt.settings.nativeClaude" };\n' +
+			'export const settingsListModels = { name: "next-prompt.settings.listModels" };\n' +
+			'export const CoreStatusSchema = { safeParse(v) { return v && typeof v === "object" && typeof v.version === "string" && Array.isArray(v.models) && Array.isArray(v.providers) ? { success: true, data: v } : { success: false }; } };\n' +
+			'export const ModelChoiceSchema = { safeParse(v) { return v && typeof v === "object" && typeof v.id === "string" && typeof v.display_id === "string" ? { success: true, data: v } : { success: false }; } };\n',
+	);
+const settingsClientVirtualUrl =
+	"data:text/javascript," +
+	encodeURIComponent("export function NextPromptSettingsScreen() { return null; }\n");
 const turnMod = await import(turnTsUrl);
 const { readTurns, resolveCoreCommand, turnEnded, turnStarted, accepted } = turnMod;
 
@@ -538,7 +649,14 @@ try {
 		resolve(specifier, context, nextResolve) {
 			if (context.parentURL === serverTsUrl || context.parentURL === clientTsxUrl) {
 				if (specifier === "./server/turn") return { url: turnTsUrl, shortCircuit: true };
+				if (specifier === "./server/settings") return { url: settingsServerTsUrl, shortCircuit: true };
 				if (specifier === "./shared/suggestions") return { url: suggestionsVirtualUrl, shortCircuit: true };
+				if (specifier === "./shared/settings") return { url: settingsSharedVirtualUrl, shortCircuit: true };
+				if (specifier === "./client/settings") return { url: settingsClientVirtualUrl, shortCircuit: true };
+			}
+			if (context.parentURL === settingsServerTsUrl) {
+				if (specifier === "./turn") return { url: turnTsUrl, shortCircuit: true };
+				if (specifier === "../shared/settings") return { url: settingsSharedVirtualUrl, shortCircuit: true };
 			}
 			return nextResolve(specifier, context);
 		},
@@ -769,6 +887,125 @@ try {
 				);
 			}
 
+			// Settings RPCs registration & behavior
+			{
+				for (const rpcName of [
+					"next-prompt.settings.get",
+					"next-prompt.settings.toggle",
+					"next-prompt.settings.save",
+					"next-prompt.settings.probe",
+					"next-prompt.settings.nativeClaude",
+					"next-prompt.settings.listModels",
+				]) {
+					check(handlers.has(rpcName), `index.server.ts registers ${rpcName} RPC`);
+				}
+
+				writeFileSync(join(dir, "mode"), "settings-ready");
+				const ready = await handlers.get("next-prompt.settings.get")({});
+				check(
+					ready.cliState === "ready" && ready.version === "0.2.3-dev+test" && ready.status?.active_provider === "deepseek" && ready.status?.providers?.length === 1,
+					"settings.get parses status --json when CLI is ready",
+				);
+
+				// settings.save passes API key via --api-key-stdin and NEVER in argv
+				rmSync(join(dir, "recorded-setup.json"), { force: true });
+				const testSecret = "sk-paseo-secret-never-in-argv";
+				const saveRes = await handlers.get("next-prompt.settings.save")({
+					provider: "deepseek",
+					model: "deepseek-chat",
+					baseUrl: "https://api.deepseek.com",
+					apiKey: testSecret,
+				});
+				const setupRec = JSON.parse(readFileSync(join(dir, "recorded-setup.json"), "utf8"));
+				check(
+					saveRes.ok === true &&
+						setupRec.args.includes("--api-key-stdin") &&
+						!setupRec.args.some((a) => String(a).includes(testSecret)) &&
+						setupRec.stdin.trim() === testSecret &&
+						setupRec.shimKeys.length === 0,
+					"settings.save delivers API key via stdin only, never argv, and strips NEXT_PROMPT_SHIM",
+				);
+
+				// Rejects newline in API key and simultaneous apiKey + clearApiKey
+				const nlRes = await handlers.get("next-prompt.settings.save")({
+					provider: "deepseek",
+					model: "deepseek-chat",
+					apiKey: "sk-line1\nsk-line2",
+				});
+				const bothRes = await handlers.get("next-prompt.settings.save")({
+					provider: "deepseek",
+					model: "deepseek-chat",
+					apiKey: "sk-abc",
+					clearApiKey: true,
+				});
+				check(!nlRes.ok && !bothRes.ok, "settings.save rejects multi-line API keys and conflicting apiKey + clearApiKey");
+
+				// clearApiKey + skipProbe flags
+				rmSync(join(dir, "recorded-setup.json"), { force: true });
+				const clearRes = await handlers.get("next-prompt.settings.save")({
+					provider: "deepseek",
+					model: "deepseek-chat",
+					clearApiKey: true,
+					skipProbe: true,
+				});
+				const clearRec = JSON.parse(readFileSync(join(dir, "recorded-setup.json"), "utf8"));
+				check(
+					clearRes.ok === true && clearRec.args.includes("--clear-api-key") && clearRec.args.includes("--no-probe"),
+					"settings.save forwards --clear-api-key and --no-probe",
+				);
+
+				// Redacts secret if CLI stderr echoes it on failure
+				writeFileSync(join(dir, "mode"), "settings-setup-fail-echo");
+				const failRes = await handlers.get("next-prompt.settings.save")({
+					provider: "deepseek",
+					model: "deepseek-chat",
+					apiKey: "sk-must-be-redacted-999",
+				});
+				check(
+					failRes.ok === false && !failRes.message.includes("sk-must-be-redacted-999") && failRes.message.includes("[redacted]"),
+					"settings.save redacts API key if CLI failure output echoes it",
+				);
+
+				// toggle, probe, nativeClaude, listModels
+				writeFileSync(join(dir, "mode"), "settings-ready");
+				rmSync(join(dir, "recorded-off.json"), { force: true });
+				const toggleRes = await handlers.get("next-prompt.settings.toggle")({ enabled: false });
+				const offRec = JSON.parse(readFileSync(join(dir, "recorded-off.json"), "utf8"));
+				check(toggleRes.ok === true && offRec.args[0] === "off", "settings.toggle invokes next-prompt off/on");
+
+				const probeRes = await handlers.get("next-prompt.settings.probe")({});
+				check(probeRes.ok === true && probeRes.output.includes("deepseek:deepseek-chat"), "settings.probe invokes next-prompt probe --runs 1");
+
+				rmSync(join(dir, "recorded-native.json"), { force: true });
+				const nativeRes = await handlers.get("next-prompt.settings.nativeClaude")({ policy: "respect" });
+				const nativeRec = JSON.parse(readFileSync(join(dir, "recorded-native.json"), "utf8"));
+				check(
+					nativeRes.ok === true && JSON.stringify(nativeRec.args) === JSON.stringify(["native", "claude", "respect"]),
+					"settings.nativeClaude invokes next-prompt native claude <policy>",
+				);
+
+				const modelsRes = await handlers.get("next-prompt.settings.listModels")({ provider: "deepseek" });
+				check(
+					modelsRes.ok === true && modelsRes.models.length === 2 && modelsRes.models[0].id === "deepseek-chat",
+					"settings.listModels parses models --provider <p> --all --json",
+				);
+
+				// Outdated CLI (<= 0.2.2 without status --json)
+				writeFileSync(join(dir, "mode"), "settings-outdated");
+				const outdated = await handlers.get("next-prompt.settings.get")({});
+				check(
+					outdated.cliState === "outdated" && outdated.version === "0.2.2",
+					"settings.get reports cliState=outdated with version on older CLI without --json",
+				);
+
+				// Missing CLI
+				const prevBin = process.env.NEXT_PROMPT_BIN;
+				process.env.NEXT_PROMPT_BIN = join(dir, "definitely-missing-next-prompt-bin");
+				const missing = await handlers.get("next-prompt.settings.get")({});
+				process.env.NEXT_PROMPT_BIN = prevBin;
+				check(missing.cliState === "missing" && missing.status === null, "settings.get reports cliState=missing when binary does not exist");
+			}
+
 			liveSub.abort();
 			cleanupServer();
 		}
@@ -777,6 +1014,8 @@ try {
 		{
 			let feedCallback = null;
 			let stopped = false;
+			let settingsReg = null;
+			let settingsRemoved = false;
 			const activePills = new Map();
 			const rpcCalls = [];
 			const composers = new Map();
@@ -788,6 +1027,10 @@ try {
 				return composers.get(agentId);
 			};
 			const mockClient = {
+				addSettingsScreen(cfg) {
+					settingsReg = cfg;
+					return () => { settingsRemoved = true; };
+				},
 				addComposerPill(cfg) {
 					const entry = { cfg, removed: false, remove() { entry.removed = true; activePills.delete(cfg.agentId); } };
 					activePills.set(cfg.agentId, entry);
@@ -851,7 +1094,23 @@ try {
 			check(rpcCalls.length === beforeBulk + 502, "accepted FIFO cap evicts oldest id once >500 entries accumulate");
 
 			cleanupClient();
+			check(
+				settingsReg?.id === "next-prompt-settings" &&
+					settingsReg?.title === "Next prompt" &&
+					typeof settingsReg?.Component === "function" &&
+					settingsRemoved,
+				"index.client.tsx registers addSettingsScreen and removes it on cleanup",
+			);
 			check(stopped && activePills.size === 0, "client cleanup stops subscription and removes all active pills");
+
+			// Static cross-platform safety check for paseo-plugin/client/settings.tsx (iOS/Android/Web/Desktop)
+			const settingsSrc = readFileSync(join(repo, "paseo-plugin/client/settings.tsx"), "utf8");
+			check(
+				!/\b(document|window|localStorage|navigator)\.|className=|onClick=|<div\b|<span\b|<input\b|<button\b/.test(settingsSrc) &&
+					settingsSrc.includes("secureTextEntry={true}") &&
+					settingsSrc.includes("@getpaseo/plugin/client/ui"),
+				"paseo-plugin/client/settings.tsx uses native Paseo UI with secureTextEntry and zero DOM globals",
+			);
 		}
 	} finally {
 		loaderHook.deregister();
