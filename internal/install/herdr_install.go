@@ -372,32 +372,32 @@ func installOrRefreshHerdrMod(a store.App, explicit, refreshOnly bool) (string, 
 		manifest.Files[asset.name] = store.SHA256Hex(asset.data)
 		plannedNames[path.Clean(asset.name)] = struct{}{}
 	}
-	keptObsolete, err := pruneObsoleteHerdrFiles(modDir, existing, plannedNames)
-	if err != nil {
-		return "", false, err
-	}
+	keptObsolete, pruneErr := pruneObsoleteHerdrFiles(a, modDir, existing, plannedNames)
 	for name, hash := range keptObsolete {
 		manifest.Files[name] = hash
 	}
 	encoded, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
-		return "", false, err
+		return "", false, errors.Join(err, pruneErr)
 	}
 	if beforeHerdrFileWrite != nil {
 		beforeHerdrFileWrite(herdrModManifestName, filepath.Join(modDir, herdrModManifestName))
 	}
-	if err := writeHerdrModFile(a, herdrModManifestName, append(encoded, '\n'), 0600, manifestState); err != nil {
+	writeErr := writeHerdrModFile(a, herdrModManifestName, append(encoded, '\n'), 0600, manifestState)
+	if err := errors.Join(writeErr, pruneErr); err != nil {
 		return "", false, err
 	}
 	return "installed in: " + modDir + " (restart Herdr to activate)", true, nil
 }
 
-func pruneObsoleteHerdrFiles(modDir string, existing *runtimeManifest, planned map[string]struct{}) (map[string]string, error) {
+func pruneObsoleteHerdrFiles(a store.App, modDir string, existing *runtimeManifest, planned map[string]struct{}) (map[string]string, error) {
 	if !isManagedManifest(existing) {
 		return nil, nil
 	}
+	anchor := HerdrAppHome(a)
 	kept := make(map[string]string)
 	dirs := map[string]struct{}{}
+	var errs []error
 	for name, expectedHash := range existing.Files {
 		clean := path.Clean(name)
 		if _, keep := planned[clean]; keep {
@@ -405,13 +405,17 @@ func pruneObsoleteHerdrFiles(modDir string, existing *runtimeManifest, planned m
 		}
 		if clean == "." || !filepath.IsLocal(filepath.FromSlash(clean)) ||
 			runtime.GOOS == "windows" && strings.ContainsRune(clean, '\\') {
-			return nil, fmt.Errorf("herdr manifest contains invalid obsolete path %q", name)
+			kept[name] = expectedHash
+			errs = append(errs, fmt.Errorf("herdr manifest contains invalid obsolete path %q", name))
+			continue
 		}
-		removed, preserved, err := platform.RemoveVerifiedRegularFile(modDir, clean, func(data []byte) bool {
+		removed, preserved, err := platform.RemoveVerifiedRegularFile(anchor, "mods/next-prompt/"+clean, func(data []byte) bool {
 			return store.SHA256Hex(data) == expectedHash
 		})
 		if err != nil {
-			return nil, fmt.Errorf("prune obsolete herdr asset %s: %w", clean, err)
+			kept[clean] = expectedHash
+			errs = append(errs, fmt.Errorf("prune obsolete herdr asset %s: %w", clean, err))
+			continue
 		}
 		if preserved {
 			kept[clean] = expectedHash
@@ -435,11 +439,11 @@ func pruneObsoleteHerdrFiles(modDir string, existing *runtimeManifest, planned m
 		return strings.Compare(y, x)
 	})
 	for _, d := range dirList {
-		if err := platform.RemoveEmptyDirWithin(modDir, d); err != nil {
-			return nil, fmt.Errorf("prune empty herdr directory %s: %w", d, err)
+		if err := platform.RemoveEmptyDirWithin(anchor, "mods/next-prompt/"+d); err != nil {
+			errs = append(errs, fmt.Errorf("prune empty herdr directory %s: %w", d, err))
 		}
 	}
-	return kept, nil
+	return kept, errors.Join(errs...)
 }
 
 // herdrGeneratedFiles are editor-support files Herdr itself writes inside a mod directory.

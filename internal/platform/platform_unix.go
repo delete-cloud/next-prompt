@@ -183,9 +183,13 @@ func readAllFD(fd int) ([]byte, error) {
 	}
 }
 
-// RemoveVerifiedRegularFile opens rel strictly inside root without following symlinks,
-// reads from the opened descriptor, verifies match(content), re-checks directory-entry
-// identity under the pinned parent directory descriptor, and unlinks via unlinkat.
+// RemoveVerifiedRegularFile opens rel strictly inside root without following symlinks on any
+// intermediate segment or leaf, reads from the opened descriptor, verifies match(content),
+// re-checks directory-entry identity (Dev, Ino, Size, Mtime, Ctime) under the pinned parent
+// directory descriptor while holding the file descriptor open, and unlinks via unlinkat.
+// Cooperating next-prompt writers are serialized by the caller's installer lock; descriptor-pinned
+// openat/unlinkat eliminates symlink directory-escape races, while POSIX itself offers no atomic
+// conditional-unlink syscall against uncoordinated same-directory external replacement.
 // Returns (true, false, nil) if removed, (false, true, nil) if preserved (modified or non-regular),
 // (false, false, nil) if already absent, or an error on I/O, symlink-ancestor, or concurrent swap.
 func RemoveVerifiedRegularFile(root, rel string, match func([]byte) bool) (removed bool, preserved bool, err error) {
@@ -233,7 +237,7 @@ func RemoveVerifiedRegularFile(root, rel string, match func([]byte) bool) (remov
 		}
 		return false, false, err
 	}
-	if atSt.Dev != fSt.Dev || atSt.Ino != fSt.Ino || atSt.Size != fSt.Size {
+	if atSt.Dev != fSt.Dev || atSt.Ino != fSt.Ino || atSt.Size != fSt.Size || atSt.Mtim != fSt.Mtim || atSt.Ctim != fSt.Ctim {
 		return false, false, fmt.Errorf("%s changed concurrently during prune", rel)
 	}
 	if err := unix.Unlinkat(parentFD, leaf, 0); err != nil {

@@ -55,6 +55,19 @@ func TestRemoveVerifiedRegularFileAndEmptyDirs(t *testing.T) {
 		t.Fatalf("modified file damaged: (%q, %v)", string(got), rerr)
 	}
 
+	// 2b. Preserves a directory at the leaf path without error (both Unix and Windows).
+	dirLeaf := filepath.Join(root, "became-dir")
+	if err := os.MkdirAll(dirLeaf, 0700); err != nil {
+		t.Fatal(err)
+	}
+	removed, preserved, err = RemoveVerifiedRegularFile(root, "became-dir", func([]byte) bool { return true })
+	if err != nil || removed || !preserved {
+		t.Fatalf("RemoveVerifiedRegularFile(dirLeaf) = (%v, %v, %v), want (false, true, nil)", removed, preserved, err)
+	}
+	if !Exists(dirLeaf) {
+		t.Fatal("directory leaf was removed")
+	}
+
 	// 3. Rejects path traversal.
 	if _, _, err := RemoveVerifiedRegularFile(root, "../escape.txt", func([]byte) bool { return true }); err == nil {
 		t.Fatal("expected path traversal error")

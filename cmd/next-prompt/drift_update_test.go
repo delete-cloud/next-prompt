@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -210,7 +211,20 @@ func TestUpdateCheckAgainstLocalServer(t *testing.T) {
 
 	t.Run("ignores NEXT_PROMPT_BIN when determining install origin and upgrade path", func(t *testing.T) {
 		withVersion(t, "0.2.2")
-		t.Setenv("NEXT_PROMPT_BIN", "/opt/homebrew/Caskroom/next-prompt/0.2.2/next-prompt")
+		// Create a real executable inside a simulated Caskroom directory so InstallExecutablePath()
+		// would actually accept it if runUpdateCheck mistakenly consulted NEXT_PROMPT_BIN.
+		fakeBinName := "next-prompt"
+		if runtime.GOOS == "windows" {
+			fakeBinName = "next-prompt.exe"
+		}
+		fakeCaskBin := filepath.Join(t.TempDir(), "Caskroom", "next-prompt", "0.2.2", fakeBinName)
+		if err := os.MkdirAll(filepath.Dir(fakeCaskBin), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(fakeCaskBin, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("NEXT_PROMPT_BIN", fakeCaskBin)
 		withReleaseServer(t, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Location", "/delete-cloud/next-prompt/releases/tag/v0.2.3")
 			w.WriteHeader(http.StatusFound)

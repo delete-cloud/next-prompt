@@ -293,37 +293,95 @@ func BrokenPipeExitCode(error) (int, bool) { return 0, false }
 
 func SignalExitStatus(*exec.ExitError, func()) (int, bool) { return 0, false }
 
-func verifyWindowsNonReparseDirChain(root string, dirs []string) (string, bool, error) {
-	cur := filepath.Clean(root)
-	checkDir := func(p string) (bool, error) {
+func finalPathByHandle(h windows.Handle) (string, error) {
+	buf := make([]uint16, 512)
+	for {
+		n, err := windows.GetFinalPathNameByHandle(h, &buf[0], uint32(len(buf)), 0)
+		if err != nil {
+			return "", err
+		}
+		if int(n) < len(buf) {
+			return windows.UTF16ToString(buf[:n]), nil
+		}
+		buf = make([]uint16, n+1)
+	}
+}
+
+// pinWindowsNonReparseDirChain opens root and every intermediate directory handle without
+// FILE_SHARE_DELETE and with FILE_FLAG_OPEN_REPARSE_POINT, keeping every handle open until the
+// caller invokes closeAll. While held open, the Windows kernel prevents any process from
+// renaming, deleting, or replacing those directories with a junction or symlink.
+func pinWindowsNonReparseDirChain(root string, dirs []string) (parentPath string, rootFinal string, closeAll func(), exists bool, err error) {
+	var handles []windows.Handle
+	cleanup := func() {
+		for i := len(handles) - 1; i >= 0; i-- {
+			_ = windows.CloseHandle(handles[i])
+		}
+	}
+	openDir := func(p string) (windows.Handle, bool, error) {
 		ptr, err := windows.UTF16PtrFromString(windowsLongPath(p))
 		if err != nil {
-			return false, err
+			return 0, false, err
 		}
-		attrs, err := windows.GetFileAttributes(ptr)
+		h, err := windows.CreateFile(
+			ptr,
+			windows.FILE_READ_ATTRIBUTES,
+			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
+			nil,
+			windows.OPEN_EXISTING,
+			windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT,
+			0,
+		)
 		if err != nil {
 			if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
-				return false, nil
+				return 0, false, nil
 			}
-			return false, err
+			return 0, false, err
 		}
-		if attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || attrs&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
-			return false, fmt.Errorf("%s is not a regular directory", p)
+		var info windows.ByHandleFileInformation
+		if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+			_ = windows.CloseHandle(h)
+			return 0, false, err
 		}
-		return true, nil
+		if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 ||
+			info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+			_ = windows.CloseHandle(h)
+			return 0, false, fmt.Errorf("%s is not a regular directory", p)
+		}
+		return h, true, nil
 	}
-	ok, err := checkDir(cur)
+
+	cur := filepath.Clean(root)
+	h, ok, err := openDir(cur)
 	if err != nil || !ok {
-		return "", ok, err
+		return "", "", func() {}, ok, err
 	}
+	handles = append(handles, h)
+	rootFinal, err = finalPathByHandle(h)
+	if err != nil {
+		cleanup()
+		return "", "", func() {}, false, err
+	}
+	expectedPrefix := strings.TrimRight(rootFinal, `\`) + `\`
 	for _, seg := range dirs {
 		cur = filepath.Join(cur, seg)
-		ok, err = checkDir(cur)
+		dh, ok, err := openDir(cur)
 		if err != nil || !ok {
-			return "", ok, err
+			cleanup()
+			return "", "", func() {}, ok, err
+		}
+		handles = append(handles, dh)
+		df, err := finalPathByHandle(dh)
+		if err != nil {
+			cleanup()
+			return "", "", func() {}, false, err
+		}
+		if !strings.HasPrefix(strings.ToLower(df), strings.ToLower(expectedPrefix)) {
+			cleanup()
+			return "", "", func() {}, false, fmt.Errorf("%s escaped root directory %s", cur, root)
 		}
 	}
-	return cur, true, nil
+	return cur, rootFinal, cleanup, true, nil
 }
 
 func readAllWindowsHandle(h windows.Handle) ([]byte, error) {
@@ -347,18 +405,21 @@ func readAllWindowsHandle(h windows.Handle) ([]byte, error) {
 	}
 }
 
-// RemoveVerifiedRegularFile opens rel strictly inside root with FILE_FLAG_OPEN_REPARSE_POINT
-// and without write/delete sharing, verifies match(content) from the opened handle, and marks
-// that exact handle for deletion via FileDispositionInfo.
+// RemoveVerifiedRegularFile pins root and every intermediate directory handle (blocking
+// concurrent rename/delete/junction swaps), opens rel with FILE_FLAG_OPEN_REPARSE_POINT and
+// without write/delete sharing, verifies the handle resolves inside root, verifies match(content)
+// from the opened handle, and marks that exact handle for deletion via FileDispositionInfo.
 func RemoveVerifiedRegularFile(root, rel string, match func([]byte) bool) (removed bool, preserved bool, err error) {
 	parts, err := splitSafeRelativePath(rel)
 	if err != nil {
 		return false, false, err
 	}
-	parentDir, exists, err := verifyWindowsNonReparseDirChain(root, parts[:len(parts)-1])
+	parentDir, rootFinal, closeDirs, exists, err := pinWindowsNonReparseDirChain(root, parts[:len(parts)-1])
 	if err != nil || !exists {
 		return false, false, err
 	}
+	defer closeDirs()
+
 	target := filepath.Join(parentDir, parts[len(parts)-1])
 	ptr, err := windows.UTF16PtrFromString(windowsLongPath(target))
 	if err != nil {
@@ -370,7 +431,7 @@ func RemoveVerifiedRegularFile(root, rel string, match func([]byte) bool) (remov
 		windows.FILE_SHARE_READ,
 		nil,
 		windows.OPEN_EXISTING,
-		windows.FILE_FLAG_OPEN_REPARSE_POINT,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT,
 		0,
 	)
 	if err != nil {
@@ -388,6 +449,14 @@ func RemoveVerifiedRegularFile(root, rel string, match func([]byte) bool) (remov
 	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 ||
 		info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
 		return false, true, nil
+	}
+	leafFinal, err := finalPathByHandle(h)
+	if err != nil {
+		return false, false, err
+	}
+	expectedPrefix := strings.TrimRight(rootFinal, `\`) + `\`
+	if !strings.HasPrefix(strings.ToLower(leafFinal), strings.ToLower(expectedPrefix)) {
+		return false, false, fmt.Errorf("%s escaped root directory %s", rel, root)
 	}
 	data, err := readAllWindowsHandle(h)
 	if err != nil {
@@ -410,16 +479,19 @@ func RemoveVerifiedRegularFile(root, rel string, match func([]byte) bool) (remov
 }
 
 // RemoveEmptyDirWithin removes an empty subdirectory relDir confined strictly inside root
-// without following reparse points. Non-empty or absent directories are ignored cleanly.
+// while pinning every ancestor directory handle against reparse/junction swaps. Non-empty,
+// busy/in-use, or absent directories are ignored cleanly.
 func RemoveEmptyDirWithin(root, relDir string) error {
 	parts, err := splitSafeRelativePath(relDir)
 	if err != nil {
 		return err
 	}
-	parentDir, exists, err := verifyWindowsNonReparseDirChain(root, parts[:len(parts)-1])
+	parentDir, rootFinal, closeDirs, exists, err := pinWindowsNonReparseDirChain(root, parts[:len(parts)-1])
 	if err != nil || !exists {
 		return err
 	}
+	defer closeDirs()
+
 	target := filepath.Join(parentDir, parts[len(parts)-1])
 	ptr, err := windows.UTF16PtrFromString(windowsLongPath(target))
 	if err != nil {
@@ -428,14 +500,16 @@ func RemoveEmptyDirWithin(root, relDir string) error {
 	h, err := windows.CreateFile(
 		ptr,
 		windows.DELETE,
-		0,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
 		nil,
 		windows.OPEN_EXISTING,
 		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT,
 		0,
 	)
 	if err != nil {
-		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) ||
+			errors.Is(err, windows.ERROR_PATH_NOT_FOUND) ||
+			isWindowsTransientShareErr(err) {
 			return nil
 		}
 		return err
@@ -450,6 +524,14 @@ func RemoveEmptyDirWithin(root, relDir string) error {
 		info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
 		return nil
 	}
+	dirFinal, err := finalPathByHandle(h)
+	if err != nil {
+		return err
+	}
+	expectedPrefix := strings.TrimRight(rootFinal, `\`) + `\`
+	if !strings.HasPrefix(strings.ToLower(dirFinal), strings.ToLower(expectedPrefix)) {
+		return fmt.Errorf("%s escaped root directory %s", relDir, root)
+	}
 	var disp struct{ DeleteFile byte }
 	disp.DeleteFile = 1
 	err = windows.SetFileInformationByHandle(
@@ -458,7 +540,11 @@ func RemoveEmptyDirWithin(root, relDir string) error {
 		(*byte)(unsafe.Pointer(&disp)),
 		uint32(unsafe.Sizeof(disp)),
 	)
-	if err == nil || errors.Is(err, windows.ERROR_DIR_NOT_EMPTY) || errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+	if err == nil ||
+		errors.Is(err, windows.ERROR_DIR_NOT_EMPTY) ||
+		errors.Is(err, windows.ERROR_FILE_NOT_FOUND) ||
+		errors.Is(err, windows.ERROR_PATH_NOT_FOUND) ||
+		isWindowsTransientShareErr(err) {
 		return nil
 	}
 	return err

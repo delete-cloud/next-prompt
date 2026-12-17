@@ -352,14 +352,22 @@ func TestPruneErrorFailsRefreshAndPreservesManifestOwnership(t *testing.T) {
 		t.Skip("symlink parent test uses Unix symlinks")
 	}
 	a := testutil.ScratchApp(t)
-	exe := filepath.Join(t.TempDir(), "next-prompt")
-	if err := materializeRuntimeFor(a, exe, runtime.GOOS); err != nil {
+	exe1 := filepath.Join(t.TempDir(), "next-prompt-v1")
+	exe2 := filepath.Join(t.TempDir(), "next-prompt-v2")
+	if err := materializeRuntimeFor(a, exe1, runtime.GOOS); err != nil {
 		t.Fatal(err)
 	}
 	manifest, err := readRuntimeManifest(a)
 	if err != nil || manifest == nil {
 		t.Fatalf("readRuntimeManifest = (%v, %v)", manifest, err)
 	}
+	// Remove one planned file from old manifest + disk to simulate a newly introduced asset.
+	newAssetRel := "paseo-plugin/paseo-plugin.json"
+	delete(manifest.Files, newAssetRel)
+	if err := os.Remove(filepath.Join(a.Path("runtime"), filepath.FromSlash(newAssetRel))); err != nil {
+		t.Fatal(err)
+	}
+
 	outside := t.TempDir()
 	victim := filepath.Join(outside, "victim.txt")
 	if err := os.WriteFile(victim, []byte("do not delete\n"), 0600); err != nil {
@@ -372,20 +380,38 @@ func TestPruneErrorFailsRefreshAndPreservesManifestOwnership(t *testing.T) {
 	manifest.Files[obsoleteRel] = store.SHA256Hex([]byte("do not delete\n"))
 	writeManifestFile(t, filepath.Join(a.Path("runtime"), runtimeManifestName), manifest)
 
-	err = materializeRuntimeFor(a, exe, runtime.GOOS)
+	// Refresh to exe2 writes updated launchers + newAssetRel, then fails pruning obsolete-link.
+	err = materializeRuntimeFor(a, exe2, runtime.GOOS)
 	if err == nil {
 		t.Fatal("expected prune error when obsolete parent is a symlink")
 	}
 	if _, statErr := os.Stat(victim); statErr != nil {
 		t.Fatalf("outside victim was deleted: %v", statErr)
 	}
-	// Manifest must still retain the obsolete entry so ownership is not silently lost.
+	// Updated manifest must track BOTH newly written/updated assets AND the failed obsolete entry!
 	after, rerr := readRuntimeManifest(a)
 	if rerr != nil || after == nil {
 		t.Fatalf("manifest after failed prune = (%v, %v)", after, rerr)
 	}
 	if _, ok := after.Files[obsoleteRel]; !ok {
 		t.Fatal("manifest dropped obsolete entry after prune error")
+	}
+	if _, ok := after.Files[newAssetRel]; !ok {
+		t.Fatal("manifest missing newly written asset after prune error")
+	}
+	if after.Exe != exe2 {
+		t.Fatalf("manifest exe = %q, want %q", after.Exe, exe2)
+	}
+	// Uninstall after partial prune failure must still remove newly written and updated assets cleanly.
+	if err := os.Remove(filepath.Join(a.Path("runtime"), "obsolete-link")); err != nil {
+		t.Fatal(err)
+	}
+	removed, uerr := removeRuntimeLocked(a)
+	if uerr != nil || !removed {
+		t.Fatalf("removeRuntimeLocked after partial prune failure = (%v, %v)", removed, uerr)
+	}
+	if _, statErr := os.Stat(filepath.Join(a.Path("runtime"), filepath.FromSlash(newAssetRel))); !os.IsNotExist(statErr) {
+		t.Fatalf("newly written asset was orphaned by uninstall after prune failure: %v", statErr)
 	}
 }
 

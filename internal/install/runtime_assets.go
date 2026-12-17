@@ -572,6 +572,7 @@ func pruneObsoleteRuntimeFiles(a store.App, existing *runtimeManifest, planned m
 	root := a.Path("runtime")
 	kept := make(map[string]string)
 	dirs := map[string]struct{}{}
+	var errs []error
 	for name, expectedHash := range existing.Files {
 		clean := path.Clean(name)
 		if _, keep := planned[clean]; keep {
@@ -579,13 +580,17 @@ func pruneObsoleteRuntimeFiles(a store.App, existing *runtimeManifest, planned m
 		}
 		if clean == "." || !filepath.IsLocal(filepath.FromSlash(clean)) ||
 			runtime.GOOS == "windows" && strings.ContainsRune(clean, '\\') {
-			return nil, fmt.Errorf("runtime manifest contains invalid obsolete path %q", name)
+			kept[name] = expectedHash
+			errs = append(errs, fmt.Errorf("runtime manifest contains invalid obsolete path %q", name))
+			continue
 		}
-		removed, preserved, err := platform.RemoveVerifiedRegularFile(root, clean, func(data []byte) bool {
+		removed, preserved, err := platform.RemoveVerifiedRegularFile(a.Data, "runtime/"+clean, func(data []byte) bool {
 			return store.SHA256Hex(data) == expectedHash
 		})
 		if err != nil {
-			return nil, fmt.Errorf("prune obsolete runtime asset %s: %w", clean, err)
+			kept[clean] = expectedHash
+			errs = append(errs, fmt.Errorf("prune obsolete runtime asset %s: %w", clean, err))
+			continue
 		}
 		if preserved {
 			kept[clean] = expectedHash
@@ -609,11 +614,11 @@ func pruneObsoleteRuntimeFiles(a store.App, existing *runtimeManifest, planned m
 		return strings.Compare(y, x)
 	})
 	for _, d := range dirList {
-		if err := platform.RemoveEmptyDirWithin(root, d); err != nil {
-			return nil, fmt.Errorf("prune empty runtime directory %s: %w", d, err)
+		if err := platform.RemoveEmptyDirWithin(a.Data, "runtime/"+d); err != nil {
+			errs = append(errs, fmt.Errorf("prune empty runtime directory %s: %w", d, err))
 		}
 	}
-	return kept, nil
+	return kept, errors.Join(errs...)
 }
 
 func materializeRuntimeFor(a store.App, exe, goos string) error {
@@ -651,21 +656,19 @@ func materializeRuntimeFor(a store.App, exe, goos string) error {
 		manifest.Files[asset.name] = store.SHA256Hex(asset.data)
 		plannedNames[path.Clean(asset.name)] = struct{}{}
 	}
-	keptObsolete, err := pruneObsoleteRuntimeFiles(a, existing, plannedNames)
-	if err != nil {
-		return err
-	}
+	keptObsolete, pruneErr := pruneObsoleteRuntimeFiles(a, existing, plannedNames)
 	for name, hash := range keptObsolete {
 		manifest.Files[name] = hash
 	}
 	encoded, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
-		return err
+		return errors.Join(err, pruneErr)
 	}
 	if beforeRuntimeFileWrite != nil {
 		beforeRuntimeFileWrite(runtimeManifestName, a.Path(filepath.FromSlash("runtime/"+runtimeManifestName)))
 	}
-	return writeRuntimeFile(a, runtimeManifestName, append(encoded, '\n'), 0600, manifestState)
+	writeErr := writeRuntimeFile(a, runtimeManifestName, append(encoded, '\n'), 0600, manifestState)
+	return errors.Join(writeErr, pruneErr)
 }
 
 // removeRuntimeLocked removes only files recorded in runtime/.manifest.json whose current SHA-256
