@@ -2,6 +2,11 @@
 
 All notable changes to `next-prompt` are documented in this file.
 
+## [v0.2.6] - 2026-12-18
+
+### Bug Fixes
+- **Drop cross-session style-sample copies (`style_copy`) (#15)**: Filtered predictions that verbatim-copy a rendered `<style_samples>` entry containing non-generic identifiers (repositories, branches, hosts, paths) absent from the current session's grounding context (`isStyleSampleCopy` in `internal/engine/filter.go`, `contextParts.StyleSamples` / `groundingText` in `internal/engine/context.go`), while continuing to allow generic go-aheads, workflow words, and single-segment slash commands; added unit tests in `internal/engine/style_copy_test.go` and documented `style_copy` in `docs/ARCHITECTURE.md`.
+
 ## [v0.2.5] - 2026-12-18
 
 ### New Features
