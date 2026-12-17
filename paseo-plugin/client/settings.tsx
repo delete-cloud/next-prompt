@@ -43,6 +43,8 @@ import {
   isStaleGeneration,
   presetFor,
   PROTOCOL_OPTIONS,
+  reconcileClearApiKey,
+  selectableModelChoices,
 } from "./settings_logic";
 
 const HOMEBREW_INSTALL_CMD = "brew install --cask delete-cloud/tap/next-prompt";
@@ -168,7 +170,7 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
   );
   const modelSelectOptions = useMemo(
     () =>
-      fetchedModels.map((item) => ({
+      selectableModelChoices(fetchedModels).map((item) => ({
         label: item.display_name && item.display_name !== item.id ? `${item.id} (${item.display_name})` : item.id,
         value: item.id,
       })),
@@ -284,11 +286,16 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
         toast.error(res.error);
         return;
       }
-      setFetchedModels(res.models);
-      if (res.models.length === 0) {
-        setModelsError("Provider returned no models.");
+      const selectable = selectableModelChoices(res.models);
+      setFetchedModels(selectable);
+      if (selectable.length === 0) {
+        setModelsError(
+          res.models.length > 0
+            ? "Returned model IDs were excluded because they contained credential text; enter a model ID manually."
+            : "Provider returned no models.",
+        );
       } else {
-        toast.show(`Loaded ${res.models.length} model(s)`, { variant: "info" });
+        toast.show(`Loaded ${selectable.length} model(s)`, { variant: "info" });
       }
     } catch (error) {
       if (isStaleGeneration(hostGenRef.current, hostGen) || isStaleGeneration(providerGenRef.current, providerGen)) {
@@ -636,6 +643,7 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
             disabled={busy}
             onChangeText={(text) => {
               setBaseUrl(text);
+              setClearApiKey((prev) => reconcileClearApiKey(prev, Boolean(providerInfo?.has_saved_key), text, displayedDefaultUrl));
               setHasMalformedSavedUrl(false);
               setSaveError(null);
             }}
@@ -649,6 +657,7 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
               onPress={() => {
                 const defUrl = providerInfo.default_base_url;
                 setBaseUrl(defUrl);
+                setClearApiKey((prev) => reconcileClearApiKey(prev, Boolean(providerInfo?.has_saved_key), defUrl, displayedDefaultUrl));
                 setHasMalformedSavedUrl(false);
                 baseUrlInputRef.current?.replaceText(defUrl);
               }}

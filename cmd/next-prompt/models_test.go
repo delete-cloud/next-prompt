@@ -208,14 +208,15 @@ func TestModelsAndProbeRedactEchoedCredentialsOn200(t *testing.T) {
 					ID          string `json:"id"`
 					DisplayID   string `json:"display_id"`
 					DisplayName string `json:"display_name"`
+					Redacted    bool   `json:"redacted"`
 				} `json:"models"`
 			}
 			if err := json.Unmarshal([]byte(modelsOut), &got); err != nil {
 				t.Fatalf("invalid models json: %v\n%s", err, modelsOut)
 			}
 			if len(got.Models) != 1 || strings.Contains(modelsOut, secret) ||
-				got.Models[0].ID != "m-[redacted]" || got.Models[0].DisplayName != "Echo [redacted]" {
-				t.Fatalf("models --json failed to redact echoed secret in id and display_name:\n%s", modelsOut)
+				got.Models[0].ID != "m-[redacted]" || got.Models[0].DisplayName != "Echo [redacted]" || !got.Models[0].Redacted {
+				t.Fatalf("models --json failed to redact echoed secret and mark redacted=true:\n%s", modelsOut)
 			}
 
 			probeOut, err := testutil.CaptureStdout(t, func() error {

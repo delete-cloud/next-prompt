@@ -1,6 +1,7 @@
 import {
   type ClaudeNativePolicy,
   type CoreStatus,
+  type ModelChoice,
   PROVIDER_PRESETS,
   type ProtocolId,
   type ProviderId,
@@ -68,6 +69,23 @@ export function hasOriginChange(candidateUrl: string | undefined, referenceUrl: 
   const a = urlOrigin(candidateUrl);
   const b = urlOrigin(referenceUrl);
   return Boolean(a && b && a !== b);
+}
+
+export function reconcileClearApiKey(
+  clearApiKey: boolean,
+  hasSavedKey: boolean,
+  nextBaseUrl: string | undefined,
+  pinnedBaseUrl: string | undefined,
+): boolean {
+  if (!clearApiKey) return false;
+  if (hasSavedKey) return true;
+  return hasOriginChange(nextBaseUrl, pinnedBaseUrl);
+}
+
+export function selectableModelChoices(models: readonly ModelChoice[]): ModelChoice[] {
+  return models.filter(
+    (item) => !item.redacted && !item.id.includes("[redacted]") && !item.display_id.includes("[redacted]"),
+  );
 }
 
 export interface ProviderFormState {
@@ -174,6 +192,12 @@ export function buildSaveRequest(
     (Boolean(info?.default_protocol) && input.protocol !== info?.default_protocol);
 
   const apiKey = input.apiKey.trim();
+  const effectiveClearApiKey = reconcileClearApiKey(
+    input.clearApiKey,
+    Boolean(info?.has_saved_key),
+    typedBaseUrl,
+    pinnedFallbackUrl,
+  );
 
   return {
     ok: true,
@@ -182,8 +206,8 @@ export function buildSaveRequest(
       model,
       baseUrl: effectiveBaseUrl,
       protocol: sendProtocol ? input.protocol : undefined,
-      apiKey: input.clearApiKey ? undefined : apiKey || undefined,
-      clearApiKey: input.clearApiKey || undefined,
+      apiKey: effectiveClearApiKey ? undefined : apiKey || undefined,
+      clearApiKey: effectiveClearApiKey || undefined,
       dualAuth: input.provider === "custom" ? input.dualAuth : undefined,
       skipProbe: input.skipProbe,
     },

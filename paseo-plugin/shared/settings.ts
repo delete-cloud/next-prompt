@@ -148,6 +148,7 @@ export const ModelChoiceSchema = z.object({
   display_id: z.string(),
   display_name: z.string(),
   role: z.string().optional(),
+  redacted: z.boolean().optional(),
 });
 export type ModelChoice = z.infer<typeof ModelChoiceSchema>;
 

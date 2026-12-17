@@ -284,6 +284,7 @@ func ModelsWithJSON(a store.App, options []string, provider string, all, jsonOut
 			DisplayID   string `json:"display_id"`
 			DisplayName string `json:"display_name"`
 			Role        string `json:"role,omitempty"`
+			Redacted    bool   `json:"redacted,omitempty"`
 		}
 		outItems := make([]modelItemJSON, 0, len(shown))
 		for _, item := range shown {
@@ -294,11 +295,14 @@ func ModelsWithJSON(a store.App, options []string, provider string, all, jsonOut
 			case "f":
 				role = "fallback"
 			}
+			redactedID := redactSecretValue(item.ID, secret)
+			redactedDisplayID := redactSecretValue(formatDisplayID(item.ID), secret)
 			outItems = append(outItems, modelItemJSON{
-				ID:          redactSecretValue(item.ID, secret),
-				DisplayID:   redactSecretValue(formatDisplayID(item.ID), secret),
+				ID:          redactedID,
+				DisplayID:   redactedDisplayID,
 				DisplayName: redactSecretValue(item.DisplayName, secret),
 				Role:        role,
+				Redacted:    redactedID != item.ID || redactedDisplayID != formatDisplayID(item.ID),
 			})
 		}
 		enc := json.NewEncoder(os.Stdout)

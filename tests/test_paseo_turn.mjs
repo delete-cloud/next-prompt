@@ -1152,8 +1152,12 @@ try {
 						"settings_logic keeps unsaved API key bound to pinnedBaseUrl even after unrelated snapshot refresh",
 					);
 
-					// 4. Keyless origin change (e.g. Ollama on another host) sets clearApiKey=true cleanly
+					// 4. Keyless origin change enables clearApiKey, and reverting back to original origin clears it
 					const keylessOriginChanged = settingsLogic.hasOriginChange("http://192.168.1.5:11434", "http://127.0.0.1:11434");
+					const stillKeyless = settingsLogic.reconcileClearApiKey(true, false, "http://192.168.1.5:11434", "http://127.0.0.1:11434");
+					const revertedKeyless = settingsLogic.reconcileClearApiKey(true, false, "http://127.0.0.1:11434", "http://127.0.0.1:11434");
+					const revertedBlank = settingsLogic.reconcileClearApiKey(true, false, "", "http://127.0.0.1:11434");
+					const savedKeyKept = settingsLogic.reconcileClearApiKey(true, true, "http://127.0.0.1:11434", "http://127.0.0.1:11434");
 					const keylessBuilt = settingsLogic.buildSaveRequest({
 						provider: "deepseek",
 						status: freshStatus,
@@ -1166,9 +1170,41 @@ try {
 						dualAuth: false,
 						skipProbe: true,
 					});
+					const revertedBuilt = settingsLogic.buildSaveRequest({
+						provider: "deepseek",
+						status: freshStatus,
+						model: "deepseek-chat",
+						baseUrl: "https://api.deepseek.com",
+						pinnedBaseUrl: dsForm.pinnedBaseUrl,
+						protocol: "chat",
+						apiKey: "sk-typed-after-revert",
+						clearApiKey: true,
+						dualAuth: false,
+						skipProbe: true,
+					});
 					check(
-						keylessOriginChanged && keylessBuilt.ok && keylessBuilt.payload.clearApiKey === true && keylessBuilt.payload.baseUrl === "https://other-host.example",
-						"settings_logic detects origin change and supports explicit keyless clearApiKey",
+						keylessOriginChanged &&
+							stillKeyless === true &&
+							revertedKeyless === false &&
+							revertedBlank === false &&
+							savedKeyKept === true &&
+							keylessBuilt.ok &&
+							keylessBuilt.payload.clearApiKey === true &&
+							revertedBuilt.ok &&
+							revertedBuilt.payload.clearApiKey === undefined &&
+							revertedBuilt.payload.apiKey === "sk-typed-after-revert",
+						"settings_logic resets keyless clearApiKey when origin reverts and preserves clearApiKey for saved keys",
+					);
+
+					// 5. Redacted model IDs are excluded from selectable dropdown options
+					const filteredModels = settingsLogic.selectableModelChoices([
+						{ id: "deepseek-chat", display_id: "deepseek:deepseek-chat", display_name: "DeepSeek Chat" },
+						{ id: "m-[redacted]", display_id: "deepseek:m-[redacted]", display_name: "Echo [redacted]", redacted: true },
+						{ id: "bad-[redacted]", display_id: "deepseek:bad-[redacted]", display_name: "" },
+					]);
+					check(
+						filteredModels.length === 1 && filteredModels[0].id === "deepseek-chat",
+						"settings_logic excludes redacted model IDs from selectable choices",
 					);
 
 					// 5. Delayed async RPC completion is rejected after host generation increments
