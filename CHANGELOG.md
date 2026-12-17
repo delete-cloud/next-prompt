@@ -2,6 +2,29 @@
 
 All notable changes to `next-prompt` are documented in this file.
 
+## [v0.2.3] - 2026-12-17
+
+### New Host Integrations & Settings UI
+- **Herdr GUI (`herdr-app`) mod & per-terminal suggestions (#6)**:
+  - Bundled the `herdr-mod` extension (`mod.json`, `main.js`, `logic.js`, `OVERVIEW.md`) with docked/floating suggestion overlays, paste-without-Enter insertion (guarded clipboard capture/restore), per-terminal isolation (`herdr/state.json`), and `off`/`on` pause sync.
+  - Added `--terminal <id>` filtering on `last` and `paste`, `herdr` install/uninstall target (`next-prompt install --only herdr`), and `status` / `doctor` diagnostics for the Herdr mod.
+- **Paseo plugin native Settings GUI (#7)**:
+  - Added a native Paseo Settings screen (`paseo-plugin/client/settings.tsx`, `server/settings.ts`) for configuring provider, API key (with `secureTextEntry` and redacted key source display), base URL, model chain, live probe, and pause/resume directly from desktop and mobile Paseo clients.
+  - Added read-only `next-prompt status --json` and `next-prompt models --json` (redacting secrets and reporting provider key provenance) backing the Paseo Settings UI.
+
+### Asset Lifecycle, Drift Detection & Explicit Update Check
+- **Offline 3-way drift detection & `install --refresh` (#9)**:
+  - Extended `runtime/.manifest.json` and `herdr-mod/.manifest.json` with `version` and `exe` metadata, classifying `runtime/` (`current`, `outdated`, `exe_mismatch`, `modified`, `incomplete`, `unmanaged`) and `herdr-mod/` (`outdated`) strictly offline and read-only in `status`, `status --json`, and `doctor` (warnings only, exit code `0`).
+  - Added `next-prompt install --refresh` to update only already-installed managed integrations in place without enabling unconfigured hosts, flipping `lody_launchers`, or editing `~/.paseo/config.json` (rejected on `uninstall` with exit code `2`).
+  - Added descriptor-pinned Unix (`openat`/`unlinkat` + `O_NOFOLLOW`) and handle-pinned Windows (`FILE_LIST_DIRECTORY` + `GetFinalPathNameByHandle` + `FileDispositionInfo`) obsolete asset pruning that preserves locally modified files, handles case-only renames on case-insensitive filesystems, and supports symlinked `NEXT_PROMPT_HOME`.
+- **Explicit read-only update check (`version --check` / `update [--check]`) (#9)**:
+  - Added strictly opt-in, zero-write release checking via a single same-origin `HEAD /releases/latest` redirect (stable SemVer only), detecting install method (`homebrew`, `go-install`, `standalone`) and printing exact upgrade + `next-prompt install --refresh` commands.
+
+### CI & Documentation
+- **CI & Docs (#4, #5, #8)**:
+  - Routed trusted same-repo macOS CI runs to the self-hosted macOS ARM64 runner (`macos-latest` retained for fork PRs), added `gofmt -l .` lint gate and `workflow_dispatch`, and fixed `tests/fake_model.py` loopback hostname lookup latency on macOS.
+  - Updated `README.md`, `docs/HOSTS.md`, and `docs/REFERENCE.md` for Herdr GUI, Paseo Settings, `install --refresh`, `version --check`, and `update [--check]`.
+
 ## [v0.2.2] - 2026-12-16
 
 ### Security & Integrity Hardening
