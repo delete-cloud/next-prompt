@@ -134,7 +134,7 @@ export const settingsProbe = defineRpc({
 });
 
 export const settingsNativeClaude = defineRpc({
-  name: "next-prompt.settings.nativeClaude",
+  name: "next-prompt.settings.native_claude",
   input: z.object({ policy: z.enum(CLAUDE_NATIVE_POLICIES) }),
   output: z.object({
     ok: z.boolean(),
@@ -153,7 +153,7 @@ export const ModelChoiceSchema = z.object({
 export type ModelChoice = z.infer<typeof ModelChoiceSchema>;
 
 export const settingsListModels = defineRpc({
-  name: "next-prompt.settings.listModels",
+  name: "next-prompt.settings.list_models",
   input: z.object({ provider: z.enum(PROVIDER_IDS) }),
   output: z.object({
     ok: z.boolean(),
