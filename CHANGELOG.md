@@ -2,6 +2,15 @@
 
 All notable changes to `next-prompt` are documented in this file.
 
+## [v0.2.5] - 2026-12-18
+
+### New Features
+- **Browser settings UI: `next-prompt ui` (#13)**:
+  - Added a local browser page for configuring providers, API keys, base URL, protocol, model chain (with live model listing), live probe, the Claude native policy and pause/resume on macOS, Linux and Windows. It is embedded in the binary (plain HTML/JS, standard-library `net/http` + `embed`), so the `CGO_ENABLED=0` cross-builds are unchanged.
+  - Reuses the Paseo Settings CLI contract (`status --json`, `setup --api-key-stdin`, `models --json`, `probe`, `native`, `on`/`off`) by re-running the same binary: API keys only travel over stdin and are never returned to the page.
+  - Binds `127.0.0.1` only and requires a one-time token from the printed URL fragment on every request, with `Host` / `Origin` / `Sec-Fetch-Site` checks against DNS rebinding and cross-site requests and a strict CSP. Exits about 30 seconds after the page closes or after 3 minutes idle; `--port <n> --no-open` supports `ssh -L` forwarding for remote hosts.
+  - Added `tests/test_webui_logic.mjs` (also on Windows CI), which keeps the provider list in sync across the web UI, the Paseo panel and `setup`.
+
 ## [v0.2.4] - 2026-12-18
 
 ### Bug Fixes
