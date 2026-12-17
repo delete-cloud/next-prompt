@@ -415,6 +415,90 @@ func TestPruneErrorFailsRefreshAndPreservesManifestOwnership(t *testing.T) {
 	}
 }
 
+func TestPruneObsoleteRuntimeWorksWithSymlinkedDataDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinked data dir test uses Unix symlinks")
+	}
+	realData := filepath.Join(t.TempDir(), "real-data")
+	if err := os.MkdirAll(realData, 0700); err != nil {
+		t.Fatal(err)
+	}
+	linkData := filepath.Join(t.TempDir(), "data-link")
+	if err := os.Symlink(realData, linkData); err != nil {
+		t.Fatal(err)
+	}
+	a := store.App{Home: t.TempDir(), Data: linkData}
+	exe := filepath.Join(t.TempDir(), "next-prompt")
+	if err := materializeRuntimeFor(a, exe, runtime.GOOS); err != nil {
+		t.Fatal(err)
+	}
+
+	// Add an unmodified obsolete file recorded in the manifest.
+	manifest, err := readRuntimeManifest(a)
+	if err != nil || manifest == nil {
+		t.Fatalf("readRuntimeManifest = (%v, %v)", manifest, err)
+	}
+	obsRel := "legacy/obsolete.txt"
+	obsPath := filepath.Join(a.Path("runtime"), filepath.FromSlash(obsRel))
+	if err := os.MkdirAll(filepath.Dir(obsPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	obsData := []byte("obsolete under symlinked data dir\n")
+	if err := os.WriteFile(obsPath, obsData, 0644); err != nil {
+		t.Fatal(err)
+	}
+	manifest.Files[obsRel] = store.SHA256Hex(obsData)
+	writeManifestFile(t, filepath.Join(a.Path("runtime"), runtimeManifestName), manifest)
+
+	if err := materializeRuntimeFor(a, exe, runtime.GOOS); err != nil {
+		t.Fatalf("materializeRuntimeFor failed on symlinked data dir: %v", err)
+	}
+	if _, err := os.Stat(obsPath); !os.IsNotExist(err) {
+		t.Fatalf("obsolete file still exists under symlinked data dir: %v", err)
+	}
+	if info, err := InspectRuntimeFor(a, exe, runtime.GOOS); err != nil || info.Status != RuntimeCurrent {
+		t.Fatalf("InspectRuntimeFor after refresh on symlinked data dir = (%+v, %v), want current", info, err)
+	}
+}
+
+func TestCaseOnlyAssetRenameDoesNotDeletePlannedAsset(t *testing.T) {
+	a := testutil.ScratchApp(t)
+	t.Setenv("HERDR_APP_HOME", filepath.Join(a.Home, "herdr-home"))
+	if _, err := installHerdrMod(a, true); err != nil {
+		t.Fatal(err)
+	}
+	modDir := HerdrModDir(a)
+	lowerPath := filepath.Join(modDir, "main.js")
+	upperPath := filepath.Join(modDir, "Main.js")
+	stLower, err := os.Lstat(lowerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stUpper, err := os.Lstat(upperPath)
+	if err != nil || !os.SameFile(stLower, stUpper) {
+		t.Skip("filesystem is case-sensitive")
+	}
+
+	// Simulate an old manifest that recorded "Main.js" with identical bytes to planned "main.js".
+	_, manifest, _, err := readHerdrManifestWithState(a)
+	if err != nil || manifest == nil {
+		t.Fatalf("readHerdrManifestWithState = (%v, %v)", manifest, err)
+	}
+	manifest.Files["Main.js"] = manifest.Files["main.js"]
+	delete(manifest.Files, "main.js")
+	writeManifestFile(t, filepath.Join(modDir, herdrModManifestName), manifest)
+
+	if _, err := installHerdrMod(a, true); err != nil {
+		t.Fatalf("installHerdrMod failed on case-only rename: %v", err)
+	}
+	if _, err := os.Stat(lowerPath); err != nil {
+		t.Fatalf("case-only rename deleted planned main.js: %v", err)
+	}
+	if info, err := InspectHerdrMod(a); err != nil || info.Status != HerdrModInstalled {
+		t.Fatalf("InspectHerdrMod after case-only rename = (%+v, %v), want installed", info, err)
+	}
+}
+
 func TestInspectHerdrModOutdatedVsIncompleteAndModified(t *testing.T) {
 	a := testutil.ScratchApp(t)
 	t.Setenv("HERDR_APP_HOME", filepath.Join(a.Home, "herdr-home"))

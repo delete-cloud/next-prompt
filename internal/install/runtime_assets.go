@@ -565,11 +565,47 @@ func checkRuntimeAssetWritable(a store.App, name string, data []byte, existing *
 	return runtimeAssetState{}, fmt.Errorf("runtime asset %s was modified locally or is unmanaged; move or remove it before reinstalling", target)
 }
 
+// aliasesPlannedFile reports whether clean refers to the same underlying file as any planned
+// entry (e.g., a case-only rename such as Main.js -> main.js on a case-insensitive filesystem).
+func aliasesPlannedFile(root, clean string, plannedByLower map[string][]string) bool {
+	candidates := plannedByLower[strings.ToLower(clean)]
+	if len(candidates) == 0 {
+		return false
+	}
+	obsInfo, err := os.Lstat(filepath.Join(root, filepath.FromSlash(clean)))
+	if err != nil {
+		return false
+	}
+	for _, cand := range candidates {
+		candInfo, cerr := os.Lstat(filepath.Join(root, filepath.FromSlash(cand)))
+		if cerr == nil && os.SameFile(obsInfo, candInfo) {
+			return true
+		}
+	}
+	return false
+}
+
+func indexPlannedByLower(planned map[string]struct{}) map[string][]string {
+	idx := make(map[string][]string, len(planned))
+	for name := range planned {
+		low := strings.ToLower(name)
+		idx[low] = append(idx[low], name)
+	}
+	return idx
+}
+
 func pruneObsoleteRuntimeFiles(a store.App, existing *runtimeManifest, planned map[string]struct{}) (map[string]string, error) {
 	if !isManagedManifest(existing) {
 		return nil, nil
 	}
-	root := a.Path("runtime")
+	// Resolve a.Data once so a user-configured symlinked NEXT_PROMPT_HOME still works while
+	// keeping strict non-symlink confinement on runtime/ and every subdirectory beneath it.
+	anchor := a.Data
+	if resolved, err := filepath.EvalSymlinks(a.Data); err == nil && resolved != "" {
+		anchor = resolved
+	}
+	root := filepath.Join(anchor, "runtime")
+	plannedByLower := indexPlannedByLower(planned)
 	kept := make(map[string]string)
 	dirs := map[string]struct{}{}
 	var errs []error
@@ -584,7 +620,10 @@ func pruneObsoleteRuntimeFiles(a store.App, existing *runtimeManifest, planned m
 			errs = append(errs, fmt.Errorf("runtime manifest contains invalid obsolete path %q", name))
 			continue
 		}
-		removed, preserved, err := platform.RemoveVerifiedRegularFile(a.Data, "runtime/"+clean, func(data []byte) bool {
+		if aliasesPlannedFile(root, clean, plannedByLower) {
+			continue
+		}
+		removed, preserved, err := platform.RemoveVerifiedRegularFile(anchor, "runtime/"+clean, func(data []byte) bool {
 			return store.SHA256Hex(data) == expectedHash
 		})
 		if err != nil {
@@ -594,7 +633,7 @@ func pruneObsoleteRuntimeFiles(a store.App, existing *runtimeManifest, planned m
 		}
 		if preserved {
 			kept[clean] = expectedHash
-			fmt.Printf("runtime note: kept locally modified obsolete file %s\n", filepath.Join(root, filepath.FromSlash(clean)))
+			fmt.Printf("runtime note: kept locally modified obsolete file %s\n", filepath.Join(a.Path("runtime"), filepath.FromSlash(clean)))
 			continue
 		}
 		if removed {
@@ -614,7 +653,7 @@ func pruneObsoleteRuntimeFiles(a store.App, existing *runtimeManifest, planned m
 		return strings.Compare(y, x)
 	})
 	for _, d := range dirList {
-		if err := platform.RemoveEmptyDirWithin(a.Data, "runtime/"+d); err != nil {
+		if err := platform.RemoveEmptyDirWithin(anchor, "runtime/"+d); err != nil {
 			errs = append(errs, fmt.Errorf("prune empty runtime directory %s: %w", d, err))
 		}
 	}

@@ -110,3 +110,22 @@ func TestSameResolvedPathWindowsCaseInsensitive(t *testing.T) {
 		t.Fatalf("sameResolvedPath(%q, %q) = false, want true on Windows", sub, strings.ToLower(sub))
 	}
 }
+
+func TestPinWindowsNonReparseDirChainBlocksRename(t *testing.T) {
+	root := t.TempDir()
+	sub := filepath.Join(root, "runtime", "sub")
+	if err := os.MkdirAll(sub, 0700); err != nil {
+		t.Fatal(err)
+	}
+	_, parentFinal, closeAll, exists, err := pinWindowsNonReparseDirChain(root, []string{"runtime", "sub"})
+	if err != nil || !exists || parentFinal == "" {
+		t.Fatalf("pinWindowsNonReparseDirChain = (%q, %v, %v)", parentFinal, exists, err)
+	}
+	defer closeAll()
+
+	renamed := filepath.Join(root, "runtime-moved")
+	if err := os.Rename(filepath.Join(root, "runtime"), renamed); err == nil {
+		_ = os.Rename(renamed, filepath.Join(root, "runtime"))
+		t.Fatal("expected os.Rename of pinned ancestor directory to fail while handles are held")
+	}
+}

@@ -307,11 +307,13 @@ func finalPathByHandle(h windows.Handle) (string, error) {
 	}
 }
 
-// pinWindowsNonReparseDirChain opens root and every intermediate directory handle without
-// FILE_SHARE_DELETE and with FILE_FLAG_OPEN_REPARSE_POINT, keeping every handle open until the
-// caller invokes closeAll. While held open, the Windows kernel prevents any process from
-// renaming, deleting, or replacing those directories with a junction or symlink.
-func pinWindowsNonReparseDirChain(root string, dirs []string) (parentPath string, rootFinal string, closeAll func(), exists bool, err error) {
+// pinWindowsNonReparseDirChain opens root and every intermediate directory handle with
+// FILE_LIST_DIRECTORY (participating in Windows share-mode enforcement) and without
+// FILE_SHARE_DELETE, keeping every handle open until the caller invokes closeAll. While held
+// open, the Windows kernel prevents any process from renaming, deleting, or replacing those
+// directories with a junction or symlink, and each step's canonical final path is verified to
+// be the exact child of the previous pinned directory.
+func pinWindowsNonReparseDirChain(root string, dirs []string) (parentPath string, parentFinal string, closeAll func(), exists bool, err error) {
 	var handles []windows.Handle
 	cleanup := func() {
 		for i := len(handles) - 1; i >= 0; i-- {
@@ -325,7 +327,7 @@ func pinWindowsNonReparseDirChain(root string, dirs []string) (parentPath string
 		}
 		h, err := windows.CreateFile(
 			ptr,
-			windows.FILE_READ_ATTRIBUTES,
+			windows.FILE_LIST_DIRECTORY|windows.FILE_READ_ATTRIBUTES,
 			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
 			nil,
 			windows.OPEN_EXISTING,
@@ -357,12 +359,11 @@ func pinWindowsNonReparseDirChain(root string, dirs []string) (parentPath string
 		return "", "", func() {}, ok, err
 	}
 	handles = append(handles, h)
-	rootFinal, err = finalPathByHandle(h)
+	prevFinal, err := finalPathByHandle(h)
 	if err != nil {
 		cleanup()
 		return "", "", func() {}, false, err
 	}
-	expectedPrefix := strings.TrimRight(rootFinal, `\`) + `\`
 	for _, seg := range dirs {
 		cur = filepath.Join(cur, seg)
 		dh, ok, err := openDir(cur)
@@ -376,12 +377,14 @@ func pinWindowsNonReparseDirChain(root string, dirs []string) (parentPath string
 			cleanup()
 			return "", "", func() {}, false, err
 		}
-		if !strings.HasPrefix(strings.ToLower(df), strings.ToLower(expectedPrefix)) {
+		wantFinal := strings.TrimRight(prevFinal, `\`) + `\` + seg
+		if !strings.EqualFold(df, wantFinal) {
 			cleanup()
-			return "", "", func() {}, false, fmt.Errorf("%s escaped root directory %s", cur, root)
+			return "", "", func() {}, false, fmt.Errorf("%s escaped pinned parent %s", cur, prevFinal)
 		}
+		prevFinal = df
 	}
-	return cur, rootFinal, cleanup, true, nil
+	return cur, prevFinal, cleanup, true, nil
 }
 
 func readAllWindowsHandle(h windows.Handle) ([]byte, error) {
@@ -407,20 +410,22 @@ func readAllWindowsHandle(h windows.Handle) ([]byte, error) {
 
 // RemoveVerifiedRegularFile pins root and every intermediate directory handle (blocking
 // concurrent rename/delete/junction swaps), opens rel with FILE_FLAG_OPEN_REPARSE_POINT and
-// without write/delete sharing, verifies the handle resolves inside root, verifies match(content)
-// from the opened handle, and marks that exact handle for deletion via FileDispositionInfo.
+// without write/delete sharing, verifies the handle resolves to the exact pinned parent+leaf,
+// verifies match(content) from the opened handle, and marks that exact handle for deletion via
+// FileDispositionInfo.
 func RemoveVerifiedRegularFile(root, rel string, match func([]byte) bool) (removed bool, preserved bool, err error) {
 	parts, err := splitSafeRelativePath(rel)
 	if err != nil {
 		return false, false, err
 	}
-	parentDir, rootFinal, closeDirs, exists, err := pinWindowsNonReparseDirChain(root, parts[:len(parts)-1])
+	parentDir, parentFinal, closeDirs, exists, err := pinWindowsNonReparseDirChain(root, parts[:len(parts)-1])
 	if err != nil || !exists {
 		return false, false, err
 	}
 	defer closeDirs()
 
-	target := filepath.Join(parentDir, parts[len(parts)-1])
+	leaf := parts[len(parts)-1]
+	target := filepath.Join(parentDir, leaf)
 	ptr, err := windows.UTF16PtrFromString(windowsLongPath(target))
 	if err != nil {
 		return false, false, err
@@ -454,9 +459,9 @@ func RemoveVerifiedRegularFile(root, rel string, match func([]byte) bool) (remov
 	if err != nil {
 		return false, false, err
 	}
-	expectedPrefix := strings.TrimRight(rootFinal, `\`) + `\`
-	if !strings.HasPrefix(strings.ToLower(leafFinal), strings.ToLower(expectedPrefix)) {
-		return false, false, fmt.Errorf("%s escaped root directory %s", rel, root)
+	wantFinal := strings.TrimRight(parentFinal, `\`) + `\` + leaf
+	if !strings.EqualFold(leafFinal, wantFinal) {
+		return false, false, fmt.Errorf("%s escaped pinned parent directory %s", rel, parentFinal)
 	}
 	data, err := readAllWindowsHandle(h)
 	if err != nil {
@@ -486,13 +491,14 @@ func RemoveEmptyDirWithin(root, relDir string) error {
 	if err != nil {
 		return err
 	}
-	parentDir, rootFinal, closeDirs, exists, err := pinWindowsNonReparseDirChain(root, parts[:len(parts)-1])
+	parentDir, parentFinal, closeDirs, exists, err := pinWindowsNonReparseDirChain(root, parts[:len(parts)-1])
 	if err != nil || !exists {
 		return err
 	}
 	defer closeDirs()
 
-	target := filepath.Join(parentDir, parts[len(parts)-1])
+	leaf := parts[len(parts)-1]
+	target := filepath.Join(parentDir, leaf)
 	ptr, err := windows.UTF16PtrFromString(windowsLongPath(target))
 	if err != nil {
 		return err
@@ -528,9 +534,9 @@ func RemoveEmptyDirWithin(root, relDir string) error {
 	if err != nil {
 		return err
 	}
-	expectedPrefix := strings.TrimRight(rootFinal, `\`) + `\`
-	if !strings.HasPrefix(strings.ToLower(dirFinal), strings.ToLower(expectedPrefix)) {
-		return fmt.Errorf("%s escaped root directory %s", relDir, root)
+	wantFinal := strings.TrimRight(parentFinal, `\`) + `\` + leaf
+	if !strings.EqualFold(dirFinal, wantFinal) {
+		return fmt.Errorf("%s escaped pinned parent directory %s", relDir, parentFinal)
 	}
 	var disp struct{ DeleteFile byte }
 	disp.DeleteFile = 1

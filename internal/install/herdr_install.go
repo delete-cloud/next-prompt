@@ -395,6 +395,7 @@ func pruneObsoleteHerdrFiles(a store.App, modDir string, existing *runtimeManife
 		return nil, nil
 	}
 	anchor := HerdrAppHome(a)
+	plannedByLower := indexPlannedByLower(planned)
 	kept := make(map[string]string)
 	dirs := map[string]struct{}{}
 	var errs []error
@@ -407,6 +408,9 @@ func pruneObsoleteHerdrFiles(a store.App, modDir string, existing *runtimeManife
 			runtime.GOOS == "windows" && strings.ContainsRune(clean, '\\') {
 			kept[name] = expectedHash
 			errs = append(errs, fmt.Errorf("herdr manifest contains invalid obsolete path %q", name))
+			continue
+		}
+		if aliasesPlannedFile(modDir, clean, plannedByLower) {
 			continue
 		}
 		removed, preserved, err := platform.RemoveVerifiedRegularFile(anchor, "mods/next-prompt/"+clean, func(data []byte) bool {
