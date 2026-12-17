@@ -482,15 +482,25 @@ func TestPruneObsoleteRuntimeWorksWithSymlinkedDataDir(t *testing.T) {
 	prevHook := beforeRuntimeFileWrite
 	t.Cleanup(func() { beforeRuntimeFileWrite = prevHook })
 	swapped := false
+	var swapErr error
 	beforeRuntimeFileWrite = func(name, _ string) {
 		if !swapped && name != runtimeManifestName {
 			swapped = true
-			_ = os.Remove(linkData)
-			_ = os.Symlink(otherData, linkData)
+			if err := os.Remove(linkData); err != nil {
+				swapErr = err
+				return
+			}
+			swapErr = os.Symlink(otherData, linkData)
 		}
 	}
 	if err := materializeRuntimeFor(a, exe, runtime.GOOS); err != nil {
 		t.Fatalf("materializeRuntimeFor failed during symlink retarget test: %v", err)
+	}
+	if !swapped || swapErr != nil {
+		t.Fatalf("symlink swap failed: swapped=%v err=%v", swapped, swapErr)
+	}
+	if gotTarget, err := os.Readlink(linkData); err != nil || gotTarget != otherData {
+		t.Fatalf("symlink target = (%q, %v), want %q", gotTarget, err, otherData)
 	}
 	if _, err := os.Stat(otherVictim); err != nil {
 		t.Fatalf("retargeted data dir victim was deleted: %v", err)

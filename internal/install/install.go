@@ -659,14 +659,14 @@ func Install(a store.App, only string, remove bool) error {
 		}
 	}
 	if remove && wantRuntime {
-		referenced, err := paseoReferencesManagedRuntime(a)
+		referenced, err := paseoReferencesManagedRuntime(rtApp)
 		if err != nil {
 			return installErrWithBackup("runtime", backup, err)
 		}
 		if referenced {
-			return fmt.Errorf("runtime: paseo config still references %s; remove that plugin entry first (or run uninstall --only paseo,runtime)", PaseoManagedPluginPath(a))
+			return fmt.Errorf("runtime: paseo config still references %s; remove that plugin entry first (or run uninstall --only paseo,runtime)", PaseoManagedPluginPath(rtApp))
 		}
-		removed, err := removeRuntimeLocked(a)
+		removed, err := removeRuntimeLocked(rtApp)
 		if err != nil {
 			return err
 		}
