@@ -477,23 +477,40 @@ func replaceInstallConfig(path, real, backup string, before, after []byte, mode 
 	return platform.ReplaceFile(staged, real)
 }
 
+// Test hook invoked right before acquiring the per-host lock during Refresh.
+var beforeHookRefreshLock func(path string)
+
 func editHostHook(a store.App, target hostHook, exe, backup string, remove bool) (string, error) {
+	msg, _, err := editHostHookMode(a, target, exe, backup, remove, false)
+	return msg, err
+}
+
+func editHostHookMode(a store.App, target hostHook, exe, backup string, remove, refreshOnly bool) (string, bool, error) {
 	path := target.Path
+	if refreshOnly && !platform.Exists(path) {
+		return "", false, nil
+	}
 	if !platform.Exists(path) && target.Source != "agy" {
-		return "skipped: " + path + " not found", nil
+		return "skipped: " + path + " not found", false, nil
 	}
 	if target.Source == "agy" && !platform.Exists(filepath.Dir(path)) {
-		return "skipped: " + filepath.Dir(path) + " not found", nil
+		return "skipped: " + filepath.Dir(path) + " not found", false, nil
+	}
+	if refreshOnly && beforeHookRefreshLock != nil {
+		beforeHookRefreshLock(path)
 	}
 	lock, err := lockInstallConfig(a, path)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	defer lock.Close()
 	before, err := os.ReadFile(path)
 	created := errors.Is(err, os.ErrNotExist)
 	if err != nil && !created {
-		return "", err
+		return "", false, err
+	}
+	if refreshOnly && created {
+		return "", false, nil
 	}
 	cfg := store.Record{}
 	mode := os.FileMode(0600)
@@ -501,42 +518,45 @@ func editHostHook(a store.App, target hostHook, exe, backup string, remove bool)
 	if !created {
 		cfg, err = decodeInstallConfig(path, before)
 		if err != nil {
-			return "", err
+			return "", false, err
+		}
+		if refreshOnly && !hasOwnedHookInRecord(cfg) {
+			return "", false, nil
 		}
 		real, err = filepath.EvalSymlinks(path)
 		if err != nil {
-			return "", err
+			return "", false, err
 		}
 		info, err := os.Stat(real)
 		if err != nil {
-			return "", err
+			return "", false, err
 		}
 		mode = info.Mode().Perm()
 	} else if remove {
-		return "removed from: " + path, nil
+		return "removed from: " + path, false, nil
 	} else {
 		before = []byte("{}\n")
 	}
 	original, err := encodeHookConfig(cfg, before)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if err := rewriteHooks(cfg, target.Source, exe, remove); err != nil {
-		return "", err
+		return "", false, err
 	}
 	after, err := encodeHookConfig(cfg, before)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if !bytes.Equal(original, after) {
 		if err := replaceInstallConfig(path, real, backup, before, after, mode, created); err != nil {
-			return "", err
+			return "", false, err
 		}
 	}
 	if remove {
-		return "removed from: " + path, nil
+		return "removed from: " + path, true, nil
 	}
-	return "installed in: " + path, nil
+	return "installed in: " + path, true, nil
 }
 
 func Install(a store.App, only string, remove bool) error {
@@ -697,20 +717,20 @@ func Refresh(a store.App, only string) error {
 		if err != nil {
 			return err
 		}
-		if manifest != nil {
+		if isManagedManifest(manifest) {
 			runtimeLock, lerr := a.LockRuntime()
 			if lerr != nil {
 				return lerr
 			}
 			manifest, err = readRuntimeManifest(a)
-			if err == nil && manifest != nil {
+			if err == nil && isManagedManifest(manifest) {
 				err = materializeRuntimeLocked(a, exe)
 			}
 			_ = runtimeLock.Close()
 			if err != nil {
 				return err
 			}
-			if manifest != nil {
+			if isManagedManifest(manifest) {
 				fmt.Printf("%-7s refreshed in: %s (reload Paseo / restart T3 if active)\n", "runtime", a.Path("runtime"))
 				refreshed = true
 			}
@@ -725,12 +745,14 @@ func Refresh(a store.App, only string) error {
 			if !HasOwnedHook(target.Path) {
 				continue
 			}
-			message, err := editHostHook(a, target, exe, backup, false)
+			message, didRefresh, err := editHostHookMode(a, target, exe, backup, false, true)
 			if err != nil {
 				return installErrWithBackup(target.Source, backup, err)
 			}
-			fmt.Printf("%-7s refreshed: %s\n", target.Source, strings.TrimPrefix(message, "installed in: "))
-			refreshed = true
+			if didRefresh {
+				fmt.Printf("%-7s refreshed: %s\n", target.Source, strings.TrimPrefix(message, "installed in: "))
+				refreshed = true
+			}
 		}
 	}
 
@@ -765,15 +787,11 @@ func Refresh(a store.App, only string) error {
 	}
 
 	if wantHerdr {
-		_, manifest, _, err := readHerdrManifestWithState(a)
+		message, didRefresh, err := refreshHerdrMod(a)
 		if err != nil {
-			return err
+			return installErrWithBackup("herdr", backup, err)
 		}
-		if manifest != nil {
-			message, err := installHerdrMod(a, true)
-			if err != nil {
-				return installErrWithBackup("herdr", backup, err)
-			}
+		if didRefresh {
 			fmt.Printf("%-7s refreshed: %s\n", "herdr", strings.TrimPrefix(message, "installed in: "))
 			refreshed = true
 		}
@@ -809,6 +827,15 @@ func containsOwnedHookEntry(v any) bool {
 	return false
 }
 
+func hasOwnedHookInRecord(cfg store.Record) bool {
+	for _, key := range []string{"hooks", "next-prompt", "np-shadow"} {
+		if containsOwnedHookEntry(cfg[key]) {
+			return true
+		}
+	}
+	return false
+}
+
 // HasOwnedHook reports whether a host settings file contains a next-prompt hook.
 func HasOwnedHook(path string) bool {
 	data, err := os.ReadFile(path)
@@ -819,12 +846,7 @@ func HasOwnedHook(path string) bool {
 	if err != nil {
 		return false
 	}
-	for _, key := range []string{"hooks", "next-prompt", "np-shadow"} {
-		if containsOwnedHookEntry(cfg[key]) {
-			return true
-		}
-	}
-	return false
+	return hasOwnedHookInRecord(cfg)
 }
 
 // InstallHostHooks edits the CLI hook files. Claude goes last so the Grok compat decision knows

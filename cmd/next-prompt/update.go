@@ -169,7 +169,9 @@ func fetchLatestRelease(ctx context.Context) (string, semver, error) {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
 	}()
-	if resp.StatusCode < 300 || resp.StatusCode >= 400 {
+	switch resp.StatusCode {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+	default:
 		return "", semver{}, fmt.Errorf("unexpected release check response (HTTP %d)", resp.StatusCode)
 	}
 	loc := strings.TrimSpace(resp.Header.Get("Location"))
@@ -180,22 +182,26 @@ func fetchLatestRelease(ctx context.Context) (string, semver, error) {
 	if err != nil {
 		return "", semver{}, fmt.Errorf("invalid release redirect URL: %w", err)
 	}
+	if !strings.EqualFold(targetURL.Scheme, reqURL.Scheme) {
+		return "", semver{}, fmt.Errorf("refusing release redirect scheme change to %q", targetURL.Scheme)
+	}
 	if !strings.EqualFold(targetURL.Host, reqURL.Host) {
 		return "", semver{}, fmt.Errorf("refusing cross-host release redirect to %s", targetURL.Host)
 	}
-	marker := "/releases/tag/"
-	idx := strings.Index(targetURL.Path, marker)
-	if idx < 0 {
+	if !strings.HasSuffix(reqURL.Path, "/latest") {
+		return "", semver{}, fmt.Errorf("invalid release check path %q", reqURL.Path)
+	}
+	expectedPrefix := strings.TrimSuffix(reqURL.Path, "/latest") + "/tag/"
+	if !strings.HasPrefix(targetURL.Path, expectedPrefix) {
 		return "", semver{}, fmt.Errorf("unexpected release redirect path %q", targetURL.Path)
 	}
-	tag := path.Clean("/" + targetURL.Path[idx+len(marker):])
-	tag = strings.TrimPrefix(tag, "/")
-	if strings.Contains(tag, "/") {
-		return "", semver{}, fmt.Errorf("invalid release tag %q", tag)
+	rawTag := strings.TrimPrefix(targetURL.Path, expectedPrefix)
+	if rawTag == "" || strings.Contains(rawTag, "/") || rawTag == "." || rawTag == ".." || path.Clean("/"+rawTag) != "/"+rawTag {
+		return "", semver{}, fmt.Errorf("invalid release tag %q", rawTag)
 	}
-	ver, ok := parseStableSemver(tag)
+	ver, ok := parseStableSemver(rawTag)
 	if !ok {
-		return "", semver{}, fmt.Errorf("latest release tag %q is not a stable semver release", tag)
+		return "", semver{}, fmt.Errorf("latest release tag %q is not a stable semver release", rawTag)
 	}
 	return formatSemverTag(ver), ver, nil
 }
@@ -227,10 +233,9 @@ func runUpdateCheck(out io.Writer, includeDrift bool) error {
 		return err
 	}
 
-	exePath, _ := install.InstallExecutablePath()
-	if exePath == "" {
-		exePath, _ = os.Executable()
-	}
+	// Always inspect the currently running binary (ignoring NEXT_PROMPT_BIN) so
+	// version comparison and upgrade guidance always refer to the same executable.
+	exePath, _ := os.Executable()
 	home, _ := os.UserHomeDir()
 	origin := detectInstallOrigin(exePath, home, os.Getenv("GOBIN"), os.Getenv("GOPATH"))
 
@@ -249,15 +254,45 @@ func runUpdateCheck(out io.Writer, includeDrift bool) error {
 
 	if includeDrift {
 		if a, appErr := store.NewApp(); appErr == nil {
-			if rtInfo, rtErr := install.InspectRuntime(a); rtErr == nil &&
-				rtInfo.Status != install.RuntimeNotInstalled && rtInfo.Status != install.RuntimeCurrent {
-				fmt.Fprintf(out, "runtime assets: %s (run 'next-prompt install --refresh')\n", rtInfo.Status)
+			if rtInfo, rtErr := install.InspectRuntime(a); rtErr == nil {
+				if line := formatRuntimeDriftHint(rtInfo); line != "" {
+					fmt.Fprintln(out, line)
+				}
 			}
-			if hInfo, hErr := install.InspectHerdrMod(a); hErr == nil &&
-				hInfo.Status != install.HerdrModNotInstalled && hInfo.Status != install.HerdrModInstalled {
-				fmt.Fprintf(out, "herdr mod: %s (run 'next-prompt install --refresh')\n", hInfo.Status)
+			if hInfo, hErr := install.InspectHerdrMod(a); hErr == nil {
+				if line := formatHerdrDriftHint(hInfo); line != "" {
+					fmt.Fprintln(out, line)
+				}
 			}
 		}
 	}
 	return nil
+}
+
+func formatRuntimeDriftHint(info install.RuntimeInfo) string {
+	switch info.Status {
+	case install.RuntimeOutdated, install.RuntimeExeMismatch, install.RuntimeIncomplete:
+		return fmt.Sprintf("runtime assets: %s (run 'next-prompt install --refresh')", info.Status)
+	case install.RuntimeModified:
+		return fmt.Sprintf("runtime assets: modified (%s; move or remove modified files before running 'next-prompt install --refresh')", info.Path)
+	case install.RuntimeUnmanaged:
+		return fmt.Sprintf("runtime assets: unmanaged (%s; move or remove it if you want next-prompt to manage it)", info.Path)
+	default:
+		return ""
+	}
+}
+
+func formatHerdrDriftHint(info install.HerdrModInfo) string {
+	switch info.Status {
+	case install.HerdrModOutdated:
+		return "herdr mod: outdated (run 'next-prompt install --refresh' and restart Herdr)"
+	case install.HerdrModIncomplete:
+		return "herdr mod: incomplete (run 'next-prompt install --only herdr' to repair)"
+	case install.HerdrModModified:
+		return fmt.Sprintf("herdr mod: modified (%s; move or remove modified files before running 'next-prompt install --only herdr')", info.Path)
+	case install.HerdrModUnmanaged:
+		return fmt.Sprintf("herdr mod: unmanaged (%s; move or remove it if you want next-prompt to manage it)", info.Path)
+	default:
+		return ""
+	}
 }

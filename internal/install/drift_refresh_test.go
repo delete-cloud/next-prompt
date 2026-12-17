@@ -198,8 +198,194 @@ func TestObsoleteRuntimeFilePruningPreservesModifiedFiles(t *testing.T) {
 	if _, ok := after.Files[cleanRel]; ok {
 		t.Fatalf("pruned file still listed in manifest")
 	}
-	if _, ok := after.Files[dirtyRel]; ok {
-		t.Fatalf("obsolete file still listed in new manifest")
+	if gotHash := after.Files[dirtyRel]; gotHash != store.SHA256Hex([]byte("original obsolete\n")) {
+		t.Fatalf("preserved modified obsolete file should remain tracked in manifest, got hash %q", gotHash)
+	}
+	if info, err := InspectRuntimeFor(a, exe, runtime.GOOS); err != nil || info.Status != RuntimeModified {
+		t.Fatalf("InspectRuntimeFor with preserved modified obsolete file = (%+v, %v), want modified", info, err)
+	}
+	// Once user removes the modified obsolete file, next refresh drops it cleanly and returns to current.
+	if err := os.Remove(dirtyPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := materializeRuntimeFor(a, exe, runtime.GOOS); err != nil {
+		t.Fatal(err)
+	}
+	afterClean, err := readRuntimeManifest(a)
+	if err != nil || afterClean == nil {
+		t.Fatalf("post-cleanup manifest = (%v, %v)", afterClean, err)
+	}
+	if _, ok := afterClean.Files[dirtyRel]; ok {
+		t.Fatalf("removed obsolete file still listed in manifest after cleanup refresh")
+	}
+	if info, err := InspectRuntimeFor(a, exe, runtime.GOOS); err != nil || info.Status != RuntimeCurrent {
+		t.Fatalf("InspectRuntimeFor after cleanup = (%+v, %v), want current", info, err)
+	}
+}
+
+func TestLegacyManifestWithoutExeReportsOutdatedNotExeMismatch(t *testing.T) {
+	a := testutil.ScratchApp(t)
+	exe := filepath.Join(t.TempDir(), "next-prompt")
+	if err := materializeRuntimeFor(a, exe, runtime.GOOS); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a legacy v0.2.2 manifest (no exe field) where a launcher template changed.
+	manifest, err := readRuntimeManifest(a)
+	if err != nil || manifest == nil {
+		t.Fatalf("readRuntimeManifest = (%v, %v)", manifest, err)
+	}
+	manifest.Exe = ""
+	launcherRel := "launchers/np-acp"
+	if runtime.GOOS == "windows" {
+		launcherRel = "launchers/np-acp.cmd"
+	}
+	oldLauncher := []byte("#!/bin/sh\n# older template\n")
+	if err := os.WriteFile(filepath.Join(a.Path("runtime"), filepath.FromSlash(launcherRel)), oldLauncher, 0755); err != nil {
+		t.Fatal(err)
+	}
+	manifest.Files[launcherRel] = store.SHA256Hex(oldLauncher)
+	writeManifestFile(t, filepath.Join(a.Path("runtime"), runtimeManifestName), manifest)
+
+	info, err := InspectRuntimeFor(a, exe, runtime.GOOS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Status != RuntimeOutdated {
+		t.Fatalf("legacy manifest without exe status = %q, want %q", info.Status, RuntimeOutdated)
+	}
+}
+
+func TestRefreshDoesNotAdoptEmptyManifestDirectories(t *testing.T) {
+	a := testutil.ScratchApp(t)
+	t.Setenv("HERDR_APP_HOME", filepath.Join(a.Home, "herdr-home"))
+	t.Setenv("PASEO_HOME", filepath.Join(a.Home, "no-paseo"))
+	t.Setenv("LODY_DATA_DIR", filepath.Join(a.Home, "no-lody"))
+
+	rtDir := a.Path("runtime")
+	if err := os.MkdirAll(rtDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeManifestFile(t, filepath.Join(rtDir, runtimeManifestName), map[string]any{"files": map[string]string{}})
+
+	herdrDir := HerdrModDir(a)
+	if err := os.MkdirAll(herdrDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeManifestFile(t, filepath.Join(herdrDir, herdrModManifestName), map[string]any{"files": map[string]string{}})
+
+	out, err := testutil.CaptureStdout(t, func() error {
+		return Refresh(a, "")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "nothing installed to refresh") {
+		t.Fatalf("expected Refresh to skip empty-manifest dirs, got:\n%s", out)
+	}
+	if rtInfo, err := InspectRuntime(a); err != nil || rtInfo.Status != RuntimeUnmanaged {
+		t.Fatalf("runtime should stay unmanaged, got (%+v, %v)", rtInfo, err)
+	}
+	if hInfo, err := InspectHerdrMod(a); err != nil || hInfo.Status != HerdrModUnmanaged {
+		t.Fatalf("herdr should stay unmanaged, got (%+v, %v)", hInfo, err)
+	}
+}
+
+func TestRefreshDoesNotResurrectConcurrentlyUninstalledIntegrations(t *testing.T) {
+	a := testutil.ScratchApp(t)
+	t.Setenv("HERDR_APP_HOME", filepath.Join(a.Home, "herdr-home"))
+	t.Setenv("PASEO_HOME", filepath.Join(a.Home, "no-paseo"))
+	t.Setenv("LODY_DATA_DIR", filepath.Join(a.Home, "no-lody"))
+
+	codexHooks := filepath.Join(a.Home, ".codex", "hooks.json")
+	if err := os.MkdirAll(filepath.Dir(codexHooks), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(codexHooks, []byte(`{"hooks":{}}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := testutil.CaptureStdout(t, func() error {
+		return Install(a, "codex,herdr", false)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate concurrent uninstall completing right after Refresh's pre-check and before each lock.
+	prevHookHook := beforeHookRefreshLock
+	prevHerdrHook := beforeHerdrRefreshLock
+	t.Cleanup(func() {
+		beforeHookRefreshLock = prevHookHook
+		beforeHerdrRefreshLock = prevHerdrHook
+	})
+	beforeHookRefreshLock = func(path string) {
+		if path == codexHooks {
+			_, _ = testutil.CaptureStdout(t, func() error {
+				return Install(a, "codex", true)
+			})
+		}
+	}
+	beforeHerdrRefreshLock = func(string) {
+		_, _ = testutil.CaptureStdout(t, func() error {
+			return Install(a, "herdr", true)
+		})
+	}
+
+	out, err := testutil.CaptureStdout(t, func() error {
+		return Refresh(a, "codex,herdr")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "nothing installed to refresh") {
+		t.Fatalf("expected Refresh not to resurrect concurrently uninstalled targets, got:\n%s", out)
+	}
+	if HasOwnedHook(codexHooks) {
+		t.Fatal("Refresh resurrected uninstalled codex hook")
+	}
+	if hInfo, err := InspectHerdrMod(a); err != nil || hInfo.Status != HerdrModNotInstalled {
+		t.Fatalf("Refresh resurrected uninstalled herdr mod: (%+v, %v)", hInfo, err)
+	}
+}
+
+func TestPruneErrorFailsRefreshAndPreservesManifestOwnership(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink parent test uses Unix symlinks")
+	}
+	a := testutil.ScratchApp(t)
+	exe := filepath.Join(t.TempDir(), "next-prompt")
+	if err := materializeRuntimeFor(a, exe, runtime.GOOS); err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := readRuntimeManifest(a)
+	if err != nil || manifest == nil {
+		t.Fatalf("readRuntimeManifest = (%v, %v)", manifest, err)
+	}
+	outside := t.TempDir()
+	victim := filepath.Join(outside, "victim.txt")
+	if err := os.WriteFile(victim, []byte("do not delete\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(a.Path("runtime"), "obsolete-link")); err != nil {
+		t.Fatal(err)
+	}
+	obsoleteRel := "obsolete-link/victim.txt"
+	manifest.Files[obsoleteRel] = store.SHA256Hex([]byte("do not delete\n"))
+	writeManifestFile(t, filepath.Join(a.Path("runtime"), runtimeManifestName), manifest)
+
+	err = materializeRuntimeFor(a, exe, runtime.GOOS)
+	if err == nil {
+		t.Fatal("expected prune error when obsolete parent is a symlink")
+	}
+	if _, statErr := os.Stat(victim); statErr != nil {
+		t.Fatalf("outside victim was deleted: %v", statErr)
+	}
+	// Manifest must still retain the obsolete entry so ownership is not silently lost.
+	after, rerr := readRuntimeManifest(a)
+	if rerr != nil || after == nil {
+		t.Fatalf("manifest after failed prune = (%v, %v)", after, rerr)
+	}
+	if _, ok := after.Files[obsoleteRel]; !ok {
+		t.Fatal("manifest dropped obsolete entry after prune error")
 	}
 }
 

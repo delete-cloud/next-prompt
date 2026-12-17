@@ -292,3 +292,174 @@ func TerminateChildForce(p *os.Process) error { return p.Kill() }
 func BrokenPipeExitCode(error) (int, bool) { return 0, false }
 
 func SignalExitStatus(*exec.ExitError, func()) (int, bool) { return 0, false }
+
+func verifyWindowsNonReparseDirChain(root string, dirs []string) (string, bool, error) {
+	cur := filepath.Clean(root)
+	checkDir := func(p string) (bool, error) {
+		ptr, err := windows.UTF16PtrFromString(windowsLongPath(p))
+		if err != nil {
+			return false, err
+		}
+		attrs, err := windows.GetFileAttributes(ptr)
+		if err != nil {
+			if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+				return false, nil
+			}
+			return false, err
+		}
+		if attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || attrs&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+			return false, fmt.Errorf("%s is not a regular directory", p)
+		}
+		return true, nil
+	}
+	ok, err := checkDir(cur)
+	if err != nil || !ok {
+		return "", ok, err
+	}
+	for _, seg := range dirs {
+		cur = filepath.Join(cur, seg)
+		ok, err = checkDir(cur)
+		if err != nil || !ok {
+			return "", ok, err
+		}
+	}
+	return cur, true, nil
+}
+
+func readAllWindowsHandle(h windows.Handle) ([]byte, error) {
+	var out []byte
+	buf := make([]byte, 32*1024)
+	for {
+		var done uint32
+		err := windows.ReadFile(h, buf, &done, nil)
+		if done > 0 {
+			out = append(out, buf[:done]...)
+		}
+		if err != nil {
+			if errors.Is(err, windows.ERROR_HANDLE_EOF) {
+				return out, nil
+			}
+			return nil, err
+		}
+		if done == 0 {
+			return out, nil
+		}
+	}
+}
+
+// RemoveVerifiedRegularFile opens rel strictly inside root with FILE_FLAG_OPEN_REPARSE_POINT
+// and without write/delete sharing, verifies match(content) from the opened handle, and marks
+// that exact handle for deletion via FileDispositionInfo.
+func RemoveVerifiedRegularFile(root, rel string, match func([]byte) bool) (removed bool, preserved bool, err error) {
+	parts, err := splitSafeRelativePath(rel)
+	if err != nil {
+		return false, false, err
+	}
+	parentDir, exists, err := verifyWindowsNonReparseDirChain(root, parts[:len(parts)-1])
+	if err != nil || !exists {
+		return false, false, err
+	}
+	target := filepath.Join(parentDir, parts[len(parts)-1])
+	ptr, err := windows.UTF16PtrFromString(windowsLongPath(target))
+	if err != nil {
+		return false, false, err
+	}
+	h, err := windows.CreateFile(
+		ptr,
+		windows.GENERIC_READ|windows.DELETE,
+		windows.FILE_SHARE_READ,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_OPEN_REPARSE_POINT,
+		0,
+	)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+			return false, false, nil
+		}
+		return false, false, err
+	}
+	defer windows.CloseHandle(h)
+
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		return false, false, err
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 ||
+		info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return false, true, nil
+	}
+	data, err := readAllWindowsHandle(h)
+	if err != nil {
+		return false, false, err
+	}
+	if !match(data) {
+		return false, true, nil
+	}
+	var disp struct{ DeleteFile byte }
+	disp.DeleteFile = 1
+	if err := windows.SetFileInformationByHandle(
+		h,
+		windows.FileDispositionInfo,
+		(*byte)(unsafe.Pointer(&disp)),
+		uint32(unsafe.Sizeof(disp)),
+	); err != nil {
+		return false, false, err
+	}
+	return true, false, nil
+}
+
+// RemoveEmptyDirWithin removes an empty subdirectory relDir confined strictly inside root
+// without following reparse points. Non-empty or absent directories are ignored cleanly.
+func RemoveEmptyDirWithin(root, relDir string) error {
+	parts, err := splitSafeRelativePath(relDir)
+	if err != nil {
+		return err
+	}
+	parentDir, exists, err := verifyWindowsNonReparseDirChain(root, parts[:len(parts)-1])
+	if err != nil || !exists {
+		return err
+	}
+	target := filepath.Join(parentDir, parts[len(parts)-1])
+	ptr, err := windows.UTF16PtrFromString(windowsLongPath(target))
+	if err != nil {
+		return err
+	}
+	h, err := windows.CreateFile(
+		ptr,
+		windows.DELETE,
+		0,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT,
+		0,
+	)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+			return nil
+		}
+		return err
+	}
+	defer windows.CloseHandle(h)
+
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		return err
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 ||
+		info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return nil
+	}
+	var disp struct{ DeleteFile byte }
+	disp.DeleteFile = 1
+	err = windows.SetFileInformationByHandle(
+		h,
+		windows.FileDispositionInfo,
+		(*byte)(unsafe.Pointer(&disp)),
+		uint32(unsafe.Sizeof(disp)),
+	)
+	if err == nil || errors.Is(err, windows.ERROR_DIR_NOT_EMPTY) || errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+		return nil
+	}
+	return err
+}

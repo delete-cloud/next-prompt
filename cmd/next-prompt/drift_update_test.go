@@ -157,7 +157,7 @@ func TestUpdateCheckAgainstLocalServer(t *testing.T) {
 	t.Run("rejects cross-host redirect", func(t *testing.T) {
 		withVersion(t, "0.2.2")
 		withReleaseServer(t, func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Location", "https://evil.example/delete-cloud/next-prompt/releases/tag/v9.9.9")
+			w.Header().Set("Location", "http://evil.example/delete-cloud/next-prompt/releases/tag/v9.9.9")
 			w.WriteHeader(http.StatusFound)
 		})
 		var buf bytes.Buffer
@@ -177,6 +177,66 @@ func TestUpdateCheckAgainstLocalServer(t *testing.T) {
 		err := runUpdateCheck(&buf, false)
 		if err == nil || !strings.Contains(err.Error(), "stable semver") {
 			t.Fatalf("expected stable semver error, got %v", err)
+		}
+	})
+
+	t.Run("rejects unrelated repo path, scheme change, non-redirect 304, and extra path segments", func(t *testing.T) {
+		withVersion(t, "0.2.2")
+		cases := []struct {
+			name   string
+			status int
+			loc    string
+			want   string
+		}{
+			{"unrelated repo", http.StatusFound, "/other/repo/releases/tag/v99.0.0", "unexpected release redirect path"},
+			{"scheme change", http.StatusFound, "https://127.0.0.1/delete-cloud/next-prompt/releases/tag/v99.0.0", "scheme change"},
+			{"non-redirect 304", http.StatusNotModified, "/delete-cloud/next-prompt/releases/tag/v0.2.3", "HTTP 304"},
+			{"extra path segment", http.StatusFound, "/delete-cloud/next-prompt/releases/tag/v0.2.3/extra", "invalid release tag"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				withReleaseServer(t, func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Location", tc.loc)
+					w.WriteHeader(tc.status)
+				})
+				var buf bytes.Buffer
+				err := runUpdateCheck(&buf, false)
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("case %s: err = %v, want substring %q", tc.name, err, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("ignores NEXT_PROMPT_BIN when determining install origin and upgrade path", func(t *testing.T) {
+		withVersion(t, "0.2.2")
+		t.Setenv("NEXT_PROMPT_BIN", "/opt/homebrew/Caskroom/next-prompt/0.2.2/next-prompt")
+		withReleaseServer(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", "/delete-cloud/next-prompt/releases/tag/v0.2.3")
+			w.WriteHeader(http.StatusFound)
+		})
+		var buf bytes.Buffer
+		if err := runUpdateCheck(&buf, false); err != nil {
+			t.Fatal(err)
+		}
+		out := buf.String()
+		if strings.Contains(out, "Caskroom") || strings.Contains(out, "brew upgrade") {
+			t.Fatalf("NEXT_PROMPT_BIN hijacked upgrade guidance:\n%s", out)
+		}
+	})
+
+	t.Run("accurate drift hints for modified and unmanaged states", func(t *testing.T) {
+		if got := formatRuntimeDriftHint(install.RuntimeInfo{Status: install.RuntimeModified, Path: "/tmp/rt"}); !strings.Contains(got, "move or remove modified files") {
+			t.Fatalf("unexpected modified runtime hint: %q", got)
+		}
+		if got := formatRuntimeDriftHint(install.RuntimeInfo{Status: install.RuntimeUnmanaged, Path: "/tmp/rt"}); strings.Contains(got, "install --refresh") || !strings.Contains(got, "move or remove") {
+			t.Fatalf("unexpected unmanaged runtime hint: %q", got)
+		}
+		if got := formatHerdrDriftHint(install.HerdrModInfo{Status: install.HerdrModModified, Path: "/tmp/hm"}); !strings.Contains(got, "move or remove modified files") || !strings.Contains(got, "--only herdr") {
+			t.Fatalf("unexpected modified herdr hint: %q", got)
+		}
+		if got := formatHerdrDriftHint(install.HerdrModInfo{Status: install.HerdrModUnmanaged, Path: "/tmp/hm"}); strings.Contains(got, "install --refresh") || !strings.Contains(got, "move or remove") {
+			t.Fatalf("unexpected unmanaged herdr hint: %q", got)
 		}
 	})
 }
