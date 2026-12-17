@@ -192,11 +192,14 @@ export function buildSaveRequest(
     (Boolean(info?.default_protocol) && input.protocol !== info?.default_protocol);
 
   const apiKey = input.apiKey.trim();
+  const originReferenceUrl =
+    cleanEditableUrl(input.pinnedBaseUrl) ||
+    (input.provider === "custom" ? cleanEditableUrl(info?.saved_base_url) : pinnedFallbackUrl);
   const effectiveClearApiKey = reconcileClearApiKey(
     input.clearApiKey,
     Boolean(info?.has_saved_key),
     typedBaseUrl,
-    pinnedFallbackUrl,
+    originReferenceUrl,
   );
 
   return {

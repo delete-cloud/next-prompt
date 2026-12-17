@@ -1196,6 +1196,61 @@ try {
 						"settings_logic resets keyless clearApiKey when origin reverts and preserves clearApiKey for saved keys",
 					);
 
+					// 4b. Keyless custom provider origin change preserves clearApiKey=true and drops it when reverted
+					const customStatus = {
+						...freshStatus,
+						providers: [
+							...freshStatus.providers,
+							{
+								id: "custom",
+								protocol: "chat",
+								default_protocol: "",
+								saved_protocol: "chat",
+								default_base_url: "",
+								saved_base_url: "http://localhost:8000",
+								effective_base_url: "http://localhost:8000",
+								key_source: "none",
+								has_saved_key: false,
+								dual_auth: false,
+								api_key_envs: [],
+							},
+						],
+					};
+					const customForm = settingsLogic.initialFormForProvider("custom", customStatus);
+					const customMoved = settingsLogic.buildSaveRequest({
+						provider: "custom",
+						status: customStatus,
+						model: "vllm-model",
+						baseUrl: "http://gpu-box:8000",
+						pinnedBaseUrl: customForm.pinnedBaseUrl,
+						protocol: "chat",
+						apiKey: "",
+						clearApiKey: true,
+						dualAuth: false,
+						skipProbe: true,
+					});
+					const customReverted = settingsLogic.buildSaveRequest({
+						provider: "custom",
+						status: customStatus,
+						model: "vllm-model",
+						baseUrl: "http://localhost:8000",
+						pinnedBaseUrl: customForm.pinnedBaseUrl,
+						protocol: "chat",
+						apiKey: "",
+						clearApiKey: true,
+						dualAuth: false,
+						skipProbe: true,
+					});
+					check(
+						customForm.pinnedBaseUrl === "http://localhost:8000" &&
+							customMoved.ok &&
+							customMoved.payload.clearApiKey === true &&
+							customMoved.payload.baseUrl === "http://gpu-box:8000" &&
+							customReverted.ok &&
+							customReverted.payload.clearApiKey === undefined,
+						"settings_logic preserves keyless clearApiKey for custom endpoint origin changes and drops it on revert",
+					);
+
 					// 5. Redacted model IDs are excluded from selectable dropdown options
 					const filteredModels = settingsLogic.selectableModelChoices([
 						{ id: "deepseek-chat", display_id: "deepseek:deepseek-chat", display_name: "DeepSeek Chat" },

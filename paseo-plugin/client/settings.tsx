@@ -196,8 +196,16 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
       setSnapshot(next);
       if (next.cliState !== "ready" || !next.status) return;
       const nextInfo = next.status.providers.find((p) => p.id === provider);
-      const nextEndpoint = nextInfo?.effective_base_url || nextInfo?.default_base_url || "";
+      const nextEndpoint =
+        provider === "custom"
+          ? nextInfo?.saved_base_url && nextInfo.saved_base_url !== INVALID_URL_SENTINEL
+            ? nextInfo.saved_base_url
+            : ""
+          : nextInfo?.effective_base_url || nextInfo?.default_base_url || "";
+      const currentTypedUrl = baseUrlInputRef.current?.getText() ?? baseUrl;
+      let effectivePinned = pinnedBaseUrl;
       if (hasOriginChange(nextEndpoint, pinnedBaseUrl)) {
+        effectivePinned = nextEndpoint;
         const hadDraftKey = Boolean((apiKeyInputRef.current?.getText() ?? apiKey).trim());
         setPinnedBaseUrl(nextEndpoint);
         if (hadDraftKey) {
@@ -208,8 +216,11 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
           });
         }
       }
+      setClearApiKey((prev) =>
+        reconcileClearApiKey(prev, Boolean(nextInfo?.has_saved_key), currentTypedUrl, effectivePinned),
+      );
     },
-    [apiKey, pinnedBaseUrl, provider, toast],
+    [apiKey, baseUrl, pinnedBaseUrl, provider, toast],
   );
 
   const handleToggle = useCallback(
