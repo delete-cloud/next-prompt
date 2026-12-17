@@ -101,9 +101,14 @@ func TestCIReleaseAndWindowsE2EGates(t *testing.T) {
 		t.Errorf("ci.yml still references removed legacy scripts:\n%s", ci)
 	}
 	for _, want := range []string{
+		`workflow_dispatch:`,
+		`gofmt -l .`,
 		`for f in bin/np-t3 raycast/paste-next-prompt.sh tests/run.sh; do`,
 		`sh -n "$f"`,
 		`node tests/test_t3_patch.mjs .`,
+		`github.event.pull_request.head.repo.full_name == github.repository`,
+		`fromJSON('["self-hosted","macOS","ARM64"]')`,
+		`|| 'macos-latest'`,
 	} {
 		if !strings.Contains(ci, want) {
 			t.Errorf("ci.yml missing %q", want)
