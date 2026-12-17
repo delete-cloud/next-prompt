@@ -1,5 +1,5 @@
 """A stand-in for the model endpoint: answers every /v1/messages with the text in reply.txt, after delay.txt seconds."""
-import http.server, json, os, sys, time
+import http.server, json, os, socketserver, sys, time
 
 d = sys.argv[1]
 
@@ -26,6 +26,17 @@ class H(http.server.BaseHTTPRequestHandler):
         pass
 
 
-srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
-open(os.path.join(d, "port"), "w").write(str(srv.server_address[1]))
+class LoopbackServer(http.server.ThreadingHTTPServer):
+    def server_bind(self):
+        # Skip HTTPServer's socket.getfqdn() reverse-DNS lookup, which can stall >10s on macOS hosts.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = "127.0.0.1"
+        self.server_port = self.server_address[1]
+
+
+srv = LoopbackServer(("127.0.0.1", 0), H)
+port_tmp = os.path.join(d, "port.tmp")
+with open(port_tmp, "w", encoding="utf-8") as fh:
+    fh.write(str(srv.server_address[1]))
+os.replace(port_tmp, os.path.join(d, "port"))
 srv.serve_forever()
