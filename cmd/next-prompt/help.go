@@ -26,7 +26,7 @@ var groups = []commandGroup{
 		{"setup", "[options]", "Configure a provider, credentials and prediction model.", "setup --provider openai --api-key-stdin --model gpt-4o-mini", setupCommand},
 		{"install", "[--only <targets>]", "Install hooks, launchers, plugins and mods.", "install --only codex,paseo,herdr", installCommand},
 		{"uninstall", "[--only <targets>]", "Remove managed integrations and restore wrapped agents.", "uninstall --only codex,herdr", installCommand},
-		{"status", "", "Show active settings, integrations and recent activity.", "status", statusCommand},
+		{"status", "[--json]", "Show active settings, integrations and recent activity.", "status --json", statusCommand},
 		{"doctor", "[options]", "Check configuration, integrations and delivery.", "doctor --days 14 --probe", doctorCommand},
 	}},
 	{"Daily Controls", []command{

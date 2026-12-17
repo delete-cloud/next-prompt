@@ -129,7 +129,9 @@ for name in LAUNCHERS:
 
 ASSETS = ["t3-adapter/hook.mjs", "t3-adapter/patch.mjs",
           *(f"paseo-plugin/{f}" for f in (
-              "paseo-plugin.json", "OVERVIEW.md", "index.client.tsx", "index.server.ts", "server/turn.ts", "shared/suggestions.ts")),
+              "paseo-plugin.json", "OVERVIEW.md", "index.client.tsx", "index.server.ts",
+              "client/settings.tsx", "client/settings_logic.ts", "server/turn.ts", "server/settings.ts",
+              "shared/suggestions.ts", "shared/settings.ts")),
           *(f"herdr-mod/{f}" for f in ("mod.json", "main.js", "logic.js", "OVERVIEW.md"))]
 for name in ASSETS:
     asset = runtime / name

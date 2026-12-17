@@ -1,0 +1,741 @@
+import { type PluginSurfaceProps, useRpc } from "@getpaseo/plugin/client";
+import {
+  copyText,
+  Loading,
+  ScrollView,
+  SettingsAction,
+  SettingsCard,
+  SettingsInput,
+  type SettingsInputHandle,
+  SettingsRow,
+  SettingsSection,
+  SettingsSelect,
+  SettingsSwitch,
+  useToast,
+} from "@getpaseo/plugin/client/ui";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type ClaudeNativePolicy,
+  type CoreStatus,
+  type ModelChoice,
+  PROVIDER_PRESETS,
+  type ProtocolId,
+  type ProviderId,
+  type SettingsSnapshot,
+  settingsGet,
+  settingsListModels,
+  settingsNativeClaude,
+  settingsProbe,
+  settingsSave,
+  settingsToggle,
+} from "../shared/settings";
+import {
+  buildSaveRequest,
+  CLAUDE_POLICY_OPTIONS,
+  describeKeyHint,
+  describeStatusHint,
+  hasOriginChange,
+  initialFormForProvider,
+  INVALID_URL_SENTINEL,
+  isClaudePolicy,
+  isProtocolId,
+  isProviderId,
+  isStaleGeneration,
+  presetFor,
+  PROTOCOL_OPTIONS,
+  reconcileClearApiKey,
+  reconcileClearApiKeyOnRefresh,
+  selectableModelChoices,
+} from "./settings_logic";
+
+const HOMEBREW_INSTALL_CMD = "brew install --cask delete-cloud/tap/next-prompt";
+const RELEASES_URL = "https://github.com/delete-cloud/next-prompt/releases";
+
+export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
+  const toast = useToast();
+  const fetchSettings = useRpc(settingsGet);
+  const runToggle = useRpc(settingsToggle);
+  const runSave = useRpc(settingsSave);
+  const runProbe = useRpc(settingsProbe);
+  const runNativeClaude = useRpc(settingsNativeClaude);
+  const runListModels = useRpc(settingsListModels);
+
+  const [snapshot, setSnapshot] = useState<SettingsSnapshot | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [probeMessage, setProbeMessage] = useState<string | null>(null);
+  const [probeError, setProbeError] = useState<string | null>(null);
+  const [saveMessage, setSaveMessage] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+
+  const [provider, setProvider] = useState<ProviderId>("deepseek");
+  const [protocol, setProtocol] = useState<ProtocolId>("chat");
+  const [baseUrl, setBaseUrl] = useState("");
+  const [pinnedBaseUrl, setPinnedBaseUrl] = useState("");
+  const [hasMalformedSavedUrl, setHasMalformedSavedUrl] = useState(false);
+  const [apiKey, setApiKey] = useState("");
+  const [clearApiKey, setClearApiKey] = useState(false);
+  const [dualAuth, setDualAuth] = useState(false);
+  const [model, setModel] = useState("deepseek-chat");
+  const [fetchedModels, setFetchedModels] = useState<ModelChoice[]>([]);
+  const [modelsError, setModelsError] = useState<string | null>(null);
+  const [fetchingModels, setFetchingModels] = useState(false);
+
+  const apiKeyInputRef = useRef<SettingsInputHandle | null>(null);
+  const baseUrlInputRef = useRef<SettingsInputHandle | null>(null);
+  const modelInputRef = useRef<SettingsInputHandle | null>(null);
+  // hostGenRef increments on every host switch; every async RPC checks it before mutating UI state.
+  const hostGenRef = useRef(0);
+  // loadSeqRef prevents out-of-order refresh calls on the same host from overwriting newer snapshots.
+  const loadSeqRef = useRef(0);
+  // providerGenRef increments on every host or provider change so slow model listings cannot leak across providers.
+  const providerGenRef = useRef(0);
+
+  const syncFormForProvider = useCallback(
+    (nextProvider: ProviderId, nextStatus: CoreStatus | null) => {
+      providerGenRef.current += 1;
+      const form = initialFormForProvider(nextProvider, nextStatus);
+      setProvider(form.provider);
+      setProtocol(form.protocol);
+      setBaseUrl(form.baseUrl);
+      setPinnedBaseUrl(form.pinnedBaseUrl);
+      setHasMalformedSavedUrl(form.hasMalformedSavedUrl);
+      setApiKey("");
+      setClearApiKey(false);
+      setDualAuth(form.dualAuth);
+      setModel(form.model);
+      setFetchedModels([]);
+      setModelsError(null);
+      setFetchingModels(false);
+
+      baseUrlInputRef.current?.replaceText(form.baseUrl);
+      apiKeyInputRef.current?.replaceText("");
+      modelInputRef.current?.replaceText(form.model);
+    },
+    [],
+  );
+
+  const loadSnapshot = useCallback(async () => {
+    const hostGen = hostGenRef.current;
+    const seq = ++loadSeqRef.current;
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const next = await fetchSettings({});
+      if (isStaleGeneration(hostGenRef.current, hostGen) || isStaleGeneration(loadSeqRef.current, seq)) return;
+      setSnapshot(next);
+      if (next.cliState === "ready" && next.status) {
+        const preferred: ProviderId = isProviderId(next.status.active_provider)
+          ? next.status.active_provider
+          : "deepseek";
+        syncFormForProvider(preferred, next.status);
+      }
+    } catch (error) {
+      if (isStaleGeneration(hostGenRef.current, hostGen) || isStaleGeneration(loadSeqRef.current, seq)) return;
+      setLoadError(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (!isStaleGeneration(hostGenRef.current, hostGen) && !isStaleGeneration(loadSeqRef.current, seq)) {
+        setLoading(false);
+      }
+    }
+  }, [fetchSettings, syncFormForProvider]);
+
+  // Reload whenever the selected host changes, invalidating all in-flight RPCs and discarding unsaved secrets.
+  useEffect(() => {
+    hostGenRef.current += 1;
+    providerGenRef.current += 1;
+    setSnapshot(null);
+    setBusy(false);
+    setFetchingModels(false);
+    setFetchedModels([]);
+    setModelsError(null);
+    setApiKey("");
+    setClearApiKey(false);
+    setProbeMessage(null);
+    setProbeError(null);
+    setSaveMessage(null);
+    setSaveError(null);
+    apiKeyInputRef.current?.replaceText("");
+    void loadSnapshot();
+  }, [host.id, loadSnapshot]);
+
+  const status = snapshot?.cliState === "ready" ? snapshot.status : null;
+  const providerInfo = useMemo(
+    () => status?.providers.find((p) => p.id === provider),
+    [status, provider],
+  );
+  const providerOptions = useMemo(
+    () => PROVIDER_PRESETS.map((preset) => ({ label: preset.label, value: preset.id })),
+    [],
+  );
+  const modelSelectOptions = useMemo(
+    () =>
+      selectableModelChoices(fetchedModels).map((item) => ({
+        label: item.display_name && item.display_name !== item.id ? `${item.id} (${item.display_name})` : item.id,
+        value: item.id,
+      })),
+    [fetchedModels],
+  );
+
+  const handleCopy = useCallback(
+    async (text: string, label: string) => {
+      try {
+        await copyText(text);
+        toast.show(`Copied ${label}`, { variant: "success" });
+      } catch {
+        toast.error("Clipboard copy is unavailable on this client.");
+      }
+    },
+    [toast],
+  );
+
+  // If an unrelated refresh (toggle / Claude policy) observes a different endpoint origin for the
+  // active provider while the user has an unsaved API key draft, invalidate the draft key immediately.
+  const applyRefreshedSnapshot = useCallback(
+    (next: SettingsSnapshot) => {
+      const prevHasSavedKey = Boolean(
+        snapshot?.cliState === "ready" && snapshot.status?.providers.find((p) => p.id === provider)?.has_saved_key,
+      );
+      setSnapshot(next);
+      if (next.cliState !== "ready" || !next.status) return;
+      const nextInfo = next.status.providers.find((p) => p.id === provider);
+      const nextEndpoint =
+        provider === "custom"
+          ? nextInfo?.saved_base_url && nextInfo.saved_base_url !== INVALID_URL_SENTINEL
+            ? nextInfo.saved_base_url
+            : ""
+          : nextInfo?.effective_base_url || nextInfo?.default_base_url || "";
+      const currentTypedUrl = baseUrlInputRef.current?.getText() ?? baseUrl;
+      let effectivePinned = pinnedBaseUrl;
+      if (hasOriginChange(nextEndpoint, pinnedBaseUrl)) {
+        effectivePinned = nextEndpoint;
+        const hadDraftKey = Boolean((apiKeyInputRef.current?.getText() ?? apiKey).trim());
+        setPinnedBaseUrl(nextEndpoint);
+        if (hadDraftKey) {
+          setApiKey("");
+          apiKeyInputRef.current?.replaceText("");
+          toast.show("Provider endpoint changed on this host; cleared unsaved API key draft.", {
+            variant: "warning",
+          });
+        }
+      }
+      setClearApiKey((prev) =>
+        reconcileClearApiKeyOnRefresh(
+          prev,
+          prevHasSavedKey,
+          Boolean(nextInfo?.has_saved_key),
+          currentTypedUrl,
+          effectivePinned,
+        ),
+      );
+    },
+    [apiKey, baseUrl, pinnedBaseUrl, provider, snapshot, toast],
+  );
+
+  const handleToggle = useCallback(
+    async (nextEnabled: boolean) => {
+      const hostGen = hostGenRef.current;
+      setBusy(true);
+      try {
+        const res = await runToggle({ enabled: nextEnabled });
+        if (isStaleGeneration(hostGenRef.current, hostGen)) return;
+        applyRefreshedSnapshot(res.settings);
+        if (res.ok) {
+          toast.show(nextEnabled ? "Next prompt enabled" : "Next prompt paused", { variant: "success" });
+        } else {
+          toast.error(res.message);
+        }
+      } catch (error) {
+        if (isStaleGeneration(hostGenRef.current, hostGen)) return;
+        toast.error(error instanceof Error ? error.message : String(error));
+      } finally {
+        if (!isStaleGeneration(hostGenRef.current, hostGen)) setBusy(false);
+      }
+    },
+    [applyRefreshedSnapshot, runToggle, toast],
+  );
+
+  const handleProbe = useCallback(async () => {
+    const hostGen = hostGenRef.current;
+    const primaryModel = status?.models[0];
+    setBusy(true);
+    setProbeMessage(null);
+    setProbeError(null);
+    try {
+      const res = await runProbe({ model: primaryModel });
+      if (isStaleGeneration(hostGenRef.current, hostGen)) return;
+      if (res.ok) {
+        setProbeMessage(res.output);
+        toast.show("Model probe succeeded", { variant: "success" });
+      } else {
+        setProbeError(res.output);
+        toast.error("Model probe failed");
+      }
+    } catch (error) {
+      if (isStaleGeneration(hostGenRef.current, hostGen)) return;
+      const msg = error instanceof Error ? error.message : String(error);
+      setProbeError(msg);
+      toast.error(msg);
+    } finally {
+      if (!isStaleGeneration(hostGenRef.current, hostGen)) setBusy(false);
+    }
+  }, [runProbe, status, toast]);
+
+  const handleProviderChange = useCallback(
+    (nextProvider: ProviderId) => {
+      setSaveMessage(null);
+      setSaveError(null);
+      syncFormForProvider(nextProvider, status);
+    },
+    [status, syncFormForProvider],
+  );
+
+  const handleFetchModels = useCallback(async () => {
+    const hostGen = hostGenRef.current;
+    const providerGen = providerGenRef.current;
+    setFetchingModels(true);
+    setModelsError(null);
+    try {
+      const res = await runListModels({ provider });
+      if (isStaleGeneration(hostGenRef.current, hostGen) || isStaleGeneration(providerGenRef.current, providerGen)) {
+        return;
+      }
+      if (!res.ok) {
+        setFetchedModels([]);
+        setModelsError(res.error);
+        toast.error(res.error);
+        return;
+      }
+      const selectable = selectableModelChoices(res.models);
+      setFetchedModels(selectable);
+      if (selectable.length === 0) {
+        setModelsError(
+          res.models.length > 0
+            ? "Returned model IDs were excluded because they contained credential text; enter a model ID manually."
+            : "Provider returned no models.",
+        );
+      } else {
+        toast.show(`Loaded ${selectable.length} model(s)`, { variant: "info" });
+      }
+    } catch (error) {
+      if (isStaleGeneration(hostGenRef.current, hostGen) || isStaleGeneration(providerGenRef.current, providerGen)) {
+        return;
+      }
+      const msg = error instanceof Error ? error.message : String(error);
+      setModelsError(msg);
+      toast.error(msg);
+    } finally {
+      if (!isStaleGeneration(hostGenRef.current, hostGen) && !isStaleGeneration(providerGenRef.current, providerGen)) {
+        setFetchingModels(false);
+      }
+    }
+  }, [provider, runListModels, toast]);
+
+  const handleSave = useCallback(
+    async (skipProbe: boolean) => {
+      const currentModel = modelInputRef.current?.getText() ?? model;
+      const currentBaseUrl = baseUrlInputRef.current?.getText() ?? baseUrl;
+      const currentApiKey = apiKeyInputRef.current?.getText() ?? apiKey;
+
+      const built = buildSaveRequest({
+        provider,
+        status,
+        model: currentModel,
+        baseUrl: currentBaseUrl,
+        pinnedBaseUrl,
+        protocol,
+        apiKey: currentApiKey,
+        clearApiKey,
+        dualAuth,
+        skipProbe,
+      });
+      if (!built.ok) {
+        setSaveError(built.error);
+        toast.error(built.error);
+        return;
+      }
+
+      const hostGen = hostGenRef.current;
+      setBusy(true);
+      setSaveMessage(null);
+      setSaveError(null);
+      try {
+        const res = await runSave(built.payload);
+        if (isStaleGeneration(hostGenRef.current, hostGen)) return;
+        if (res.ok) {
+          setSnapshot(res.settings);
+          setSaveMessage(res.message);
+          setApiKey("");
+          setClearApiKey(false);
+          apiKeyInputRef.current?.replaceText("");
+          if (res.settings.cliState === "ready" && res.settings.status) {
+            syncFormForProvider(provider, res.settings.status);
+          }
+          toast.show(res.message, { variant: "success" });
+        } else {
+          applyRefreshedSnapshot(res.settings);
+          setSaveError(res.message);
+          toast.error(res.message);
+        }
+      } catch (error) {
+        if (isStaleGeneration(hostGenRef.current, hostGen)) return;
+        const msg = error instanceof Error ? error.message : String(error);
+        setSaveError(msg);
+        toast.error(msg);
+      } finally {
+        if (!isStaleGeneration(hostGenRef.current, hostGen)) setBusy(false);
+      }
+    },
+    [apiKey, applyRefreshedSnapshot, baseUrl, clearApiKey, dualAuth, model, pinnedBaseUrl, protocol, provider, runSave, status, syncFormForProvider, toast],
+  );
+
+  const handleClaudePolicyChange = useCallback(
+    async (policy: ClaudeNativePolicy) => {
+      const hostGen = hostGenRef.current;
+      setBusy(true);
+      try {
+        const res = await runNativeClaude({ policy });
+        if (isStaleGeneration(hostGenRef.current, hostGen)) return;
+        applyRefreshedSnapshot(res.settings);
+        if (res.ok) {
+          toast.show("Updated global Claude suggestion policy", { variant: "success" });
+        } else {
+          toast.error(res.message);
+        }
+      } catch (error) {
+        if (isStaleGeneration(hostGenRef.current, hostGen)) return;
+        toast.error(error instanceof Error ? error.message : String(error));
+      } finally {
+        if (!isStaleGeneration(hostGenRef.current, hostGen)) setBusy(false);
+      }
+    },
+    [applyRefreshedSnapshot, runNativeClaude, toast],
+  );
+
+  if (loading && !snapshot) {
+    return <Loading />;
+  }
+
+  const contentPadding = layout.compact ? 16 : 24;
+
+  if (loadError) {
+    return (
+      <ScrollView contentContainerStyle={{ padding: contentPadding, gap: 16 }}>
+        <SettingsSection title={`Next prompt (${host.label})`}>
+          <SettingsCard>
+            <SettingsAction
+              label="Failed to load settings"
+              hint={`Could not reach the Next prompt plugin on ${host.label}.`}
+              error={loadError}
+              actionLabel="Retry"
+              disabled={loading}
+              onPress={() => void loadSnapshot()}
+            />
+          </SettingsCard>
+        </SettingsSection>
+      </ScrollView>
+    );
+  }
+
+  if (snapshot?.cliState === "missing") {
+    return (
+      <ScrollView contentContainerStyle={{ padding: contentPadding, gap: 16 }}>
+        <SettingsSection title={`Next prompt (${host.label})`}>
+          <SettingsCard>
+            <SettingsRow
+              label="next-prompt CLI not installed"
+              hint={`This plugin runs the next-prompt CLI on ${host.label}. Install it on that machine, then tap Refresh and configure your API key right here.`}
+              error={snapshot.error}
+            />
+            <SettingsAction
+              label="macOS (Homebrew)"
+              hint={HOMEBREW_INSTALL_CMD}
+              actionLabel="Copy"
+              onPress={() => void handleCopy(HOMEBREW_INSTALL_CMD, "Homebrew command")}
+            />
+            <SettingsAction
+              label="Linux / Windows / Releases"
+              hint={RELEASES_URL}
+              actionLabel="Copy URL"
+              onPress={() => void handleCopy(RELEASES_URL, "Releases URL")}
+            />
+            <SettingsAction
+              label="Check again"
+              hint="Re-check after installing next-prompt on this host."
+              actionLabel="Refresh"
+              disabled={loading}
+              onPress={() => void loadSnapshot()}
+            />
+          </SettingsCard>
+        </SettingsSection>
+      </ScrollView>
+    );
+  }
+
+  if (snapshot?.cliState === "outdated" || snapshot?.cliState === "error" || !status) {
+    return (
+      <ScrollView contentContainerStyle={{ padding: contentPadding, gap: 16 }}>
+        <SettingsSection title={`Next prompt (${host.label})`}>
+          <SettingsCard>
+            <SettingsAction
+              label={
+                snapshot?.cliState === "outdated"
+                  ? `Upgrade next-prompt CLI (${snapshot.version || "older version"})`
+                  : "Configuration error"
+              }
+              hint={
+                snapshot?.cliState === "outdated"
+                  ? "Upgrade next-prompt on this host to configure API keys from Paseo, or run `next-prompt setup` in a terminal."
+                  : `Check config.json on ${host.label} and retry.`
+              }
+              error={snapshot?.error || "Unknown error"}
+              actionLabel="Refresh"
+              disabled={loading}
+              onPress={() => void loadSnapshot()}
+            />
+          </SettingsCard>
+        </SettingsSection>
+      </ScrollView>
+    );
+  }
+
+  const statusHeadline = !status.configured
+    ? "Setup required"
+    : status.paused
+      ? status.pause_env
+        ? `Paused by ${status.pause_env}`
+        : "Paused"
+      : "Ready";
+
+  const currentClaudePolicy: ClaudeNativePolicy =
+    status.native_claude_origin === "config" && isClaudePolicy(status.native_claude)
+      ? status.native_claude
+      : "default";
+
+  const preset = presetFor(provider);
+  const showProtocolSelect =
+    provider === "custom" || Boolean(providerInfo?.saved_protocol && providerInfo.saved_protocol !== providerInfo.default_protocol);
+  const displayedDefaultUrl =
+    pinnedBaseUrl && pinnedBaseUrl !== INVALID_URL_SENTINEL
+      ? pinnedBaseUrl
+      : providerInfo?.default_base_url && providerInfo.default_base_url !== INVALID_URL_SENTINEL
+        ? providerInfo.default_base_url
+        : "";
+  const originChanged = hasOriginChange(baseUrl, displayedDefaultUrl);
+  const canResetBaseUrl =
+    provider !== "custom" &&
+    Boolean(providerInfo?.default_base_url) &&
+    providerInfo?.default_base_url !== INVALID_URL_SENTINEL &&
+    (Boolean(baseUrl && baseUrl !== providerInfo?.default_base_url) ||
+      Boolean(pinnedBaseUrl && pinnedBaseUrl !== providerInfo?.default_base_url));
+
+  return (
+    <ScrollView contentContainerStyle={{ padding: contentPadding, gap: 16 }}>
+      <SettingsSection title={`Status (${host.label})`}>
+        <SettingsCard>
+          <SettingsRow
+            label={statusHeadline}
+            hint={describeStatusHint(status)}
+            error={status.config_error || null}
+          />
+          <SettingsSwitch
+            label="Enable suggestions"
+            hint={
+              status.pause_env
+                ? `Paused via environment variable ${status.pause_env} on ${host.label}.`
+                : "Show a one-tap next-prompt suggestion above the composer after each agent turn."
+            }
+            value={status.enabled}
+            disabled={busy || Boolean(status.pause_env)}
+            onValueChange={(next) => void handleToggle(next)}
+          />
+          <SettingsAction
+            label="Test current model"
+            hint={probeMessage ?? "Send one short test prediction to verify latency and credentials."}
+            error={probeError}
+            actionLabel={busy ? "Testing..." : "Test"}
+            disabled={busy || !status.configured}
+            onPress={() => void handleProbe()}
+          />
+        </SettingsCard>
+      </SettingsSection>
+
+      <SettingsSection title="Model & API key">
+        <SettingsCard>
+          <SettingsSelect
+            label="Provider"
+            hint="Choose where next-prompt sends prediction requests."
+            value={provider}
+            options={providerOptions}
+            disabled={busy}
+            onValueChange={handleProviderChange}
+          />
+          <SettingsInput
+            ref={apiKeyInputRef}
+            label="API key"
+            hint={describeKeyHint(providerInfo, provider)}
+            initialValue={apiKey}
+            placeholder={preset.needsApiKey ? "Paste API key (sk-...)" : "Optional"}
+            secureTextEntry={true}
+            disabled={busy || clearApiKey}
+            onChangeText={(text) => {
+              setApiKey(text);
+              setSaveError(null);
+            }}
+          />
+          {providerInfo?.has_saved_key || originChanged ? (
+            <SettingsSwitch
+              label={providerInfo?.has_saved_key ? "Clear saved API key" : "Proceed without API key"}
+              hint={
+                providerInfo?.has_saved_key
+                  ? "Remove the stored key for this provider when saving."
+                  : "Required when changing to a different host without entering an API key."
+              }
+              value={clearApiKey}
+              disabled={busy}
+              onValueChange={(next) => {
+                setClearApiKey(next);
+                if (next) {
+                  setApiKey("");
+                  apiKeyInputRef.current?.replaceText("");
+                }
+              }}
+            />
+          ) : null}
+          <SettingsInput
+            ref={modelInputRef}
+            label="Model"
+            hint={
+              status.models_env
+                ? `Note: ${status.models_env} is set on ${host.label} and overrides the saved model until unset.`
+                : "Model ID (append :nothink to skip reasoning, or separate fallback models with commas)."
+            }
+            initialValue={model}
+            placeholder={preset.suggestedModel}
+            disabled={busy}
+            onChangeText={(text) => {
+              setModel(text);
+              setSaveError(null);
+            }}
+          />
+          <SettingsAction
+            label="Fetch models from provider"
+            hint="Query available model IDs using the saved or environment credentials on this host."
+            error={modelsError}
+            actionLabel={fetchingModels ? "Loading..." : "Fetch"}
+            disabled={busy || fetchingModels}
+            onPress={() => void handleFetchModels()}
+          />
+          {modelSelectOptions.length > 0 ? (
+            <SettingsSelect
+              label="Choose fetched model"
+              hint="Selecting a model fills the Model field above."
+              value={modelSelectOptions.some((o) => o.value === model) ? model : ""}
+              options={
+                modelSelectOptions.some((o) => o.value === model)
+                  ? modelSelectOptions
+                  : [{ label: "Select a model...", value: "" }, ...modelSelectOptions]
+              }
+              disabled={busy}
+              onValueChange={(picked) => {
+                if (!picked) return;
+                setModel(picked);
+                modelInputRef.current?.replaceText(picked);
+              }}
+            />
+          ) : null}
+          <SettingsInput
+            ref={baseUrlInputRef}
+            label="Base URL"
+            hint={
+              provider === "custom"
+                ? "Required. Full API base URL (for example https://api.example.com/v1)."
+                : displayedDefaultUrl
+                  ? `Optional override. Leave blank to use ${displayedDefaultUrl}.`
+                  : "Optional custom endpoint base URL."
+            }
+            error={
+              hasMalformedSavedUrl
+                ? "Saved Base URL in config.json is invalid; enter a valid http(s) URL or save to reset."
+                : null
+            }
+            initialValue={baseUrl}
+            placeholder={displayedDefaultUrl || "https://api.example.com/v1"}
+            disabled={busy}
+            onChangeText={(text) => {
+              setBaseUrl(text);
+              setClearApiKey((prev) => reconcileClearApiKey(prev, Boolean(providerInfo?.has_saved_key), text, displayedDefaultUrl));
+              setHasMalformedSavedUrl(false);
+              setSaveError(null);
+            }}
+          />
+          {canResetBaseUrl && providerInfo?.default_base_url ? (
+            <SettingsAction
+              label="Reset Base URL to default"
+              hint={`Restore ${providerInfo.default_base_url} in the Base URL field before saving.`}
+              actionLabel="Reset"
+              disabled={busy}
+              onPress={() => {
+                const defUrl = providerInfo.default_base_url;
+                setBaseUrl(defUrl);
+                setClearApiKey((prev) => reconcileClearApiKey(prev, Boolean(providerInfo?.has_saved_key), defUrl, displayedDefaultUrl));
+                setHasMalformedSavedUrl(false);
+                baseUrlInputRef.current?.replaceText(defUrl);
+              }}
+            />
+          ) : null}
+          {showProtocolSelect ? (
+            <SettingsSelect
+              label="Protocol"
+              hint="Wire API format used by this endpoint."
+              value={protocol}
+              options={PROTOCOL_OPTIONS}
+              disabled={busy}
+              onValueChange={(next) => {
+                if (isProtocolId(next)) setProtocol(next);
+              }}
+            />
+          ) : null}
+          {provider === "custom" ? (
+            <SettingsSwitch
+              label="Dual auth headers"
+              hint="Send both Authorization Bearer and x-api-key headers."
+              value={dualAuth}
+              disabled={busy}
+              onValueChange={setDualAuth}
+            />
+          ) : null}
+          <SettingsAction
+            label="Save & test connection"
+            hint={saveMessage ?? "Probes the model first and saves to owner-only config.json (0600) only if it succeeds."}
+            error={saveError}
+            actionLabel={busy ? "Saving..." : "Save & test"}
+            disabled={busy}
+            onPress={() => void handleSave(false)}
+          />
+          <SettingsAction
+            label="Save without testing"
+            hint="Write settings immediately without running a live probe."
+            actionLabel="Save"
+            disabled={busy}
+            onPress={() => void handleSave(true)}
+          />
+        </SettingsCard>
+      </SettingsSection>
+
+      <SettingsSection title={`Native suggestions (global on ${host.label})`}>
+        <SettingsCard>
+          <SettingsSelect
+            label="Claude Code policy (global)"
+            hint="Applies to Claude across Paseo, CLI hooks, and shims on this host (writes native_suggestions.claude). Default shows suggestions in Paseo and respects native suggestions in Claude CLI."
+            value={currentClaudePolicy}
+            options={CLAUDE_POLICY_OPTIONS}
+            disabled={busy}
+            onValueChange={(next) => void handleClaudePolicyChange(next)}
+          />
+        </SettingsCard>
+      </SettingsSection>
+    </ScrollView>
+  );
+}

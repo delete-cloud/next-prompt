@@ -8,6 +8,7 @@
     "OVERVIEW.*.md",
     "index.client.tsx",
     "index.server.ts",
+    "client/",
     "server/",
     "shared/"
   ],

@@ -84,8 +84,8 @@ func TestCommandHelpAllForms(t *testing.T) {
 func TestCommandFlagSets(t *testing.T) {
 	allowed := map[string]string{
 		"setup":   "api-key api-key-env api-key-stdin base-url clear-api-key dual-auth force install model no-probe protocol provider",
-		"install": "only", "uninstall": "only", "doctor": "days probe",
-		"last": "json max-age source terminal", "paste": "clipboard-only max-age source terminal", "models": "all provider", "probe": "runs", "seed": "days",
+		"install": "only", "uninstall": "only", "status": "json", "doctor": "days probe",
+		"last": "json max-age source terminal", "paste": "clipboard-only max-age source terminal", "models": "all json provider", "probe": "runs", "seed": "days",
 		"report": "all days judge show", "replay": "days judge limit models run scope show since", "ignore": "reason", "prune": "days dry-run",
 		"hook": "event marker source", "accepted": "source via", "acp-shim": "always real runner source", "np-acp": "source",
 	}

@@ -1,5 +1,21 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+import {
+  getSettings,
+  listProviderModels,
+  probeCurrentModel,
+  saveSettings,
+  setNativeClaudePolicy,
+  toggleEnabled,
+} from "./server/settings";
 import { accepted, readTurns, turnEnded, turnStarted } from "./server/turn";
+import {
+  settingsGet,
+  settingsListModels,
+  settingsNativeClaude,
+  settingsProbe,
+  settingsSave,
+  settingsToggle,
+} from "./shared/settings";
 import { suggestionAccepted, suggestionFeed, type Suggestion } from "./shared/suggestions";
 
 type FeedEvent = { type: "show"; item: Suggestion } | { type: "clear"; agentId: string };
@@ -44,6 +60,14 @@ export default function contribute(server: PluginServerContext) {
     accepted(id);
     return { ok: true };
   });
+
+  // Settings screen RPCs (all credentials stay on the daemon host; raw API keys are never returned)
+  server.handle(settingsGet, async () => getSettings());
+  server.handle(settingsToggle, async (input) => toggleEnabled(input));
+  server.handle(settingsSave, async (input) => saveSettings(input));
+  server.handle(settingsProbe, async (input) => probeCurrentModel(input));
+  server.handle(settingsNativeClaude, async (input) => setNativeClaudePolicy(input));
+  server.handle(settingsListModels, async (input) => listProviderModels(input));
 
   // Agents Paseo starts would also run next-prompt's own CLI hooks; this plugin reports their turns.
   server.addHook("agent.open.before", async ({ request }) => ({

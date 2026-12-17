@@ -56,7 +56,7 @@ The tables cover all 30 command names in v0.2.0, with `off` and `on` paired in o
 | `next-prompt setup [--install]` | Configure a provider, API key and model interactively or [by script](../README.md#2-configure-a-provider). Probe before saving. `--install` runs `next-prompt install` immediately afterward. |
 | `next-prompt install [--only <targets>]` | Write shared runtime assets and register CLI hooks, Lody launchers, the Paseo plugin and the Herdr GUI mod (`claude,codex,devin,agy,lody,paseo,herdr,t3,runtime`). See [targets](HOSTS.md). |
 | `next-prompt uninstall [--only <targets>]` | Unregister hooks and Paseo, restore wrapped Lody binaries and remove managed files (including the Herdr GUI mod when `herdr` is included or `--only` is omitted). See [T3 and shared runtime cleanup](#uninstall). |
-| `next-prompt status` | Show integration state, redacted provider and model chain, `NEXT_PROMPT_DISABLE`, prompt-cache hits, event statistics and recent errors. |
+| `next-prompt status [--json]` | Show integration state, redacted provider and model chain, `NEXT_PROMPT_DISABLE`, prompt-cache hits, event statistics and recent errors. `--json` prints a read-only machine-readable snapshot with redacted provider key sources (never prints API keys). |
 | `next-prompt doctor [--days 7] [--probe]` | Check configuration, `NEXT_PROMPT_DISABLE`, hooks, Paseo, Herdr mod, Lody, T3 and delivery outcomes. `--probe` tests the active model chain live. |
 | `next-prompt native [<source> <respect\|shadow\|override\|default>]` | Inspect or change the [native suggestion policy](#native-suggestion-policy). |
 | `next-prompt off` / `next-prompt on` | Immediately pause or resume hooks, launchers, adapters and running ACP or Claude shims. Shims pass through while paused. `on` warns if `NEXT_PROMPT_DISABLE` still applies. |
@@ -73,7 +73,7 @@ The tables cover all 30 command names in v0.2.0, with `off` and `on` paired in o
 
 | Command | Purpose |
 | :--- | :--- |
-| `next-prompt models [--provider <name>] [--all] [filter]` | List qualified `<provider>:<id>` names from the active or specified endpoint. Filter by substring or request the full list. |
+| `next-prompt models [--provider <name>] [--all] [--json] [filter]` | List qualified `<provider>:<id>` names from the active or specified endpoint. Filter by substring, request the full list, or emit JSON. |
 | `next-prompt model [<id[,fallback...]\|default\|off\|none>]` | Show or update the prediction chain. `default`, `off` and `none` clear the configured selection. |
 | `next-prompt judge [<id[,fallback...]\|default\|off\|none>]` | Show, set or clear the semantic judge model and its fallbacks. |
 | `next-prompt probe [--runs 1] [id ...]` | Send test predictions per model and report latency and output tokens. Exits nonzero if unconfigured or all probes fail. |

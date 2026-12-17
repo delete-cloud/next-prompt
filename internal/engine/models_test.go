@@ -166,7 +166,7 @@ func TestModelsFilterMatchesQualifiedID(t *testing.T) {
 	defer srv.Close()
 	a := store.App{Home: t.TempDir(), Data: t.TempDir()}
 	if err := a.UpdateConfig("providers", map[string]any{
-		"magpie": map[string]any{"base_url": srv.URL, "api_key": "k"},
+		"magpie": map[string]any{"base_url": srv.URL, "api_key": "test-magpie-key"},
 	}); err != nil {
 		t.Fatal(err)
 	}

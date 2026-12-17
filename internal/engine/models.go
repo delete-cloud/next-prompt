@@ -2,8 +2,10 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -184,7 +186,33 @@ func ResolveModelsTarget(provider, primary string, cfg store.Configuration) (llm
 	return llm.Target{}, fmt.Errorf("no model configured; run `next-prompt setup` or pass `--provider <name>`")
 }
 
+func resolvedSecretForTarget(target llm.Target) string {
+	resolved, _, _, err := llm.Resolve(target)
+	if err != nil {
+		return ""
+	}
+	key := strings.TrimSpace(resolved.APIKey)
+	if key == "" {
+		return ""
+	}
+	if def, ok := llm.Providers[resolved.Provider]; ok && def.DefaultAPIKey != "" && key == def.DefaultAPIKey {
+		return ""
+	}
+	return key
+}
+
+func redactSecretValue(text, secret string) string {
+	if secret == "" || text == "" {
+		return text
+	}
+	return strings.ReplaceAll(text, secret, "[redacted]")
+}
+
 func Models(a store.App, options []string, provider string, all bool) error {
+	return ModelsWithJSON(a, options, provider, all, false)
+}
+
+func ModelsWithJSON(a store.App, options []string, provider string, all, jsonOut bool) error {
 	cfg, err := a.LoadConfig()
 	if err != nil {
 		return err
@@ -202,6 +230,7 @@ func Models(a store.App, options []string, provider string, all bool) error {
 	if err != nil {
 		return err
 	}
+	secret := resolvedSecretForTarget(target)
 	marks := make(map[string]string)
 	for i := len(chain) - 1; i >= 0; i-- {
 		t, name, err := modelEndpoint(chain[i], cfg)
@@ -249,8 +278,45 @@ func Models(a store.App, options []string, provider string, all bool) error {
 			shown = groups
 		}
 	}
+	if jsonOut {
+		type modelItemJSON struct {
+			ID          string `json:"id"`
+			DisplayID   string `json:"display_id"`
+			DisplayName string `json:"display_name"`
+			Role        string `json:"role,omitempty"`
+			Redacted    bool   `json:"redacted,omitempty"`
+		}
+		outItems := make([]modelItemJSON, 0, len(shown))
+		for _, item := range shown {
+			role := ""
+			switch marks[item.ID] {
+			case "*":
+				role = "primary"
+			case "f":
+				role = "fallback"
+			}
+			redactedID := redactSecretValue(item.ID, secret)
+			redactedDisplayID := redactSecretValue(formatDisplayID(item.ID), secret)
+			outItems = append(outItems, modelItemJSON{
+				ID:          redactedID,
+				DisplayID:   redactedDisplayID,
+				DisplayName: redactSecretValue(item.DisplayName, secret),
+				Role:        role,
+				Redacted:    redactedID != item.ID || redactedDisplayID != formatDisplayID(item.ID),
+			})
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetEscapeHTML(false)
+		return enc.Encode(map[string]any{
+			"provider": target.Provider,
+			"total":    len(items),
+			"models":   outItems,
+		})
+	}
 	for _, item := range shown {
-		fmt.Printf("%s %-58s %s\n", store.StringOr(marks[item.ID], " "), formatDisplayID(item.ID), item.DisplayName)
+		fmt.Printf("%s %-58s %s\n", store.StringOr(marks[item.ID], " "),
+			redactSecretValue(formatDisplayID(item.ID), secret),
+			redactSecretValue(item.DisplayName, secret))
 	}
 	hint := ""
 	if !hasFilter && len(shown) < len(items) {
@@ -279,12 +345,17 @@ func Probe(a store.App, ids []string, runs int) error {
 	fmt.Printf("%-52s %7s %8s  %s\n", "model", "ms", "out-tok", "answer")
 	succeeded := 0
 	for _, id := range ids {
+		secret := ""
+		if target, _, err := modelEndpoint(id, cfg); err == nil {
+			secret = resolvedSecretForTarget(target)
+		}
 		for i := 0; i < runs; i++ {
 			rec := Predict(context.Background(), ProbePrompt, "", []string{id}, cfg, 45*time.Second, 2)
 			idDisplay := store.RunePrefix(id, 52)
 			if rec["text"] == nil {
+				errMsg := redactSecretValue(strings.TrimPrefix(store.Str(rec["error"]), id+": "), secret)
 				fmt.Printf("%-52s %7s %8s  FAILED %s\n", idDisplay, "-", "-",
-					store.RunePrefix(strings.TrimPrefix(store.Str(rec["error"]), id+": "), 110))
+					store.RunePrefix(errMsg, 110))
 				break
 			}
 			filtered := ""
@@ -292,8 +363,9 @@ func Probe(a store.App, ids []string, runs int) error {
 				filtered = " [filtered: " + reason + "]"
 			}
 			usage, _ := rec["usage"].(llm.Usage)
+			text := redactSecretValue(store.Str(rec["text"]), secret)
 			fmt.Printf("%-52s %7d %8d  %s%s\n", idDisplay, rec["ms"], usage.OutputTokens,
-				store.PythonRepr(store.RunePrefix(store.Str(rec["text"]), 60)), filtered)
+				store.PythonRepr(store.RunePrefix(text, 60)), filtered)
 			if ProbeFailureReason(rec) == "" {
 				succeeded++
 			}

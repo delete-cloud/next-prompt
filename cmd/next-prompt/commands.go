@@ -28,7 +28,15 @@ func simple(fn func(store.App) error) invocation {
 	return invocation{run: func(a store.App, _ []string) (int, error) { return 0, fn(a) }}
 }
 
-func statusCommand(*flag.FlagSet) invocation { return simple(status) }
+func statusCommand(f *flag.FlagSet) invocation {
+	jsonOut := f.Bool("json", false, "print machine-readable status and provider configuration (never prints API keys)")
+	return simple(func(a store.App) error {
+		if *jsonOut {
+			return statusJSON(a)
+		}
+		return status(a)
+	})
+}
 
 func setupCommand(flags *flag.FlagSet) invocation {
 	var opts setupOptions
@@ -144,7 +152,10 @@ func modelCommand(f *flag.FlagSet) invocation {
 func modelsCommand(f *flag.FlagSet) invocation {
 	provider := f.String("provider", "", "list models from a specific provider")
 	all := f.Bool("all", false, "show all models")
-	return invocation{max: 1, run: func(a store.App, args []string) (int, error) { return 0, engine.Models(a, args, *provider, *all) }}
+	jsonOut := f.Bool("json", false, "print a JSON object")
+	return invocation{max: 1, run: func(a store.App, args []string) (int, error) {
+		return 0, engine.ModelsWithJSON(a, args, *provider, *all, *jsonOut)
+	}}
 }
 
 func probeCommand(f *flag.FlagSet) invocation {
