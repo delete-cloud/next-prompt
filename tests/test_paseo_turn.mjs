@@ -228,8 +228,8 @@ const settingsSharedVirtualUrl =
 			'export const settingsToggle = { name: "next-prompt.settings.toggle" };\n' +
 			'export const settingsSave = { name: "next-prompt.settings.save" };\n' +
 			'export const settingsProbe = { name: "next-prompt.settings.probe" };\n' +
-			'export const settingsNativeClaude = { name: "next-prompt.settings.nativeClaude" };\n' +
-			'export const settingsListModels = { name: "next-prompt.settings.listModels" };\n' +
+			'export const settingsNativeClaude = { name: "next-prompt.settings.native_claude" };\n' +
+			'export const settingsListModels = { name: "next-prompt.settings.list_models" };\n' +
 			'const isStr = (v) => typeof v === "string";\n' +
 			'const isBool = (v) => typeof v === "boolean";\n' +
 			'export const CoreStatusSchema = { safeParse(v) {\n' +
@@ -911,8 +911,8 @@ try {
 					"next-prompt.settings.toggle",
 					"next-prompt.settings.save",
 					"next-prompt.settings.probe",
-					"next-prompt.settings.nativeClaude",
-					"next-prompt.settings.listModels",
+					"next-prompt.settings.native_claude",
+					"next-prompt.settings.list_models",
 				]) {
 					check(handlers.has(rpcName), `index.server.ts registers ${rpcName} RPC`);
 				}
@@ -1008,17 +1008,17 @@ try {
 				);
 
 				rmSync(join(dir, "recorded-native.json"), { force: true });
-				const nativeRes = await handlers.get("next-prompt.settings.nativeClaude")({ policy: "respect" });
+				const nativeRes = await handlers.get("next-prompt.settings.native_claude")({ policy: "respect" });
 				const nativeRec = JSON.parse(readFileSync(join(dir, "recorded-native.json"), "utf8"));
 				check(
 					nativeRes.ok === true && JSON.stringify(nativeRec.args) === JSON.stringify(["native", "claude", "respect"]),
-					"settings.nativeClaude invokes next-prompt native claude <policy>",
+					"settings.native_claude invokes next-prompt native claude <policy>",
 				);
 
-				const modelsRes = await handlers.get("next-prompt.settings.listModels")({ provider: "deepseek" });
+				const modelsRes = await handlers.get("next-prompt.settings.list_models")({ provider: "deepseek" });
 				check(
 					modelsRes.ok === true && modelsRes.models.length === 2 && modelsRes.models[0].id === "deepseek-chat",
-					"settings.listModels parses models --provider <p> --all --json",
+					"settings.list_models parses models --provider <p> --all --json",
 				);
 
 				// Outdated CLI (<= 0.2.2 without status --json)
@@ -1478,6 +1478,18 @@ try {
 					settingsSrc.includes("secureTextEntry={true}") &&
 					settingsSrc.includes("@getpaseo/plugin/client/ui"),
 				"paseo-plugin/client/settings.tsx uses native Paseo UI with secureTextEntry and zero DOM globals",
+			);
+
+			// Paseo SDK enforces /^[a-z][a-z0-9._-]*$/ on all defineRpc / defineSubscription names.
+			const rpcNamePattern = /^[a-z][a-z0-9._-]*$/;
+			const sharedSources = [
+				readFileSync(join(repo, "paseo-plugin/shared/settings.ts"), "utf8"),
+				readFileSync(join(repo, "paseo-plugin/shared/suggestions.ts"), "utf8"),
+			].join("\n");
+			const rpcNames = [...sharedSources.matchAll(/name:\s*"([^"]+)"/g)].map((m) => m[1]);
+			check(
+				rpcNames.length >= 8 && rpcNames.every((n) => rpcNamePattern.test(n)),
+				`all Paseo RPC/subscription names match /^[a-z][a-z0-9._-]*$/ (got: ${rpcNames.join(", ")})`,
 			);
 		}
 	} finally {
