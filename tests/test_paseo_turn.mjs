@@ -1251,6 +1251,16 @@ try {
 						"settings_logic preserves keyless clearApiKey for custom endpoint origin changes and drops it on revert",
 					);
 
+					// 4c. Refresh observing saved-key state transition (false -> true or true -> false) resets clearApiKey
+					check(
+						settingsLogic.reconcileClearApiKeyOnRefresh(true, false, true, "http://gpu-box:8000", "http://localhost:8000") === false &&
+							settingsLogic.reconcileClearApiKeyOnRefresh(true, true, false, "http://gpu-box:8000", "http://localhost:8000") === false &&
+							settingsLogic.reconcileClearApiKeyOnRefresh(true, false, false, "http://gpu-box:8000", "http://localhost:8000") === true &&
+							settingsLogic.reconcileClearApiKeyOnRefresh(true, false, false, "http://localhost:8000", "http://localhost:8000") === false &&
+							settingsLogic.reconcileClearApiKeyOnRefresh(true, true, true, "http://localhost:8000", "http://localhost:8000") === true,
+						"settings_logic resets clearApiKey when background refresh observes saved-key presence change",
+					);
+
 					// 5. Redacted model IDs are excluded from selectable dropdown options
 					const filteredModels = settingsLogic.selectableModelChoices([
 						{ id: "deepseek-chat", display_id: "deepseek:deepseek-chat", display_name: "DeepSeek Chat" },

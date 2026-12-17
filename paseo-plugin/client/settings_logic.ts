@@ -82,6 +82,19 @@ export function reconcileClearApiKey(
   return hasOriginChange(nextBaseUrl, pinnedBaseUrl);
 }
 
+export function reconcileClearApiKeyOnRefresh(
+  clearApiKey: boolean,
+  prevHasSavedKey: boolean,
+  nextHasSavedKey: boolean,
+  typedBaseUrl: string | undefined,
+  effectivePinnedUrl: string | undefined,
+): boolean {
+  if (!clearApiKey) return false;
+  // Never silently convert a keyless origin-change consent into deleting a newly saved credential.
+  if (prevHasSavedKey !== nextHasSavedKey) return false;
+  return reconcileClearApiKey(clearApiKey, nextHasSavedKey, typedBaseUrl, effectivePinnedUrl);
+}
+
 export function selectableModelChoices(models: readonly ModelChoice[]): ModelChoice[] {
   return models.filter(
     (item) => !item.redacted && !item.id.includes("[redacted]") && !item.display_id.includes("[redacted]"),

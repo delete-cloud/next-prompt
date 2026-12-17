@@ -44,6 +44,7 @@ import {
   presetFor,
   PROTOCOL_OPTIONS,
   reconcileClearApiKey,
+  reconcileClearApiKeyOnRefresh,
   selectableModelChoices,
 } from "./settings_logic";
 
@@ -193,6 +194,9 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
   // active provider while the user has an unsaved API key draft, invalidate the draft key immediately.
   const applyRefreshedSnapshot = useCallback(
     (next: SettingsSnapshot) => {
+      const prevHasSavedKey = Boolean(
+        snapshot?.cliState === "ready" && snapshot.status?.providers.find((p) => p.id === provider)?.has_saved_key,
+      );
       setSnapshot(next);
       if (next.cliState !== "ready" || !next.status) return;
       const nextInfo = next.status.providers.find((p) => p.id === provider);
@@ -217,10 +221,16 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
         }
       }
       setClearApiKey((prev) =>
-        reconcileClearApiKey(prev, Boolean(nextInfo?.has_saved_key), currentTypedUrl, effectivePinned),
+        reconcileClearApiKeyOnRefresh(
+          prev,
+          prevHasSavedKey,
+          Boolean(nextInfo?.has_saved_key),
+          currentTypedUrl,
+          effectivePinned,
+        ),
       );
     },
-    [apiKey, baseUrl, pinnedBaseUrl, provider, toast],
+    [apiKey, baseUrl, pinnedBaseUrl, provider, snapshot, toast],
   );
 
   const handleToggle = useCallback(
