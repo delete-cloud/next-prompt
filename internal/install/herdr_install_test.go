@@ -72,12 +72,27 @@ func TestHerdrInstallAutoDetectAndIdempotentReinstall(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(msg, "installed in: "+HerdrModDir(a)) {
+		if !strings.Contains(msg, "installed in: "+HerdrModDir(a)) || !strings.Contains(msg, "Next Prompt: Toggle floating card") {
 			t.Fatalf("unexpected message: %q", msg)
 		}
 		info, err := InspectHerdrMod(a)
 		if err != nil || info.Status != HerdrModInstalled {
 			t.Fatalf("InspectHerdrMod = (%+v, %v), want installed", info, err)
+		}
+		var modMeta struct {
+			Place   string `json:"place"`
+			Overlay struct {
+				Kind  string `json:"kind"`
+				Frame string `json:"frame"`
+				Key   string `json:"key"`
+				Keep  bool   `json:"keep"`
+			} `json:"overlay"`
+		}
+		if err := json.Unmarshal(testutil.MustReadRuntimeFile(t, filepath.Join(HerdrModDir(a), "mod.json")), &modMeta); err != nil {
+			t.Fatalf("unmarshal installed mod.json: %v", err)
+		}
+		if modMeta.Place != "none" || modMeta.Overlay.Kind != "window" || modMeta.Overlay.Frame != "none" || modMeta.Overlay.Key != "next-prompt-card" || !modMeta.Overlay.Keep {
+			t.Fatalf("unexpected installed mod.json contract: %+v", modMeta)
 		}
 	})
 

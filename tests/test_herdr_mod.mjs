@@ -353,22 +353,23 @@ test("parseCommandName and displaySummary normalize commands and multi-line text
 
 // --- herdr-mod/mod.json schema validation ---
 
-test("herdr-mod/mod.json matches exact herdr-app 0.1.21 contract", () => {
+test("herdr-mod/mod.json matches exact herdr-app 0.1.21 floating-card contract", () => {
   const raw = readFileSync(join(modDir, "mod.json"), "utf8");
   const mod = JSON.parse(raw);
 
-  assert.equal(mod.place, "bottom");
-  assert.equal(mod.size, 38);
+  assert.equal(mod.place, "none");
+  assert.equal(mod.size, undefined, "floating-card mod must not declare a docked bar size");
   assert.equal(mod.title, "Next Prompt");
 
   assert.deepEqual(mod.overlay, {
     kind: "window",
-    width: 560,
-    height: 46,
     frame: "none",
-    key: "next-prompt",
+    at: { x: 480, y: 9999 },
+    key: "next-prompt-card",
     keep: true,
   });
+  assert.equal(mod.overlay.width, undefined, "overlay must omit fixed width so empty div() collapses to 0x0");
+  assert.equal(mod.overlay.height, undefined, "overlay must omit fixed height so empty div() collapses to 0x0");
 
   assert.ok(Array.isArray(mod.palette), "palette must be an array");
   assert.equal(mod.palette.length, 3);
@@ -376,7 +377,7 @@ test("herdr-mod/mod.json matches exact herdr-app 0.1.21 contract", () => {
   const byCommand = new Map(mod.palette.map((entry) => [entry.command, entry]));
   const toggle = byCommand.get("mod.open");
   assert.ok(toggle, "palette must register mod.open");
-  assert.equal(toggle.title, "Next Prompt: Toggle floating bar");
+  assert.equal(toggle.title, "Next Prompt: Toggle floating card");
   assert.deepEqual(toggle.args, { name: "next-prompt" });
 
   const insert = byCommand.get("next-prompt.insert");
@@ -401,7 +402,7 @@ test("herdr-mod/main.js and herdr-mod/logic.js pass node --check", () => {
   }
 });
 
-test("herdr-mod JS files respect herdr-app QuickJS runtime rules and paste-without-Enter contract", () => {
+test("herdr-mod JS files respect herdr-app QuickJS runtime rules and single-card contract", () => {
   const mainSrc = readFileSync(join(modDir, "main.js"), "utf8");
   const logicSrc = readFileSync(join(modDir, "logic.js"), "utf8");
   const combined = mainSrc + "\n" + logicSrc;
@@ -415,25 +416,31 @@ test("herdr-mod JS files respect herdr-app QuickJS runtime rules and paste-witho
     /\bdocument\./,
     /\bglobalThis\./,
     /terminal\.send_key/,
+    /waiting for turn/i,
+    /next-prompt · paused/i,
+    /np-close-overlay-btn/,
+    /\bcloseOverlay\b/,
   ]) {
     assert.equal(forbidden.test(combined), false, `forbidden pattern ${forbidden} found in herdr-mod`);
   }
 
   assert.match(mainSrc, /if\s*\(\s*checking\(\)\s*\)\s*return;/, "init must guard side effects with checking()");
   assert.match(mainSrc, /window\(\)\?\.visible/, "must guard window() for null during herdr-app check");
+  assert.match(mainSrc, /placement\(\)/, "must inspect placement() for native layout floating block support");
   assert.match(mainSrc, /run\("terminal\.paste"\)/, "must paste via terminal.paste");
   assert.match(mainSrc, /cx\.read_from_clipboard\(\)/, "must capture/verify clipboard around paste");
   assert.match(mainSrc, /cx\.write_to_clipboard\(/, "must write clipboard for paste and restore");
   assert.match(mainSrc, /cx\.stop_propagation\(\)/, "controls must call stop_propagation for overlay drag");
-  assert.match(mainSrc, /closeOverlay\(/, "overlay mode must support closeOverlay");
   assert.match(mainSrc, /async\s+close\s*\(/, "must implement async close(cx)");
   assert.match(mainSrc, /\.cancel\s*\(\)/, "close(cx) must cancel active FolderWatch");
 });
 
-test("herdr-mod/OVERVIEW.md documents state file, paste without Enter, palette, and keys.json", () => {
+test("herdr-mod/OVERVIEW.md documents floating card activation, state file, paste without Enter, palette, and keys.json", () => {
   const overview = readFileSync(join(modDir, "OVERVIEW.md"), "utf8");
   assert.match(overview, /herdr\/state\.json/);
   assert.match(overview, /terminal\.paste/);
+  assert.match(overview, /Next Prompt: Toggle floating card/);
+  assert.match(overview, /mod\.open/);
   assert.match(overview, /next-prompt\.insert/);
   assert.match(overview, /alt-p/);
   assert.match(overview, /"global"\s*:\s*\{\s*"alt-p"\s*:\s*"next-prompt\.insert"/);
@@ -443,6 +450,19 @@ test("herdr-mod/OVERVIEW.md documents state file, paste without Enter, palette, 
 // --- Behavioral runtime tests against real herdr-mod/main.js with host stubs ---
 
 let harnessSeq = 0;
+
+function flattenTree(node, out = []) {
+  if (!node || typeof node !== "object") return out;
+  out.push(node);
+  if (Array.isArray(node.children)) {
+    for (const child of node.children) {
+      if (child && typeof child === "object") {
+        flattenTree(child, out);
+      }
+    }
+  }
+  return out;
+}
 
 async function withMainHarness(hostOverrides, fn) {
   const tmp = mkdtempSync(join(tmpdir(), "np-herdr-mod-test-"));
@@ -456,47 +476,61 @@ async function withMainHarness(hostOverrides, fn) {
       .replace(/from\s+["']herdr["']/g, 'from "./herdr.mjs"')
       .replace(/from\s+["']\.\/logic\.js["']/g, `from ${JSON.stringify(logicUrl)}`);
 
+    const nodeFactory =
+      `function makeNode(tag) {\n` +
+      `  const meta = { tag, nodeId: null, calls: [], children: [], text: [] };\n` +
+      `  const proxy = new Proxy(meta, {\n` +
+      `    get(target, prop) {\n` +
+      `      if (prop === "then") return undefined;\n` +
+      `      if (prop === "__meta") return target;\n` +
+      `      return (...args) => {\n` +
+      `        target.calls.push({ method: String(prop), args });\n` +
+      `        if (prop === "id") target.nodeId = args[0];\n` +
+      `        if (prop === "child") {\n` +
+      `          for (const arg of args) {\n` +
+      `            if (typeof arg === "string") target.text.push(arg);\n` +
+      `            else if (arg && arg.__meta) target.children.push(arg.__meta);\n` +
+      `          }\n` +
+      `        }\n` +
+      `        return proxy;\n` +
+      `      };\n` +
+      `    },\n` +
+      `  });\n` +
+      `  return proxy;\n` +
+      `}\n`;
+
     writeFileSync(
       join(tmp, "gpui-kit.mjs"),
-      `export class View {}\n` +
-        `function chainable() {\n` +
-        `  const target = {};\n` +
-        `  return new Proxy(target, { get: (_t, prop) => (prop === "then" ? undefined : () => chainable()) });\n` +
-        `}\n` +
-        `export function div() { return chainable(); }\n`,
+      `export class View {}\n${nodeFactory}export function div() { return makeNode("div"); }\n`,
     );
     writeFileSync(
       join(tmp, "gpui-base.mjs"),
-      `function chainable() {\n` +
-        `  const target = {};\n` +
-        `  return new Proxy(target, { get: (_t, prop) => (prop === "then" ? undefined : () => chainable()) });\n` +
-        `}\n` +
-        `export function h_flex() { return chainable(); }\n`,
+      `${nodeFactory}export function h_flex() { return makeNode("h_flex"); }\nexport function v_flex() { return makeNode("v_flex"); }\n`,
     );
     writeFileSync(
       join(tmp, "herdr.mjs"),
       `const state = {\n` +
         `  checking: () => false,\n` +
-        `  closeOverlay: () => {},\n` +
         `  exec: async () => ({ code: 0, stdout: "", stderr: "" }),\n` +
         `  focused: () => ({ terminal: "t7", shown: null }),\n` +
         `  home: () => "/Users/test",\n` +
         `  nextCommand: () => new Promise(() => {}),\n` +
+        `  placement: () => null,\n` +
         `  props: () => ({}),\n` +
         `  readTextFile: async () => null,\n` +
         `  run: () => {},\n` +
         `  setShared: () => null,\n` +
-        `  theme: () => new Proxy({}, { get: () => "#000" }),\n` +
+        `  theme: () => new Proxy({}, { get: (_t, prop) => \`theme:\${String(prop)}\` }),\n` +
         `  watchFolder: () => Object.assign(new Promise(() => {}), { cancel() {} }),\n` +
         `  window: () => ({ visible: true }),\n` +
         `};\n` +
         `export function __setHost(overrides) { Object.assign(state, overrides); }\n` +
         `export const checking = (...a) => state.checking(...a);\n` +
-        `export const closeOverlay = (...a) => state.closeOverlay(...a);\n` +
         `export const exec = (...a) => state.exec(...a);\n` +
         `export const focused = (...a) => state.focused(...a);\n` +
         `export const home = (...a) => state.home(...a);\n` +
         `export const nextCommand = (...a) => state.nextCommand(...a);\n` +
+        `export const placement = (...a) => state.placement(...a);\n` +
         `export const props = (...a) => state.props(...a);\n` +
         `export const readTextFile = (...a) => state.readTextFile(...a);\n` +
         `export const run = (...a) => state.run(...a);\n` +
@@ -784,6 +818,90 @@ await testAsync("main.js catches synchronous watchFolder throw and pauses retry 
       assert.equal(bar.localWatchRunning, true);
 
       await bar.close(mock.cx);
+    },
+  );
+});
+
+await testAsync("main.js renders empty div() when idle or paused, and renders floating card in overlay and layout float modes", async () => {
+  await withMainHarness(
+    {
+      checking: () => true,
+      focused: () => ({ terminal: "t7", shown: null }),
+      placement: () => null,
+    },
+    async ({ NextPromptBar, setHost }) => {
+      const card = new NextPromptBar();
+      const mock = makeMockCx();
+      card.init({}, mock.cx);
+
+      // 1. Empty state -> bare div() with zero children and zero styling calls.
+      const emptyTree = card.render(mock.cx).__meta;
+      assert.equal(emptyTree.tag, "div");
+      assert.equal(emptyTree.nodeId, null);
+      assert.equal(emptyTree.children.length, 0);
+      assert.equal(emptyTree.text.length, 0);
+      assert.equal(emptyTree.calls.length, 0);
+
+      // 2. Paused state -> still bare div() even with a fresh suggestion in terminals.
+      const now = Math.floor(Date.now() / 1000);
+      card.localRaw = JSON.stringify({
+        v: 1,
+        updated_at: now,
+        paused: true,
+        terminals: { t7: { id: "s-paused", text: "should not render", source: "codex", ts: now } },
+      });
+      const pausedTree = card.render(mock.cx).__meta;
+      assert.equal(pausedTree.tag, "div");
+      assert.equal(pausedTree.children.length, 0);
+      assert.equal(pausedTree.text.length, 0);
+      assert.equal(pausedTree.calls.length, 0);
+
+      // 3. Ready state in frameless overlay window mode (placement() === null).
+      card.localRaw = freshSnapshot({ t7: { id: "s-ready-1", text: "line 1\nline 2", source: "agy" } });
+      const overlayTree = card.render(mock.cx).__meta;
+      assert.equal(overlayTree.tag, "h_flex");
+      assert.equal(overlayTree.nodeId, "np-card");
+      const overlayMethods = new Set(overlayTree.calls.map((c) => c.method));
+      assert.ok(overlayMethods.has("bg"), "overlay card must draw theme background");
+      assert.ok(overlayMethods.has("border_1"), "overlay card must draw theme border");
+      assert.ok(overlayMethods.has("shadow_lg"), "overlay card must draw shadow");
+
+      const nodes = flattenTree(overlayTree);
+      const textNode = nodes.find((n) => n.nodeId === "np-suggestion-text");
+      assert.ok(textNode, "must render suggestion text node");
+      assert.deepEqual(textNode.text, ["line 1 line 2"]);
+      const tooltipCall = textNode.calls.find((c) => c.method === "tooltip");
+      assert.deepEqual(tooltipCall?.args, ["line 1\nline 2"], "tooltip must show full multiline text");
+
+      const insertNode = nodes.find((n) => n.nodeId === "np-insert-btn");
+      assert.ok(insertNode, "must render Insert button");
+      assert.deepEqual(insertNode.text, ["Insert"]);
+
+      const dismissNode = nodes.find((n) => n.nodeId === "np-dismiss-btn");
+      assert.ok(dismissNode, "must render × dismiss button");
+      assert.deepEqual(dismissNode.text, ["×"]);
+
+      assert.equal(
+        nodes.find((n) => n.nodeId === "np-close-overlay-btn"),
+        undefined,
+        "must not render a second close button",
+      );
+
+      // 4. Ready state in horizontal layout floating block mode (placement() != null, vertical=false).
+      setHost({ placement: () => ({ edge: "bottom", align: "center", vertical: false, hovered: false, dragging: false }) });
+      const floatTree = card.render(mock.cx).__meta;
+      assert.equal(floatTree.tag, "h_flex");
+      assert.equal(floatTree.nodeId, "np-card");
+      const floatMethods = new Set(floatTree.calls.map((c) => c.method));
+      assert.equal(floatMethods.has("bg"), false, "layout floating block must reuse Herdr's native frame background");
+      assert.equal(floatMethods.has("border_1"), false, "layout floating block must reuse Herdr's native frame border");
+      assert.equal(floatMethods.has("shadow_lg"), false, "layout floating block must reuse Herdr's native frame shadow");
+
+      // 5. Ready state in vertical layout floating block mode (left/right edge).
+      setHost({ placement: () => ({ edge: "left", align: "center", vertical: true, hovered: false, dragging: false }) });
+      const verticalTree = card.render(mock.cx).__meta;
+      assert.equal(verticalTree.tag, "v_flex");
+      assert.equal(verticalTree.nodeId, "np-card");
     },
   );
 });

@@ -204,7 +204,7 @@ Available `--only` targets: `runtime`, `lody`, `paseo`, `herdr`, `claude`, `code
    ```
    - A bare `next-prompt install` also installs the mod automatically whenever Herdr GUI is detected, and materializes a copy under `$NEXT_PROMPT_HOME/runtime/herdr-mod/`.
    - Hooks write live per-pane snapshots keyed by `HC_TERMINAL_ID` (or `HERDR_PANE_ID`) to `$NEXT_PROMPT_HOME/herdr/state.json`.
-2. Remind the user to restart Herdr so it loads `mods/next-prompt`. Optionally mention the command palette action **Next Prompt: Toggle floating bar** (`mod.open`) and the `keys.json` binding `"alt-p": "next-prompt.insert"`.
+2. Remind the user to enable the floating card once in Herdr via the command palette (**Next Prompt: Toggle floating card**, or `herdr-app do mod.open --name next-prompt`); Herdr keeps it enabled across restarts (`keep: true`) without modifying the built-in `main` layout, and hides it completely when idle or paused. Optionally mention the `keys.json` binding `"alt-p": "next-prompt.insert"`.
 3. Clean rollback: `next-prompt uninstall --only herdr` verifies `.manifest.json`, removes unmodified managed files and Herdr's generated `gpui-kit.d.ts` / `jsconfig.json`, and preserves any user-edited or extra files.
 
 ### CLI Hooks (macOS / Linux / Windows)

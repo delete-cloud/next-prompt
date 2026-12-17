@@ -67,12 +67,15 @@ See the [Paseo plugin overview](../paseo-plugin/OVERVIEW.md) for binary lookup o
 
 ## Herdr GUI (herdr-app)
 
-**Tier 1 · macOS, Linux and Windows** · Docked bottom suggestion bar or draggable floating window powered by the bundled `herdr-mod/`. Inserts via `terminal.paste` and never presses Enter.
+**Tier 1 · macOS, Linux and Windows** · Single floating suggestion card powered by the bundled `herdr-mod/`. Appears near the bottom of the terminal area only when a suggestion is ready, and stays completely hidden when idle or paused. Inserts via `terminal.paste` and never presses Enter.
 
 1. Run `next-prompt install` (auto-installs the mod when `~/.config/herdr-app`, `herdr-app` on `PATH`, or `Herdr.app` is detected) or install it explicitly with `next-prompt install --only herdr`. Set `HERDR_APP_HOME` to override `~/.config/herdr-app`.
 2. Ensure CLI hooks are installed for the coding agents you run inside Herdr panes (for example `next-prompt install --only codex,devin,herdr`). Hooks capture Herdr's `HC_TERMINAL_ID` (or `HERDR_PANE_ID`) and write per-pane snapshots to `$NEXT_PROMPT_HOME/herdr/state.json`, so each Herdr terminal shows only its own suggestion.
-3. Restart Herdr to load `~/.config/herdr-app/mods/next-prompt`. The mod appears as a bottom docked bar; open the command palette and run **Next Prompt: Toggle floating bar** (`mod.open` with `{"name": "next-prompt"}`) to switch to a draggable floating window.
-4. Bind a keyboard shortcut in `~/.config/herdr-app/keys.json` if you want one-key insertion without clicking **Insert**:
+3. **Enable the floating card once in Herdr** (built-in layouts like `main` are read-only, so `next-prompt` uses `"place": "none"` and never modifies your layout):
+   - Open the Herdr command palette (`Cmd+Shift+P` / `Ctrl+Shift+P`) and run **Next Prompt: Toggle floating card**, or run `herdr-app do mod.open --name next-prompt` in a terminal.
+   - Because `mod.json` sets `keep: true` and `key: "next-prompt-card"`, Herdr keeps the card enabled across restarts and remembers its position if you drag it. While no suggestion is ready (or `next-prompt` is paused), the card renders nothing and stays invisible.
+   - **Optional (personal layout floating block)**: If you already use a cloned personal layout (`herdr-app do layout.clone '{"name":"main","as":"my-main"}'`), you can instead add `{"id": "next-prompt", "content": {"mod": "next-prompt"}, "edge": "bottom", "align": "center"}` to the `"main"` node's `"floating"` array. The mod detects `placement()` automatically, reuses Herdr's native floating frame, and stays centered over the terminal area across window resizes without needing `mod.open`.
+4. Bind a keyboard shortcut in `~/.config/herdr-app/keys.json` if you want one-key insertion without clicking **Insert** (note: Herdr delivers `<mod>.<command>` shortcuts only while the mod is enabled):
 
    ```json
    {

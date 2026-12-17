@@ -385,7 +385,7 @@ func installOrRefreshHerdrMod(a store.App, explicit, refreshOnly bool) (string, 
 	if err := errors.Join(writeErr, pruneErr); err != nil {
 		return "", false, err
 	}
-	return "installed in: " + modDir + " (restart Herdr to activate)", true, nil
+	return "installed in: " + modDir + " (enable once in Herdr via Palette: 'Next Prompt: Toggle floating card' or 'herdr-app do mod.open --name next-prompt')", true, nil
 }
 
 func pruneObsoleteHerdrFiles(a store.App, modDir string, existing *runtimeManifest, planned map[string]struct{}) (map[string]string, error) {
