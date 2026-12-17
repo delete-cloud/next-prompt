@@ -36,6 +36,7 @@ type HerdrModStatus string
 
 const (
 	HerdrModInstalled    HerdrModStatus = "installed"
+	HerdrModOutdated     HerdrModStatus = "outdated"
 	HerdrModNotInstalled HerdrModStatus = "not_installed"
 	HerdrModModified     HerdrModStatus = "modified"
 	HerdrModIncomplete   HerdrModStatus = "incomplete"
@@ -44,8 +45,9 @@ const (
 
 // HerdrModInfo describes the inspected state and path of the Herdr GUI mod.
 type HerdrModInfo struct {
-	Status HerdrModStatus
-	Path   string
+	Status          HerdrModStatus
+	Path            string
+	ManifestVersion string
 }
 
 // HerdrAppHome returns cleaned HERDR_APP_HOME if set, else ~/.config/herdr-app.
@@ -330,7 +332,11 @@ func installHerdrMod(a store.App, explicit bool) (string, error) {
 		}
 		planned[i].state = state
 	}
-	manifest := runtimeManifest{Files: make(map[string]string, len(planned))}
+	manifest := runtimeManifest{
+		Version: BuildVersion,
+		Files:   make(map[string]string, len(planned)),
+	}
+	plannedNames := make(map[string]struct{}, len(planned))
 	for _, asset := range planned {
 		if beforeHerdrFileWrite != nil {
 			beforeHerdrFileWrite(asset.name, filepath.Join(modDir, filepath.FromSlash(asset.name)))
@@ -339,7 +345,9 @@ func installHerdrMod(a store.App, explicit bool) (string, error) {
 			return "", err
 		}
 		manifest.Files[asset.name] = store.SHA256Hex(asset.data)
+		plannedNames[path.Clean(asset.name)] = struct{}{}
 	}
+	pruneObsoleteHerdrFiles(a, modDir, existing, plannedNames)
 	encoded, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
 		return "", err
@@ -351,6 +359,49 @@ func installHerdrMod(a store.App, explicit bool) (string, error) {
 		return "", err
 	}
 	return "installed in: " + modDir + " (restart Herdr to activate)", nil
+}
+
+func pruneObsoleteHerdrFiles(a store.App, modDir string, existing *runtimeManifest, planned map[string]struct{}) {
+	if existing == nil {
+		return
+	}
+	dirs := map[string]struct{}{}
+	for name, expectedHash := range existing.Files {
+		clean := path.Clean(name)
+		if _, keep := planned[clean]; keep {
+			continue
+		}
+		if clean == "." || !filepath.IsLocal(filepath.FromSlash(clean)) ||
+			runtime.GOOS == "windows" && strings.ContainsRune(clean, '\\') {
+			continue
+		}
+		ancestorsExist, err := verifyHerdrAncestors(a, clean, false, nil)
+		if err != nil || !ancestorsExist {
+			continue
+		}
+		target := filepath.Join(modDir, filepath.FromSlash(clean))
+		info, err := os.Lstat(target)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		current, err := os.ReadFile(target)
+		if err != nil || store.SHA256Hex(current) != expectedHash {
+			continue
+		}
+		if os.Remove(target) == nil {
+			for dir := filepath.Dir(target); dir != modDir && dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
+				dirs[dir] = struct{}{}
+			}
+		}
+	}
+	dirList := make([]string, 0, len(dirs))
+	for d := range dirs {
+		dirList = append(dirList, d)
+	}
+	slices.SortFunc(dirList, func(x, y string) int { return len(y) - len(x) })
+	for _, d := range dirList {
+		_ = os.Remove(d)
+	}
 }
 
 // herdrGeneratedFiles are editor-support files Herdr itself writes inside a mod directory.
@@ -503,8 +554,14 @@ func InspectHerdrMod(a store.App) (HerdrModInfo, error) {
 		return HerdrModInfo{Path: modDir}, err
 	}
 
+	plannedHash := make(map[string]string, len(planned))
+	for _, asset := range planned {
+		plannedHash[asset.name] = store.SHA256Hex(asset.data)
+	}
+
 	modified := false
 	incomplete := false
+	outdated := false
 	for name, expectedHash := range manifest.Files {
 		clean := path.Clean(name)
 		if clean == "." || !filepath.IsLocal(filepath.FromSlash(clean)) ||
@@ -515,14 +572,23 @@ func InspectHerdrMod(a store.App) (HerdrModInfo, error) {
 		if aerr != nil {
 			return HerdrModInfo{Path: modDir}, aerr
 		}
+		embeddedHash, inPlan := plannedHash[clean]
 		if !ancestorsExist {
-			incomplete = true
+			if inPlan {
+				incomplete = true
+			} else {
+				outdated = true
+			}
 			continue
 		}
 		target := filepath.Join(modDir, filepath.FromSlash(clean))
 		st, lerr := os.Lstat(target)
 		if errors.Is(lerr, os.ErrNotExist) {
-			incomplete = true
+			if inPlan {
+				incomplete = true
+			} else {
+				outdated = true
+			}
 			continue
 		}
 		if lerr != nil {
@@ -536,21 +602,69 @@ func InspectHerdrMod(a store.App) (HerdrModInfo, error) {
 		if rerr != nil {
 			return HerdrModInfo{Path: modDir}, rerr
 		}
-		if store.SHA256Hex(current) != expectedHash {
+		diskHash := store.SHA256Hex(current)
+		if !inPlan {
+			if diskHash == expectedHash {
+				outdated = true
+			} else {
+				modified = true
+			}
+			continue
+		}
+		if diskHash == embeddedHash {
+			continue
+		}
+		if diskHash != expectedHash {
 			modified = true
+		} else {
+			outdated = true
 		}
 	}
 	for _, asset := range planned {
-		if _, ok := manifest.Files[asset.name]; !ok {
-			incomplete = true
+		if _, ok := manifest.Files[asset.name]; ok {
+			continue
+		}
+		ancestorsExist, aerr := verifyHerdrAncestors(a, asset.name, false, nil)
+		if aerr != nil {
+			return HerdrModInfo{Path: modDir}, aerr
+		}
+		if !ancestorsExist {
+			outdated = true
+			continue
+		}
+		target := filepath.Join(modDir, filepath.FromSlash(asset.name))
+		st, lerr := os.Lstat(target)
+		if errors.Is(lerr, os.ErrNotExist) {
+			outdated = true
+			continue
+		}
+		if lerr != nil {
+			return HerdrModInfo{Path: modDir}, lerr
+		}
+		if !st.Mode().IsRegular() {
+			modified = true
+			continue
+		}
+		current, rerr := os.ReadFile(target)
+		if rerr != nil {
+			return HerdrModInfo{Path: modDir}, rerr
+		}
+		if store.SHA256Hex(current) != plannedHash[asset.name] {
+			modified = true
+		} else {
+			outdated = true
 		}
 	}
+	res := HerdrModInfo{Path: modDir, ManifestVersion: manifest.Version}
 	switch {
 	case modified:
-		return HerdrModInfo{Status: HerdrModModified, Path: modDir}, nil
+		res.Status = HerdrModModified
 	case incomplete:
-		return HerdrModInfo{Status: HerdrModIncomplete, Path: modDir}, nil
+		res.Status = HerdrModIncomplete
+	case outdated:
+		res.Status = HerdrModOutdated
 	default:
-		return HerdrModInfo{Status: HerdrModInstalled, Path: modDir}, nil
+		res.Status = HerdrModInstalled
 	}
+	return res, nil
 }

@@ -47,20 +47,21 @@ next-prompt replay --help
 
 Help exits with code 0. Unknown commands and invalid CLI flags exit with code 2. Proxy commands forward child arguments, so `next-prompt np-acp goose --help` requests Goose’s help and `next-prompt claude-shim --help` forwards to Claude Code (use `next-prompt help claude-shim` for shim help).
 
-The tables cover all 30 command names in v0.2.0, with `off` and `on` paired in one row. Numbers in optional flags show defaults.
+The tables cover all 31 command names, with `off` and `on` paired in one row. Numbers in optional flags show defaults.
 
 ### Setup and controls
 
 | Command | Purpose |
 | :--- | :--- |
 | `next-prompt setup [--install]` | Configure a provider, API key and model interactively or [by script](../README.md#2-configure-a-provider). Probe before saving. `--install` runs `next-prompt install` immediately afterward. |
-| `next-prompt install [--only <targets>]` | Write shared runtime assets and register CLI hooks, Lody launchers, the Paseo plugin and the Herdr GUI mod (`claude,codex,devin,agy,lody,paseo,herdr,t3,runtime`). See [targets](HOSTS.md). |
+| `next-prompt install [--only <targets>] [--refresh]` | Write shared runtime assets and register CLI hooks, Lody launchers, the Paseo plugin and the Herdr GUI mod (`claude,codex,devin,agy,lody,paseo,herdr,t3,runtime`). `--refresh` updates only already-installed managed integrations in place without enabling new hosts or modifying Paseo's config. See [targets](HOSTS.md). |
 | `next-prompt uninstall [--only <targets>]` | Unregister hooks and Paseo, restore wrapped Lody binaries and remove managed files (including the Herdr GUI mod when `herdr` is included or `--only` is omitted). See [T3 and shared runtime cleanup](#uninstall). |
-| `next-prompt status [--json]` | Show integration state, redacted provider and model chain, `NEXT_PROMPT_DISABLE`, prompt-cache hits, event statistics and recent errors. `--json` prints a read-only machine-readable snapshot with redacted provider key sources (never prints API keys). |
-| `next-prompt doctor [--days 7] [--probe]` | Check configuration, `NEXT_PROMPT_DISABLE`, hooks, Paseo, Herdr mod, Lody, T3 and delivery outcomes. `--probe` tests the active model chain live. |
+| `next-prompt status [--json]` | Show integration state, asset drift warnings, redacted provider and model chain, `NEXT_PROMPT_DISABLE`, prompt-cache hits, event statistics and recent errors. `--json` prints a read-only machine-readable snapshot with redacted provider key sources (never prints API keys). |
+| `next-prompt doctor [--days 7] [--probe]` | Check configuration, `NEXT_PROMPT_DISABLE`, hooks, runtime/Herdr asset drift, Paseo, Herdr mod, Lody, T3 and delivery outcomes. `--probe` tests the active model chain live. |
 | `next-prompt native [<source> <respect\|shadow\|override\|default>]` | Inspect or change the [native suggestion policy](#native-suggestion-policy). |
 | `next-prompt off` / `next-prompt on` | Immediately pause or resume hooks, launchers, adapters and running ACP or Claude shims. Shims pass through while paused. `on` warns if `NEXT_PROMPT_DISABLE` still applies. |
-| `next-prompt version` | Print the version. |
+| `next-prompt version [--check]` | Print the version. `--check` explicitly checks GitHub Releases for a newer stable release (read-only; never runs automatically). |
+| `next-prompt update [--check]` | Explicitly check GitHub Releases for a newer stable release, detect how `next-prompt` was installed (Homebrew, `go install`, or standalone), and print the exact upgrade and `install --refresh` commands. Read-only; never overwrites binaries automatically. |
 
 **Setup flags** work with the [provider examples](../README.md#2-configure-a-provider).
 

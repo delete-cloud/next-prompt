@@ -175,6 +175,9 @@ func status(a store.App) error {
 	if err != nil {
 		return err
 	}
+	if rtInfo, rtErr := install.InspectRuntime(a); rtErr == nil && rtInfo.Status != install.RuntimeNotInstalled && rtInfo.Status != install.RuntimeCurrent {
+		fmt.Printf("  runtime assets %s  (%s)\n", runtimeStatusLabel(rtInfo.Status), rtInfo.Path)
+	}
 	if herdr.Status != install.HerdrModNotInstalled || install.HerdrDetected(a) {
 		fmt.Printf("  herdr mod      %s  (%s)\n", herdrStatusLabel(herdr.Status), herdr.Path)
 	}
@@ -337,6 +340,8 @@ type statusPayloadJSON struct {
 	Providers      []statusProviderJSON `json:"providers"`
 	NativeClaude   string               `json:"native_claude"`
 	NativeClaudeBy string               `json:"native_claude_origin"`
+	RuntimeStatus  string               `json:"runtime_status,omitempty"`
+	HerdrStatus    string               `json:"herdr_status,omitempty"`
 	Cache24h       *statusCache24hJSON  `json:"cache_24h,omitempty"`
 }
 
@@ -450,6 +455,12 @@ func statusJSON(a store.App) error {
 		NativeClaude:   string(claudePolicy),
 		NativeClaudeBy: claudeOrigin,
 	}
+	if rtInfo, rtErr := install.InspectRuntime(a); rtErr == nil && rtInfo.Status != install.RuntimeNotInstalled {
+		payload.RuntimeStatus = string(rtInfo.Status)
+	}
+	if hInfo, hErr := install.InspectHerdrMod(a); hErr == nil && hInfo.Status != install.HerdrModNotInstalled {
+		payload.HerdrStatus = string(hInfo.Status)
+	}
 	if _, events, err := a.EventsWithEval(); err == nil {
 		var dayCache eval.CacheTotals
 		day := store.Timestamp(time.Now().Add(-24 * time.Hour))
@@ -475,6 +486,25 @@ func herdrStatusLabel(status install.HerdrModStatus) string {
 	switch status {
 	case install.HerdrModNotInstalled:
 		return "not installed"
+	case install.HerdrModOutdated:
+		return "outdated (run 'next-prompt install --refresh')"
+	default:
+		return string(status)
+	}
+}
+
+func runtimeStatusLabel(status install.RuntimeStatus) string {
+	switch status {
+	case install.RuntimeOutdated:
+		return "outdated (run 'next-prompt install --refresh')"
+	case install.RuntimeExeMismatch:
+		return "exe-mismatch (run 'next-prompt install --refresh')"
+	case install.RuntimeModified:
+		return "modified"
+	case install.RuntimeIncomplete:
+		return "incomplete (run 'next-prompt install --refresh')"
+	case install.RuntimeUnmanaged:
+		return "unmanaged"
 	default:
 		return string(status)
 	}

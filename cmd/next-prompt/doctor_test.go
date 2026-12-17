@@ -553,10 +553,12 @@ func TestV018EvalDoctorLegacyPaseoWarning(t *testing.T) {
 		if err := a.UpdateConfig("model", []string{"magpie:stub"}); err != nil {
 			t.Fatal(err)
 		}
-		managedDir := install.PaseoManagedPluginPath(a)
-		if err := os.MkdirAll(managedDir, 0700); err != nil {
+		if _, err := testutil.CaptureStdout(t, func() error {
+			return install.Install(a, "runtime", false)
+		}); err != nil {
 			t.Fatal(err)
 		}
+		managedDir := install.PaseoManagedPluginPath(a)
 		paseoCfg := install.PaseoConfigPath(a)
 		if err := os.MkdirAll(filepath.Dir(paseoCfg), 0700); err != nil {
 			t.Fatal(err)

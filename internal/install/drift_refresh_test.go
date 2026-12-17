@@ -1,0 +1,387 @@
+package install
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/delete-cloud/next-prompt/internal/store"
+	"github.com/delete-cloud/next-prompt/internal/testutil"
+)
+
+func writeManifestFile(t *testing.T, path string, m any) {
+	t.Helper()
+	raw, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, append(raw, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestInspectRuntimeForThreeWayStates(t *testing.T) {
+	exe1 := filepath.Join(t.TempDir(), "next-prompt-v1")
+	exe2 := filepath.Join(t.TempDir(), "next-prompt-v2")
+
+	t.Run("not_installed when runtime dir absent", func(t *testing.T) {
+		a := testutil.ScratchApp(t)
+		info, err := InspectRuntimeFor(a, exe1, runtime.GOOS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Status != RuntimeNotInstalled {
+			t.Fatalf("status = %q, want %q", info.Status, RuntimeNotInstalled)
+		}
+		if _, err := os.Stat(a.Path("runtime")); !os.IsNotExist(err) {
+			t.Fatalf("InspectRuntimeFor created runtime dir: %v", err)
+		}
+	})
+
+	t.Run("unmanaged when runtime dir exists without manifest", func(t *testing.T) {
+		a := testutil.ScratchApp(t)
+		if err := os.MkdirAll(a.Path("runtime"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		info, err := InspectRuntimeFor(a, exe1, runtime.GOOS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Status != RuntimeUnmanaged {
+			t.Fatalf("status = %q, want %q", info.Status, RuntimeUnmanaged)
+		}
+	})
+
+	t.Run("current, exe_mismatch, outdated, incomplete, modified", func(t *testing.T) {
+		a := testutil.ScratchApp(t)
+		prevVer := BuildVersion
+		BuildVersion = "0.2.2"
+		t.Cleanup(func() { BuildVersion = prevVer })
+
+		if err := materializeRuntimeFor(a, exe1, runtime.GOOS); err != nil {
+			t.Fatal(err)
+		}
+		info, err := InspectRuntimeFor(a, exe1, runtime.GOOS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Status != RuntimeCurrent || info.ManifestVersion != "0.2.2" || info.ManifestExe != exe1 {
+			t.Fatalf("current inspect = %+v", info)
+		}
+
+		// Executable moved -> exe_mismatch (only exe-bound launchers differ).
+		info, err = InspectRuntimeFor(a, exe2, runtime.GOOS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Status != RuntimeExeMismatch {
+			t.Fatalf("after exe move status = %q, want %q", info.Status, RuntimeExeMismatch)
+		}
+
+		// Older non-exe-bound file matching its recorded manifest hash -> outdated.
+		manifest, err := readRuntimeManifest(a)
+		if err != nil || manifest == nil {
+			t.Fatalf("readRuntimeManifest = (%v, %v)", manifest, err)
+		}
+		oldContent := []byte("// older embedded paseo plugin build\n")
+		targetRel := "paseo-plugin/paseo-plugin.json"
+		if err := os.WriteFile(filepath.Join(a.Path("runtime"), filepath.FromSlash(targetRel)), oldContent, 0644); err != nil {
+			t.Fatal(err)
+		}
+		manifest.Files[targetRel] = store.SHA256Hex(oldContent)
+		writeManifestFile(t, filepath.Join(a.Path("runtime"), runtimeManifestName), manifest)
+
+		info, err = InspectRuntimeFor(a, exe1, runtime.GOOS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Status != RuntimeOutdated {
+			t.Fatalf("older managed file status = %q, want %q", info.Status, RuntimeOutdated)
+		}
+
+		// Newly added planned file missing from older manifest -> outdated.
+		if err := materializeRuntimeFor(a, exe1, runtime.GOOS); err != nil {
+			t.Fatal(err)
+		}
+		manifest, _ = readRuntimeManifest(a)
+		delete(manifest.Files, targetRel)
+		if err := os.Remove(filepath.Join(a.Path("runtime"), filepath.FromSlash(targetRel))); err != nil {
+			t.Fatal(err)
+		}
+		writeManifestFile(t, filepath.Join(a.Path("runtime"), runtimeManifestName), manifest)
+		info, err = InspectRuntimeFor(a, exe1, runtime.GOOS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Status != RuntimeOutdated {
+			t.Fatalf("newly added planned file status = %q, want %q", info.Status, RuntimeOutdated)
+		}
+
+		// Recorded file deleted on disk -> incomplete.
+		if err := materializeRuntimeFor(a, exe1, runtime.GOOS); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(a.Path("runtime"), filepath.FromSlash(targetRel))); err != nil {
+			t.Fatal(err)
+		}
+		info, err = InspectRuntimeFor(a, exe1, runtime.GOOS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Status != RuntimeIncomplete {
+			t.Fatalf("deleted managed file status = %q, want %q", info.Status, RuntimeIncomplete)
+		}
+
+		// Local edit -> modified (takes priority over outdated/incomplete).
+		if err := os.WriteFile(filepath.Join(a.Path("runtime"), filepath.FromSlash(targetRel)), []byte("user local edit\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		info, err = InspectRuntimeFor(a, exe1, runtime.GOOS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Status != RuntimeModified {
+			t.Fatalf("locally edited file status = %q, want %q", info.Status, RuntimeModified)
+		}
+	})
+}
+
+func TestObsoleteRuntimeFilePruningPreservesModifiedFiles(t *testing.T) {
+	a := testutil.ScratchApp(t)
+	exe := filepath.Join(t.TempDir(), "next-prompt")
+	if err := materializeRuntimeFor(a, exe, runtime.GOOS); err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := readRuntimeManifest(a)
+	if err != nil || manifest == nil {
+		t.Fatalf("readRuntimeManifest = (%v, %v)", manifest, err)
+	}
+
+	// Add two obsolete files recorded in the old manifest: one untouched, one modified locally.
+	cleanRel := "obsolete-dir/old-clean.txt"
+	cleanPath := filepath.Join(a.Path("runtime"), filepath.FromSlash(cleanRel))
+	if err := os.MkdirAll(filepath.Dir(cleanPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	cleanData := []byte("clean obsolete file\n")
+	if err := os.WriteFile(cleanPath, cleanData, 0644); err != nil {
+		t.Fatal(err)
+	}
+	manifest.Files[cleanRel] = store.SHA256Hex(cleanData)
+
+	dirtyRel := "obsolete-dir/old-modified.txt"
+	dirtyPath := filepath.Join(a.Path("runtime"), filepath.FromSlash(dirtyRel))
+	if err := os.WriteFile(dirtyPath, []byte("user modified obsolete\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	manifest.Files[dirtyRel] = store.SHA256Hex([]byte("original obsolete\n"))
+	writeManifestFile(t, filepath.Join(a.Path("runtime"), runtimeManifestName), manifest)
+
+	// Re-materializing prunes the unmodified obsolete file and preserves the user-modified one.
+	if err := materializeRuntimeFor(a, exe, runtime.GOOS); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(cleanPath); !os.IsNotExist(err) {
+		t.Fatalf("unmodified obsolete file still exists: %v", err)
+	}
+	got, err := os.ReadFile(dirtyPath)
+	if err != nil || string(got) != "user modified obsolete\n" {
+		t.Fatalf("modified obsolete file should be preserved, got (%q, %v)", string(got), err)
+	}
+	after, err := readRuntimeManifest(a)
+	if err != nil || after == nil {
+		t.Fatalf("post-refresh manifest = (%v, %v)", after, err)
+	}
+	if _, ok := after.Files[cleanRel]; ok {
+		t.Fatalf("pruned file still listed in manifest")
+	}
+	if _, ok := after.Files[dirtyRel]; ok {
+		t.Fatalf("obsolete file still listed in new manifest")
+	}
+}
+
+func TestInspectHerdrModOutdatedVsIncompleteAndModified(t *testing.T) {
+	a := testutil.ScratchApp(t)
+	t.Setenv("HERDR_APP_HOME", filepath.Join(a.Home, "herdr-home"))
+
+	if _, err := installHerdrMod(a, true); err != nil {
+		t.Fatal(err)
+	}
+	info, err := InspectHerdrMod(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Status != HerdrModInstalled {
+		t.Fatalf("fresh install status = %q, want %q", info.Status, HerdrModInstalled)
+	}
+
+	// Simulate older version: file on disk matches manifest hash, differs from embedded.
+	_, manifest, _, err := readHerdrManifestWithState(a)
+	if err != nil || manifest == nil {
+		t.Fatalf("readHerdrManifestWithState = (%v, %v)", manifest, err)
+	}
+	oldModJS := []byte("// old herdr mod\n")
+	modJSPath := filepath.Join(info.Path, "main.js")
+	if err := os.WriteFile(modJSPath, oldModJS, 0644); err != nil {
+		t.Fatal(err)
+	}
+	manifest.Files["main.js"] = store.SHA256Hex(oldModJS)
+	writeManifestFile(t, filepath.Join(info.Path, runtimeManifestName), manifest)
+
+	info, err = InspectHerdrMod(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Status != HerdrModOutdated {
+		t.Fatalf("outdated herdr mod status = %q, want %q", info.Status, HerdrModOutdated)
+	}
+
+	// Recorded file deleted -> incomplete.
+	if _, err := installHerdrMod(a, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(modJSPath); err != nil {
+		t.Fatal(err)
+	}
+	info, err = InspectHerdrMod(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Status != HerdrModIncomplete {
+		t.Fatalf("deleted herdr file status = %q, want %q", info.Status, HerdrModIncomplete)
+	}
+
+	// Local edit -> modified.
+	if err := os.WriteFile(modJSPath, []byte("// local tweak\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	info, err = InspectHerdrMod(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Status != HerdrModModified {
+		t.Fatalf("modified herdr file status = %q, want %q", info.Status, HerdrModModified)
+	}
+}
+
+func TestRefreshOnlyUpdatesAlreadyInstalledIntegrations(t *testing.T) {
+	t.Run("fresh host refreshes nothing and enables no integrations", func(t *testing.T) {
+		a := store.App{Home: t.TempDir(), Data: filepath.Join(t.TempDir(), "absent-data")}
+		t.Setenv("PASEO_HOME", filepath.Join(a.Home, ".paseo"))
+		t.Setenv("HERDR_APP_HOME", filepath.Join(a.Home, "herdr-home"))
+		t.Setenv("LODY_DATA_DIR", filepath.Join(a.Home, "lody-data"))
+
+		// Populate host configs so a regular Install() WOULD touch all of them.
+		codexHooks := filepath.Join(a.Home, ".codex", "hooks.json")
+		if err := os.MkdirAll(filepath.Dir(codexHooks), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(codexHooks, []byte(`{"hooks":{}}`+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		paseoCfg := PaseoConfigPath(a)
+		if err := os.MkdirAll(filepath.Dir(paseoCfg), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(paseoCfg, []byte(`{"pluginsEnabled":true}`+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(a.Home, "herdr-home"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(a.Home, "lody-data"), 0700); err != nil {
+			t.Fatal(err)
+		}
+
+		out, err := testutil.CaptureStdout(t, func() error {
+			return Refresh(a, "")
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out, "nothing installed to refresh") {
+			t.Fatalf("unexpected output:\n%s", out)
+		}
+		if _, err := os.Stat(a.Data); !os.IsNotExist(err) {
+			t.Fatalf("Refresh created absent data dir: %v", err)
+		}
+		if HasOwnedHook(codexHooks) {
+			t.Fatal("Refresh installed unconfigured codex hook")
+		}
+		if raw, _ := os.ReadFile(paseoCfg); string(raw) != "{\"pluginsEnabled\":true}\n" {
+			t.Fatalf("Refresh modified paseo config: %q", string(raw))
+		}
+		if info, _ := InspectHerdrMod(a); info.Status != HerdrModNotInstalled {
+			t.Fatalf("Refresh installed unconfigured herdr mod: %+v", info)
+		}
+	})
+
+	t.Run("refreshes installed runtime and codex without touching paseo, herdr, or lody", func(t *testing.T) {
+		a := testutil.ScratchApp(t)
+		t.Setenv("PASEO_HOME", filepath.Join(a.Home, ".paseo"))
+		t.Setenv("HERDR_APP_HOME", filepath.Join(a.Home, "herdr-home"))
+		t.Setenv("LODY_DATA_DIR", filepath.Join(a.Home, "lody-data"))
+
+		codexHooks := filepath.Join(a.Home, ".codex", "hooks.json")
+		if err := os.MkdirAll(filepath.Dir(codexHooks), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(codexHooks, []byte(`{"hooks":{}}`+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		paseoCfg := PaseoConfigPath(a)
+		if err := os.MkdirAll(filepath.Dir(paseoCfg), 0700); err != nil {
+			t.Fatal(err)
+		}
+		paseoBefore := `{"pluginsEnabled":true,"plugins":{}}` + "\n"
+		if err := os.WriteFile(paseoCfg, []byte(paseoBefore), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(a.Home, "herdr-home"), 0700); err != nil {
+			t.Fatal(err)
+		}
+
+		// Install ONLY runtime + codex.
+		if _, err := testutil.CaptureStdout(t, func() error {
+			return Install(a, "runtime,codex", false)
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Simulate outdated runtime asset.
+		manifest, _ := readRuntimeManifest(a)
+		stale := []byte("// stale runtime\n")
+		targetRel := "paseo-plugin/paseo-plugin.json"
+		if err := os.WriteFile(filepath.Join(a.Path("runtime"), filepath.FromSlash(targetRel)), stale, 0644); err != nil {
+			t.Fatal(err)
+		}
+		manifest.Files[targetRel] = store.SHA256Hex(stale)
+		writeManifestFile(t, filepath.Join(a.Path("runtime"), runtimeManifestName), manifest)
+
+		out, err := testutil.CaptureStdout(t, func() error {
+			return Refresh(a, "")
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out, "runtime refreshed in:") || !strings.Contains(out, "codex   refreshed:") {
+			t.Fatalf("expected runtime + codex refresh, got:\n%s", out)
+		}
+		if rtInfo, err := InspectRuntime(a); err != nil || rtInfo.Status != RuntimeCurrent {
+			t.Fatalf("post-refresh InspectRuntime = (%+v, %v), want current", rtInfo, err)
+		}
+		// Paseo config, Herdr mod, and lody_launchers must remain untouched.
+		if raw, _ := os.ReadFile(paseoCfg); string(raw) != paseoBefore {
+			t.Fatalf("Refresh touched paseo config: %q", string(raw))
+		}
+		if hInfo, _ := InspectHerdrMod(a); hInfo.Status != HerdrModNotInstalled {
+			t.Fatalf("Refresh unexpectedly installed herdr mod: %+v", hInfo)
+		}
+		if cfg, _ := a.LoadConfig(); LodyEnabled(cfg) {
+			t.Fatal("Refresh unexpectedly enabled lody_launchers")
+		}
+	})
+}

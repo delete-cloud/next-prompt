@@ -664,6 +664,130 @@ func Install(a store.App, only string, remove bool) error {
 	return nil
 }
 
+// Refresh updates only already-installed managed integrations in place without enabling
+// unconfigured hosts or modifying host-level plugin configuration (such as Paseo's config.json).
+func Refresh(a store.App, only string) error {
+	wanted := store.CommaList(only)
+	if only != "" && len(wanted) == 0 {
+		return fmt.Errorf("--only requires at least one target")
+	}
+	for _, name := range wanted {
+		if !slices.Contains([]string{"claude", "codex", "devin", "agy", "lody", "paseo", "herdr", "t3", "runtime"}, name) {
+			return fmt.Errorf("unknown install target %q", name)
+		}
+	}
+	exe, err := InstallExecutablePath()
+	if err != nil {
+		return err
+	}
+	backup, err := newInstallBackupPath(a.Path("backups"))
+	if err != nil {
+		return err
+	}
+
+	wantRuntime := len(wanted) == 0 || slices.Contains(wanted, "runtime") || slices.Contains(wanted, "paseo") || slices.Contains(wanted, "t3")
+	wantHooks := len(wanted) == 0 || slices.Contains(wanted, "claude") || slices.Contains(wanted, "codex") || slices.Contains(wanted, "devin") || slices.Contains(wanted, "agy")
+	wantLody := len(wanted) == 0 || slices.Contains(wanted, "lody")
+	wantHerdr := len(wanted) == 0 || slices.Contains(wanted, "herdr")
+
+	refreshed := false
+
+	if wantRuntime {
+		manifest, err := readRuntimeManifest(a)
+		if err != nil {
+			return err
+		}
+		if manifest != nil {
+			runtimeLock, lerr := a.LockRuntime()
+			if lerr != nil {
+				return lerr
+			}
+			manifest, err = readRuntimeManifest(a)
+			if err == nil && manifest != nil {
+				err = materializeRuntimeLocked(a, exe)
+			}
+			_ = runtimeLock.Close()
+			if err != nil {
+				return err
+			}
+			if manifest != nil {
+				fmt.Printf("%-7s refreshed in: %s (reload Paseo / restart T3 if active)\n", "runtime", a.Path("runtime"))
+				refreshed = true
+			}
+		}
+	}
+
+	if wantHooks {
+		for _, target := range HostHooks(a) {
+			if len(wanted) > 0 && !slices.Contains(wanted, target.Source) {
+				continue
+			}
+			if !HasOwnedHook(target.Path) {
+				continue
+			}
+			message, err := editHostHook(a, target, exe, backup, false)
+			if err != nil {
+				return installErrWithBackup(target.Source, backup, err)
+			}
+			fmt.Printf("%-7s refreshed: %s\n", target.Source, strings.TrimPrefix(message, "installed in: "))
+			refreshed = true
+		}
+	}
+
+	if wantLody {
+		cfg, err := a.LoadConfig()
+		if err != nil {
+			return err
+		}
+		if LodyEnabled(cfg) {
+			cfgPath := a.Path("config.json")
+			rawCfg, rerr := os.ReadFile(cfgPath)
+			if rerr == nil {
+				if err := writeExactBackup(filepath.Join(backup, "next-prompt-config.json"), rawCfg); err != nil {
+					return err
+				}
+			} else if !errors.Is(rerr, os.ErrNotExist) {
+				return rerr
+			}
+			// Pass nil remove pointer so Refresh never enables lody_launchers if it was off.
+			changes, err := SyncLody(a, exe, nil)
+			for _, line := range changes {
+				fmt.Println(line)
+			}
+			if err != nil {
+				return installErrWithBackup("lody", backup, err)
+			}
+			if len(changes) == 0 {
+				fmt.Println("lody    up to date")
+			}
+			refreshed = true
+		}
+	}
+
+	if wantHerdr {
+		_, manifest, _, err := readHerdrManifestWithState(a)
+		if err != nil {
+			return err
+		}
+		if manifest != nil {
+			message, err := installHerdrMod(a, true)
+			if err != nil {
+				return installErrWithBackup("herdr", backup, err)
+			}
+			fmt.Printf("%-7s refreshed: %s\n", "herdr", strings.TrimPrefix(message, "installed in: "))
+			refreshed = true
+		}
+	}
+
+	if !refreshed {
+		fmt.Println("nothing installed to refresh (run 'next-prompt install' to set up integrations)")
+	}
+	if platform.Exists(backup) {
+		fmt.Println("backups: " + backup)
+	}
+	return nil
+}
+
 func containsOwnedHookEntry(v any) bool {
 	switch x := v.(type) {
 	case map[string]any:
