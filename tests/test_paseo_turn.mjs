@@ -1251,14 +1251,40 @@ try {
 						"settings_logic preserves keyless clearApiKey for custom endpoint origin changes and drops it on revert",
 					);
 
-					// 4c. Refresh observing saved-key state transition (false -> true or true -> false) resets clearApiKey
+					// 4c. Refresh (including failed-save retry) observing saved-key state transition resets clearApiKey
+					const afterFailedSaveClear = settingsLogic.reconcileClearApiKeyOnRefresh(
+						true,
+						false,
+						true,
+						"http://gpu-box:8000",
+						"http://localhost:8000",
+					);
+					const retriedSave = settingsLogic.buildSaveRequest({
+						provider: "custom",
+						status: {
+							...customStatus,
+							providers: customStatus.providers.map((p) =>
+								p.id === "custom" ? { ...p, has_saved_key: true, key_source: "config" } : p,
+							),
+						},
+						model: "vllm-model",
+						baseUrl: "http://gpu-box:8000",
+						pinnedBaseUrl: customForm.pinnedBaseUrl,
+						protocol: "chat",
+						apiKey: "",
+						clearApiKey: afterFailedSaveClear,
+						dualAuth: false,
+						skipProbe: true,
+					});
 					check(
-						settingsLogic.reconcileClearApiKeyOnRefresh(true, false, true, "http://gpu-box:8000", "http://localhost:8000") === false &&
+						afterFailedSaveClear === false &&
+							retriedSave.ok &&
+							retriedSave.payload.clearApiKey === undefined &&
 							settingsLogic.reconcileClearApiKeyOnRefresh(true, true, false, "http://gpu-box:8000", "http://localhost:8000") === false &&
 							settingsLogic.reconcileClearApiKeyOnRefresh(true, false, false, "http://gpu-box:8000", "http://localhost:8000") === true &&
 							settingsLogic.reconcileClearApiKeyOnRefresh(true, false, false, "http://localhost:8000", "http://localhost:8000") === false &&
 							settingsLogic.reconcileClearApiKeyOnRefresh(true, true, true, "http://localhost:8000", "http://localhost:8000") === true,
-						"settings_logic resets clearApiKey when background refresh observes saved-key presence change",
+						"settings_logic resets clearApiKey on background/failed-save refresh so retrying never deletes a newly saved key",
 					);
 
 					// 5. Redacted model IDs are excluded from selectable dropdown options

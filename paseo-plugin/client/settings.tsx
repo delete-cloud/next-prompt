@@ -363,8 +363,8 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
       try {
         const res = await runSave(built.payload);
         if (isStaleGeneration(hostGenRef.current, hostGen)) return;
-        setSnapshot(res.settings);
         if (res.ok) {
+          setSnapshot(res.settings);
           setSaveMessage(res.message);
           setApiKey("");
           setClearApiKey(false);
@@ -374,6 +374,7 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
           }
           toast.show(res.message, { variant: "success" });
         } else {
+          applyRefreshedSnapshot(res.settings);
           setSaveError(res.message);
           toast.error(res.message);
         }
@@ -386,7 +387,7 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
         if (!isStaleGeneration(hostGenRef.current, hostGen)) setBusy(false);
       }
     },
-    [apiKey, baseUrl, clearApiKey, dualAuth, model, pinnedBaseUrl, protocol, provider, runSave, status, syncFormForProvider, toast],
+    [apiKey, applyRefreshedSnapshot, baseUrl, clearApiKey, dualAuth, model, pinnedBaseUrl, protocol, provider, runSave, status, syncFormForProvider, toast],
   );
 
   const handleClaudePolicyChange = useCallback(
