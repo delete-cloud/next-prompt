@@ -18,7 +18,7 @@ var helpGroups = []struct{ title, names string }{
 	{"Setup & Integrations", "setup install uninstall status doctor"},
 	{"Daily Controls", "on off native last paste notify"},
 	{"Models & History", "model models judge probe history seed"},
-	{"Evaluation & Maintenance", "report replay ignore prune version"},
+	{"Evaluation & Maintenance", "report replay ignore prune version update"},
 	{"Host Adapters & Internal", "hook worker turn-start turn accepted acp-shim np-acp claude-shim"},
 }
 
@@ -84,9 +84,9 @@ func TestCommandHelpAllForms(t *testing.T) {
 func TestCommandFlagSets(t *testing.T) {
 	allowed := map[string]string{
 		"setup":   "api-key api-key-env api-key-stdin base-url clear-api-key dual-auth force install model no-probe protocol provider",
-		"install": "only", "uninstall": "only", "status": "json", "doctor": "days probe",
+		"install": "only refresh", "uninstall": "only", "status": "json", "doctor": "days probe",
 		"last": "json max-age source terminal", "paste": "clipboard-only max-age source terminal", "models": "all json provider", "probe": "runs", "seed": "days",
-		"report": "all days judge show", "replay": "days judge limit models run scope show since", "ignore": "reason", "prune": "days dry-run",
+		"report": "all days judge show", "replay": "days judge limit models run scope show since", "ignore": "reason", "prune": "days dry-run", "version": "check", "update": "check",
 		"hook": "event marker source", "accepted": "source via", "acp-shim": "always real runner source", "np-acp": "source",
 	}
 	for _, group := range groups {
@@ -100,7 +100,7 @@ func TestCommandFlagSets(t *testing.T) {
 			}
 		}
 	}
-	for _, args := range [][]string{{"help", "unknown"}, {"unknown"}, {"help", "setup", "extra"}, {"last", "--days", "3"}, {"last", "--clipboard-only"}, {"paste", "--json"}, {"model", "--provider", "custom"}, {"version", "--all"}, {"status", "--probe"}, {"report", "--limit", "1"}, {"setup", "--bogus"}, {"replay", "--show=15"}} {
+	for _, args := range [][]string{{"help", "unknown"}, {"unknown"}, {"help", "setup", "extra"}, {"last", "--days", "3"}, {"last", "--clipboard-only"}, {"paste", "--json"}, {"model", "--provider", "custom"}, {"version", "--all"}, {"update", "--all"}, {"uninstall", "--refresh"}, {"status", "--probe"}, {"report", "--limit", "1"}, {"setup", "--bogus"}, {"replay", "--show=15"}} {
 		if code, out := runRuntimeCLI(t, args...); code != 2 || out == "" {
 			t.Errorf("%q = %d, %q", args, code, out)
 		}

@@ -292,3 +292,266 @@ func TerminateChildForce(p *os.Process) error { return p.Kill() }
 func BrokenPipeExitCode(error) (int, bool) { return 0, false }
 
 func SignalExitStatus(*exec.ExitError, func()) (int, bool) { return 0, false }
+
+func finalPathByHandle(h windows.Handle) (string, error) {
+	buf := make([]uint16, 512)
+	for {
+		n, err := windows.GetFinalPathNameByHandle(h, &buf[0], uint32(len(buf)), 0)
+		if err != nil {
+			return "", err
+		}
+		if int(n) < len(buf) {
+			return windows.UTF16ToString(buf[:n]), nil
+		}
+		buf = make([]uint16, n+1)
+	}
+}
+
+// pinWindowsNonReparseDirChain opens root and every intermediate directory handle with
+// FILE_LIST_DIRECTORY (participating in Windows share-mode enforcement) and without
+// FILE_SHARE_DELETE, keeping every handle open until the caller invokes closeAll. While held
+// open, the Windows kernel prevents any process from renaming, deleting, or replacing those
+// directories with a junction or symlink, and each step's canonical final path is verified to
+// be the exact child of the previous pinned directory.
+func pinWindowsNonReparseDirChain(root string, dirs []string) (parentPath string, parentFinal string, closeAll func(), exists bool, err error) {
+	var handles []windows.Handle
+	cleanup := func() {
+		for i := len(handles) - 1; i >= 0; i-- {
+			_ = windows.CloseHandle(handles[i])
+		}
+	}
+	openDir := func(p string) (windows.Handle, bool, error) {
+		ptr, err := windows.UTF16PtrFromString(windowsLongPath(p))
+		if err != nil {
+			return 0, false, err
+		}
+		h, err := windows.CreateFile(
+			ptr,
+			windows.FILE_LIST_DIRECTORY|windows.FILE_READ_ATTRIBUTES,
+			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
+			nil,
+			windows.OPEN_EXISTING,
+			windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT,
+			0,
+		)
+		if err != nil {
+			if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+				return 0, false, nil
+			}
+			return 0, false, err
+		}
+		var info windows.ByHandleFileInformation
+		if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+			_ = windows.CloseHandle(h)
+			return 0, false, err
+		}
+		if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 ||
+			info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+			_ = windows.CloseHandle(h)
+			return 0, false, fmt.Errorf("%s is not a regular directory", p)
+		}
+		return h, true, nil
+	}
+
+	cur := filepath.Clean(root)
+	h, ok, err := openDir(cur)
+	if err != nil || !ok {
+		return "", "", func() {}, ok, err
+	}
+	handles = append(handles, h)
+	prevFinal, err := finalPathByHandle(h)
+	if err != nil {
+		cleanup()
+		return "", "", func() {}, false, err
+	}
+	for _, seg := range dirs {
+		cur = filepath.Join(cur, seg)
+		dh, ok, err := openDir(cur)
+		if err != nil || !ok {
+			cleanup()
+			return "", "", func() {}, ok, err
+		}
+		handles = append(handles, dh)
+		df, err := finalPathByHandle(dh)
+		if err != nil {
+			cleanup()
+			return "", "", func() {}, false, err
+		}
+		wantFinal := strings.TrimRight(prevFinal, `\`) + `\` + seg
+		if !strings.EqualFold(df, wantFinal) {
+			cleanup()
+			return "", "", func() {}, false, fmt.Errorf("%s escaped pinned parent %s", cur, prevFinal)
+		}
+		prevFinal = df
+	}
+	return cur, prevFinal, cleanup, true, nil
+}
+
+func readAllWindowsHandle(h windows.Handle) ([]byte, error) {
+	var out []byte
+	buf := make([]byte, 32*1024)
+	for {
+		var done uint32
+		err := windows.ReadFile(h, buf, &done, nil)
+		if done > 0 {
+			out = append(out, buf[:done]...)
+		}
+		if err != nil {
+			if errors.Is(err, windows.ERROR_HANDLE_EOF) {
+				return out, nil
+			}
+			return nil, err
+		}
+		if done == 0 {
+			return out, nil
+		}
+	}
+}
+
+// RemoveVerifiedRegularFile pins root and every intermediate directory handle (blocking
+// concurrent rename/delete/junction swaps), opens rel with FILE_FLAG_OPEN_REPARSE_POINT and
+// without write/delete sharing, verifies the handle resolves to the exact pinned parent+leaf,
+// verifies match(content) from the opened handle, and marks that exact handle for deletion via
+// FileDispositionInfo.
+func RemoveVerifiedRegularFile(root, rel string, match func([]byte) bool) (removed bool, preserved bool, err error) {
+	parts, err := splitSafeRelativePath(rel)
+	if err != nil {
+		return false, false, err
+	}
+	parentDir, parentFinal, closeDirs, exists, err := pinWindowsNonReparseDirChain(root, parts[:len(parts)-1])
+	if err != nil || !exists {
+		return false, false, err
+	}
+	defer closeDirs()
+
+	leaf := parts[len(parts)-1]
+	target := filepath.Join(parentDir, leaf)
+	ptr, err := windows.UTF16PtrFromString(windowsLongPath(target))
+	if err != nil {
+		return false, false, err
+	}
+	h, err := windows.CreateFile(
+		ptr,
+		windows.GENERIC_READ|windows.DELETE,
+		windows.FILE_SHARE_READ,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT,
+		0,
+	)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+			return false, false, nil
+		}
+		return false, false, err
+	}
+	defer windows.CloseHandle(h)
+
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		return false, false, err
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 ||
+		info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return false, true, nil
+	}
+	leafFinal, err := finalPathByHandle(h)
+	if err != nil {
+		return false, false, err
+	}
+	wantFinal := strings.TrimRight(parentFinal, `\`) + `\` + leaf
+	if !strings.EqualFold(leafFinal, wantFinal) {
+		return false, false, fmt.Errorf("%s escaped pinned parent directory %s", rel, parentFinal)
+	}
+	data, err := readAllWindowsHandle(h)
+	if err != nil {
+		return false, false, err
+	}
+	if !match(data) {
+		return false, true, nil
+	}
+	var disp struct{ DeleteFile byte }
+	disp.DeleteFile = 1
+	if err := windows.SetFileInformationByHandle(
+		h,
+		windows.FileDispositionInfo,
+		(*byte)(unsafe.Pointer(&disp)),
+		uint32(unsafe.Sizeof(disp)),
+	); err != nil {
+		return false, false, err
+	}
+	return true, false, nil
+}
+
+// RemoveEmptyDirWithin removes an empty subdirectory relDir confined strictly inside root
+// while pinning every ancestor directory handle against reparse/junction swaps. Non-empty,
+// busy/in-use, or absent directories are ignored cleanly.
+func RemoveEmptyDirWithin(root, relDir string) error {
+	parts, err := splitSafeRelativePath(relDir)
+	if err != nil {
+		return err
+	}
+	parentDir, parentFinal, closeDirs, exists, err := pinWindowsNonReparseDirChain(root, parts[:len(parts)-1])
+	if err != nil || !exists {
+		return err
+	}
+	defer closeDirs()
+
+	leaf := parts[len(parts)-1]
+	target := filepath.Join(parentDir, leaf)
+	ptr, err := windows.UTF16PtrFromString(windowsLongPath(target))
+	if err != nil {
+		return err
+	}
+	h, err := windows.CreateFile(
+		ptr,
+		windows.DELETE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT,
+		0,
+	)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) ||
+			errors.Is(err, windows.ERROR_PATH_NOT_FOUND) ||
+			isWindowsTransientShareErr(err) {
+			return nil
+		}
+		return err
+	}
+	defer windows.CloseHandle(h)
+
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		return err
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 ||
+		info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return nil
+	}
+	dirFinal, err := finalPathByHandle(h)
+	if err != nil {
+		return err
+	}
+	wantFinal := strings.TrimRight(parentFinal, `\`) + `\` + leaf
+	if !strings.EqualFold(dirFinal, wantFinal) {
+		return fmt.Errorf("%s escaped pinned parent directory %s", relDir, parentFinal)
+	}
+	var disp struct{ DeleteFile byte }
+	disp.DeleteFile = 1
+	err = windows.SetFileInformationByHandle(
+		h,
+		windows.FileDispositionInfo,
+		(*byte)(unsafe.Pointer(&disp)),
+		uint32(unsafe.Sizeof(disp)),
+	)
+	if err == nil ||
+		errors.Is(err, windows.ERROR_DIR_NOT_EMPTY) ||
+		errors.Is(err, windows.ERROR_FILE_NOT_FOUND) ||
+		errors.Is(err, windows.ERROR_PATH_NOT_FOUND) ||
+		isWindowsTransientShareErr(err) {
+		return nil
+	}
+	return err
+}

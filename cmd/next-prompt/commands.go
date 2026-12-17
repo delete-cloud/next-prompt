@@ -60,6 +60,11 @@ func setupCommand(flags *flag.FlagSet) invocation {
 
 func installCommand(f *flag.FlagSet) invocation {
 	only := f.String("only", "", "comma-separated install targets (claude,codex,devin,agy,lody,paseo,herdr,t3,runtime)")
+	isUninstall := f.Name() == "uninstall"
+	var refresh *bool
+	if !isUninstall {
+		refresh = f.Bool("refresh", false, "refresh only already-installed managed integrations without enabling new hosts")
+	}
 	return invocation{
 		validate: func([]string) error {
 			if setFlag(f, "only") && len(store.CommaList(*only)) == 0 {
@@ -68,7 +73,10 @@ func installCommand(f *flag.FlagSet) invocation {
 			return nil
 		},
 		run: func(a store.App, _ []string) (int, error) {
-			return 0, install.Install(a, *only, f.Name() == "uninstall")
+			if refresh != nil && *refresh {
+				return 0, install.Refresh(a, *only)
+			}
+			return 0, install.Install(a, *only, isUninstall)
 		},
 	}
 }
@@ -222,8 +230,27 @@ func pruneCommand(f *flag.FlagSet) invocation {
 	return invocation{validate: checkDays(days), run: func(a store.App, _ []string) (int, error) { return 0, a.Prune(*days, *dry) }}
 }
 
-func versionCommand(*flag.FlagSet) invocation {
-	return invocation{run: func(store.App, []string) (int, error) { fmt.Println("next-prompt", resolveVersion()); return 0, nil }}
+func versionCommand(f *flag.FlagSet) invocation {
+	check := f.Bool("check", false, "check GitHub Releases for a newer version (read-only)")
+	return invocation{run: func(store.App, []string) (int, error) {
+		fmt.Println("next-prompt", resolveVersion())
+		if *check {
+			if err := runUpdateCheck(os.Stdout, false); err != nil {
+				return 1, err
+			}
+		}
+		return 0, nil
+	}}
+}
+
+func updateCommand(f *flag.FlagSet) invocation {
+	f.Bool("check", false, "check GitHub Releases for a newer version without modifying files (default)")
+	return invocation{run: func(store.App, []string) (int, error) {
+		if err := runUpdateCheck(os.Stdout, true); err != nil {
+			return 1, err
+		}
+		return 0, nil
+	}}
 }
 
 func hookCommand(f *flag.FlagSet) invocation {

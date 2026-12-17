@@ -100,11 +100,31 @@ func doctor(a store.App, days float64, runProbe bool) (int, error) {
 		}
 	}
 
+	rtInfo, rtErr := install.InspectRuntime(a)
+	if rtErr != nil {
+		warnings = append(warnings, fmt.Sprintf("runtime assets inspection failed: %v", rtErr))
+	} else {
+		switch rtInfo.Status {
+		case install.RuntimeOutdated:
+			warnings = append(warnings, fmt.Sprintf("runtime assets are outdated (%s); run 'next-prompt install --refresh' and reload Paseo / restart T3", rtInfo.Path))
+		case install.RuntimeExeMismatch:
+			warnings = append(warnings, fmt.Sprintf("runtime launchers point to a different executable path (%s); run 'next-prompt install --refresh'", rtInfo.Path))
+		case install.RuntimeModified:
+			warnings = append(warnings, fmt.Sprintf("runtime assets have local modifications (%s); move or remove modified files before running 'next-prompt install --refresh'", rtInfo.Path))
+		case install.RuntimeIncomplete:
+			warnings = append(warnings, fmt.Sprintf("runtime assets are incomplete (%s); run 'next-prompt install --refresh' to repair", rtInfo.Path))
+		case install.RuntimeUnmanaged:
+			warnings = append(warnings, fmt.Sprintf("runtime directory is unmanaged (%s); move or remove it if you want next-prompt to manage it", rtInfo.Path))
+		}
+	}
+
 	herdr, herdrErr := install.InspectHerdrMod(a)
 	if herdrErr != nil {
 		hardErrors = append(hardErrors, fmt.Sprintf("herdr mod invalid: %v", herdrErr))
 	} else {
 		switch herdr.Status {
+		case install.HerdrModOutdated:
+			warnings = append(warnings, fmt.Sprintf("herdr mod is outdated (%s); run 'next-prompt install --refresh' and restart Herdr", herdr.Path))
 		case install.HerdrModModified:
 			warnings = append(warnings, fmt.Sprintf("herdr mod has local modifications (%s); move or remove modified files before running 'next-prompt install --only herdr'", herdr.Path))
 		case install.HerdrModIncomplete:

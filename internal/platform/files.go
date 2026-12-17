@@ -2,8 +2,12 @@ package platform
 
 import (
 	"bytes"
+	"fmt"
 	"os"
+	"path"
 	"path/filepath"
+	"runtime"
+	"strings"
 )
 
 func ResolvedExecutablePath() (string, error) {
@@ -73,4 +77,25 @@ func AcquireLock(path string) (*os.File, error) {
 		return nil, err
 	}
 	return f, nil
+}
+
+// splitSafeRelativePath validates a slash-separated relative path confined strictly below a root directory.
+func splitSafeRelativePath(rel string) ([]string, error) {
+	if rel == "" {
+		return nil, fmt.Errorf("empty relative path")
+	}
+	if runtime.GOOS == "windows" && strings.ContainsRune(rel, '\\') {
+		return nil, fmt.Errorf("invalid relative path %q", rel)
+	}
+	clean := path.Clean(rel)
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "/") || strings.HasPrefix(clean, "../") || !filepath.IsLocal(filepath.FromSlash(clean)) {
+		return nil, fmt.Errorf("invalid relative path %q", rel)
+	}
+	parts := strings.Split(clean, "/")
+	for _, seg := range parts {
+		if seg == "" || seg == "." || seg == ".." || strings.ContainsRune(seg, '\\') {
+			return nil, fmt.Errorf("invalid relative path %q", rel)
+		}
+	}
+	return parts, nil
 }

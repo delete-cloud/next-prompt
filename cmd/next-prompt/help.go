@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/delete-cloud/next-prompt/internal/install"
 	"github.com/delete-cloud/next-prompt/internal/store"
 )
 
@@ -24,7 +25,7 @@ type commandGroup struct {
 var groups = []commandGroup{
 	{"Setup & Integrations", []command{
 		{"setup", "[options]", "Configure a provider, credentials and prediction model.", "setup --provider openai --api-key-stdin --model gpt-4o-mini", setupCommand},
-		{"install", "[--only <targets>]", "Install hooks, launchers, plugins and mods.", "install --only codex,paseo,herdr", installCommand},
+		{"install", "[--only <targets>] [--refresh]", "Install hooks, launchers, plugins and mods (or refresh installed ones).", "install --refresh", installCommand},
 		{"uninstall", "[--only <targets>]", "Remove managed integrations and restore wrapped agents.", "uninstall --only codex,herdr", installCommand},
 		{"status", "[--json]", "Show active settings, integrations and recent activity.", "status --json", statusCommand},
 		{"doctor", "[options]", "Check configuration, integrations and delivery.", "doctor --days 14 --probe", doctorCommand},
@@ -50,7 +51,8 @@ var groups = []commandGroup{
 		{"replay", "(--models <a,b> | --run <name>) [options]", "Compare models on past turns or inspect a saved run.", "replay --models openai:gpt-4o-mini,openai:gpt-4o --limit 10", replayCommand},
 		{"ignore", "[options] <session-id>...", "Exclude sessions from style samples and evaluation.", "ignore --reason demo 3f4b2a", ignoreCommand},
 		{"prune", "[options]", "Compact old events while preserving ignore records.", "prune --days 90 --dry-run", pruneCommand},
-		{"version", "", "Print the binary version.", "version", versionCommand},
+		{"version", "[--check]", "Print the binary version (optionally check for updates).", "version --check", versionCommand},
+		{"update", "[--check]", "Check for a newer release and show upgrade steps for this installation.", "update --check", updateCommand},
 	}},
 	{"Host Adapters & Internal", []command{
 		{"hook", "--source <name> [options]", "Read a host hook event from stdin.", "hook --source codex < event.json", hookCommand},
@@ -167,8 +169,9 @@ func (c command) execute(args []string, help bool) int {
 		fmt.Fprintf(os.Stderr, "next-prompt %s: error: %s\n", c.name, err)
 		return 2
 	}
+	install.BuildVersion = resolveVersion()
 	var a store.App
-	if c.name != "version" {
+	if c.name != "version" && c.name != "update" {
 		a, err = store.NewApp()
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)

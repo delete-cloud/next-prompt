@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func Flock(f *os.File, mode int) error {
@@ -137,4 +139,133 @@ func exitWithACPSignal(sig syscall.Signal) int {
 		fmt.Fprintln(os.Stderr, "np-acp:", err)
 		return 128 + int(sig)
 	}
+}
+
+func openNoFollowDirChain(root string, dirs []string) (int, bool, error) {
+	fd, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return -1, false, nil
+		}
+		return -1, false, err
+	}
+	for _, seg := range dirs {
+		next, err := unix.Openat(fd, seg, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		_ = unix.Close(fd)
+		if err != nil {
+			if errors.Is(err, unix.ENOENT) {
+				return -1, false, nil
+			}
+			return -1, false, err
+		}
+		fd = next
+	}
+	return fd, true, nil
+}
+
+func readAllFD(fd int) ([]byte, error) {
+	var out []byte
+	buf := make([]byte, 32*1024)
+	for {
+		n, err := unix.Read(fd, buf)
+		if n > 0 {
+			out = append(out, buf[:n]...)
+		}
+		if err != nil {
+			if errors.Is(err, unix.EINTR) {
+				continue
+			}
+			return nil, err
+		}
+		if n == 0 {
+			return out, nil
+		}
+	}
+}
+
+// RemoveVerifiedRegularFile opens rel strictly inside root without following symlinks on any
+// intermediate segment or leaf, reads from the opened descriptor, verifies match(content),
+// re-checks directory-entry identity (Dev, Ino, Size, Mtime, Ctime) under the pinned parent
+// directory descriptor while holding the file descriptor open, and unlinks via unlinkat.
+// Cooperating next-prompt writers are serialized by the caller's installer lock; descriptor-pinned
+// openat/unlinkat eliminates symlink directory-escape races, while POSIX itself offers no atomic
+// conditional-unlink syscall against uncoordinated same-directory external replacement.
+// Returns (true, false, nil) if removed, (false, true, nil) if preserved (modified or non-regular),
+// (false, false, nil) if already absent, or an error on I/O, symlink-ancestor, or concurrent swap.
+func RemoveVerifiedRegularFile(root, rel string, match func([]byte) bool) (removed bool, preserved bool, err error) {
+	parts, err := splitSafeRelativePath(rel)
+	if err != nil {
+		return false, false, err
+	}
+	parentFD, exists, err := openNoFollowDirChain(root, parts[:len(parts)-1])
+	if err != nil || !exists {
+		return false, false, err
+	}
+	defer unix.Close(parentFD)
+
+	leaf := parts[len(parts)-1]
+	leafFD, err := unix.Openat(parentFD, leaf, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return false, false, nil
+		}
+		if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.EISDIR) {
+			return false, true, nil
+		}
+		return false, false, err
+	}
+	defer unix.Close(leafFD)
+
+	var fSt unix.Stat_t
+	if err := unix.Fstat(leafFD, &fSt); err != nil {
+		return false, false, err
+	}
+	if (fSt.Mode & unix.S_IFMT) != unix.S_IFREG {
+		return false, true, nil
+	}
+	data, err := readAllFD(leafFD)
+	if err != nil {
+		return false, false, err
+	}
+	if !match(data) {
+		return false, true, nil
+	}
+	var atSt unix.Stat_t
+	if err := unix.Fstatat(parentFD, leaf, &atSt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return false, false, nil
+		}
+		return false, false, err
+	}
+	if atSt.Dev != fSt.Dev || atSt.Ino != fSt.Ino || atSt.Size != fSt.Size || atSt.Mtim != fSt.Mtim || atSt.Ctim != fSt.Ctim {
+		return false, false, fmt.Errorf("%s changed concurrently during prune", rel)
+	}
+	if err := unix.Unlinkat(parentFD, leaf, 0); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return false, false, nil
+		}
+		return false, false, err
+	}
+	return true, false, nil
+}
+
+// RemoveEmptyDirWithin removes an empty subdirectory relDir confined strictly inside root
+// without following symlinks. Non-empty or already-absent directories are ignored cleanly.
+func RemoveEmptyDirWithin(root, relDir string) error {
+	parts, err := splitSafeRelativePath(relDir)
+	if err != nil {
+		return err
+	}
+	parentFD, exists, err := openNoFollowDirChain(root, parts[:len(parts)-1])
+	if err != nil || !exists {
+		return err
+	}
+	defer unix.Close(parentFD)
+
+	leaf := parts[len(parts)-1]
+	err = unix.Unlinkat(parentFD, leaf, unix.AT_REMOVEDIR)
+	if err == nil || errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTEMPTY) || errors.Is(err, unix.EEXIST) {
+		return nil
+	}
+	return err
 }
