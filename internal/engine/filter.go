@@ -310,3 +310,46 @@ func FilterReason(t, assistant string) string {
 		return ""
 	}
 }
+
+// copyToken matches identifiers that tie a message to one piece of work: repos, branches, hosts, tools.
+var copyToken = regexp.MustCompile(`[A-Za-z][A-Za-z0-9._/#-]{2,}`)
+
+// genericCopyWords recur across unrelated sessions, so naming one does not make a copied sample stale.
+var genericCopyWords = map[string]bool{
+	"api": true, "app": true, "branch": true, "bug": true, "build": true, "check": true, "cli": true,
+	"commit": true, "continue": true, "deploy": true, "diff": true, "done": true, "fix": true, "fork": true, "git": true,
+	"install": true, "issue": true, "log": true, "logs": true, "main": true, "master": true, "merge": true,
+	"next": true, "okay": true, "plan": true, "please": true, "pull": true, "push": true, "rebase": true,
+	"release": true, "rerun": true, "retry": true, "review": true, "run": true, "sync": true, "tag": true,
+	"test": true, "tests": true, "thanks": true, "todo": true, "update": true, "yes": true,
+}
+
+func normalizeCopy(s string) string {
+	return strings.ToLower(strings.Join(strings.Fields(s), " "))
+}
+
+// isStyleSampleCopy reports whether a prediction repeats one of the style samples shown to the model
+// (the user's past messages from other sessions) while naming something the current conversation
+// never mentions, as when a MyGo branch request is suggested at the end of an unrelated game session.
+// Generic go-aheads such as "继续" or "push 并开 PR" stay allowed: they carry no foreign identifier.
+func isStyleSampleCopy(t string, samples []string, grounding string) bool {
+	norm := normalizeCopy(t)
+	if norm == "" || !slices.ContainsFunc(samples, func(s string) bool { return normalizeCopy(s) == norm }) {
+		return false
+	}
+	ground := strings.ToLower(grounding)
+	for _, loc := range copyToken.FindAllStringIndex(t, -1) {
+		// Slash commands such as /swarm are the user's own tooling, used across every session.
+		if loc[0] > 0 && t[loc[0]-1] == '/' && (loc[0] == 1 || t[loc[0]-2] == ' ') && !strings.Contains(t[loc[0]:loc[1]], "/") {
+			continue
+		}
+		w := strings.ToLower(strings.TrimRight(t[loc[0]:loc[1]], "./#-_"))
+		if utf8.RuneCountInString(w) < 3 || genericCopyWords[w] {
+			continue
+		}
+		if !strings.Contains(ground, w) {
+			return true
+		}
+	}
+	return false
+}

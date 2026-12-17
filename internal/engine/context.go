@@ -559,6 +559,25 @@ type contextParts struct {
 	Dynamic      string
 	PrefixAnchor string
 	StyleDay     float64
+	// StyleSamples are the past messages rendered in the <style_samples> block, kept so a
+	// prediction that merely copies one of them can be recognized.
+	StyleSamples []string
+}
+
+// groundingText is everything the model saw about the current conversation, without the
+// cross-session style samples.
+func (c contextParts) groundingText(assistant string) string {
+	var b strings.Builder
+	for _, block := range c.CacheBlocks {
+		if !strings.HasPrefix(block, "<style_samples") {
+			b.WriteString(block)
+			b.WriteByte('\n')
+		}
+	}
+	b.WriteString(c.Dynamic)
+	b.WriteByte('\n')
+	b.WriteString(assistant)
+	return b.String()
 }
 
 func (c contextParts) Combined() string {
@@ -823,7 +842,8 @@ func buildContextPartsEntries(stop store.Record, prior, transcript []string, eve
 	}
 
 	var cacheBlocks []string
-	if samples := stableStyleSamplesAtEntries(events, seed, ignored, styleDay, stopTS, strictSeedCutoff); len(samples) > 0 {
+	samples := stableStyleSamplesAtEntries(events, seed, ignored, styleDay, stopTS, strictSeedCutoff)
+	if len(samples) > 0 {
 		cacheBlocks = append(cacheBlocks, "<style_samples note=\"this user's own past short messages, unrelated sessions\">\n"+
 			strings.Join(samples, "\n")+"\n</style_samples>")
 	}
@@ -841,5 +861,6 @@ func buildContextPartsEntries(stop store.Record, prior, transcript []string, eve
 		Dynamic:      strings.Join(dynamicParts, "\n\n"),
 		PrefixAnchor: anchor,
 		StyleDay:     styleDay,
+		StyleSamples: samples,
 	}
 }
