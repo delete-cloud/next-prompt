@@ -74,12 +74,11 @@ go build -o ~/.local/bin/next-prompt ./cmd/next-prompt
 ### 2. Configure a provider
 
 ```sh
-next-prompt setup
+next-prompt setup      # Interactive CLI setup
+next-prompt ui         # Or configure in your local browser (macOS, Linux, Windows)
 ```
 
-Choose a fast model. Setup detects a local Magpie proxy, hides key input, lists available models and tests a prediction before saving.
-
-Prefer a form? `next-prompt ui` opens the same settings in your browser on macOS, Linux and Windows. It listens on `127.0.0.1` only, accepts requests only from the one-time URL it prints, and never sends saved keys back to the page. It exits shortly after you close the tab. On a remote host, run `next-prompt ui --port 7777 --no-open` and forward it with `ssh -L 7777:127.0.0.1:7777 <host>`.
+Both flows detect a local Magpie proxy, list available models and test a prediction before saving. `next-prompt ui` binds `127.0.0.1` only, requires its one-time URL token, never returns saved keys to the page and exits shortly after you close the tab. On a remote host, run `next-prompt ui --port 7777 --no-open` and forward it with `ssh -L 7777:127.0.0.1:7777 <host>`.
 
 <details><summary>Scripted setup, direct providers and compatible gateways</summary>
 
