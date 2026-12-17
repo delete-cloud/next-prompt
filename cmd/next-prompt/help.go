@@ -25,6 +25,7 @@ type commandGroup struct {
 var groups = []commandGroup{
 	{"Setup & Integrations", []command{
 		{"setup", "[options]", "Configure a provider, credentials and prediction model.", "setup --provider openai --api-key-stdin --model gpt-4o-mini", setupCommand},
+		{"ui", "[--port <n>] [--no-open]", "Open a local browser UI for providers, API keys and models.", "ui --port 7777 --no-open", uiCommand},
 		{"install", "[--only <targets>] [--refresh]", "Install hooks, launchers, plugins and mods (or refresh installed ones).", "install --refresh", installCommand},
 		{"uninstall", "[--only <targets>]", "Remove managed integrations and restore wrapped agents.", "uninstall --only codex,herdr", installCommand},
 		{"status", "[--json]", "Show active settings, integrations and recent activity.", "status --json", statusCommand},

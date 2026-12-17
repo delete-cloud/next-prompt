@@ -79,6 +79,8 @@ next-prompt setup
 
 Choose a fast model. Setup detects a local Magpie proxy, hides key input, lists available models and tests a prediction before saving.
 
+Prefer a form? `next-prompt ui` opens the same settings in your browser on macOS, Linux and Windows. It listens on `127.0.0.1` only, accepts requests only from the one-time URL it prints, and never sends saved keys back to the page. It exits shortly after you close the tab. On a remote host, run `next-prompt ui --port 7777 --no-open` and forward it with `ssh -L 7777:127.0.0.1:7777 <host>`.
+
 <details><summary>Scripted setup, direct providers and compatible gateways</summary>
 
 Use `--api-key-stdin` or `--api-key-env` to keep secrets out of shell history and process arguments. In a Unix terminal, redirect stdin with `</dev/null` to skip interactive prompts unless using `--api-key-stdin`. Pick one example and substitute a model your provider offers.
@@ -139,6 +141,7 @@ After the policy check, the model sees your recent conversation and writing samp
 | Command | What it does |
 | :--- | :--- |
 | `next-prompt setup` | Configure and test a provider. |
+| `next-prompt ui` | Configure providers, keys and models in a local browser page. |
 | `next-prompt install` | Install or refresh integrations. |
 | `next-prompt status` | Check hosts, models and cache hits. |
 | `next-prompt doctor` | Diagnose configuration and delivery issues. |

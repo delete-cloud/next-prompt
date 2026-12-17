@@ -108,6 +108,13 @@ else
     echo 'FAIL [herdr-mod] node is required to run test_herdr_mod.mjs' >&2
     status=1
 fi
+printf '%s\n' '== test_webui_logic.mjs =='
+if command -v node >/dev/null; then
+    node "$here/test_webui_logic.mjs" "$repo" || status=1
+else
+    echo 'FAIL [webui] node is required to run test_webui_logic.mjs' >&2
+    status=1
+fi
 reset_fake
 printf '%s\n' '== test_claude_shim.py =='
 "$PYTHON" -I "$here/claude/test_claude_shim.py" "$tmp/claude" "$tmp/fake" || status=1
