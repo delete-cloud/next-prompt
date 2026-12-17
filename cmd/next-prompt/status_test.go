@@ -338,8 +338,52 @@ func TestStatusJSONReadOnlyAndNoSecretLeak(t *testing.T) {
 		if len(payload.Providers) != len(setupProviderOrder) {
 			t.Fatalf("providers count = %d, want %d", len(payload.Providers), len(setupProviderOrder))
 		}
+		for _, p := range payload.Providers {
+			if p.SavedBaseURL != "" {
+				t.Fatalf("fresh provider %s saved_base_url = %q, want empty string (not <invalid-url>)", p.ID, p.SavedBaseURL)
+			}
+			if strings.Contains(p.DefaultBaseURL, "<invalid-url>") || strings.Contains(p.EffectiveBaseURL, "<invalid-url>") {
+				t.Fatalf("fresh provider %s has <invalid-url> sentinel: %+v", p.ID, p)
+			}
+		}
 		if payload.NativeClaude != "override" || payload.NativeClaudeBy != "default" {
 			t.Fatalf("unexpected native claude defaults: %q (%q)", payload.NativeClaude, payload.NativeClaudeBy)
+		}
+	})
+
+	t.Run("env base_url plus env api_key matches llm.Resolve precedence and surfaces models_env", func(t *testing.T) {
+		a := store.App{Home: t.TempDir(), Data: t.TempDir()}
+		t.Setenv("HOME", a.Home)
+		t.Setenv("NEXT_PROMPT_HOME", a.Data)
+		t.Setenv("OPENAI_BASE_URL", "https://proxy.example.test")
+		t.Setenv("OPENAI_API_KEY", "sk-env-proxy-secret")
+		t.Setenv("NEXT_PROMPT_MODEL", "openai:gpt-4o-mini")
+
+		out, err := testutil.CaptureStdout(t, func() error {
+			if code := run([]string{"status", "--json"}); code != 0 {
+				return fmt.Errorf("exit %d", code)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(out, "sk-env-proxy-secret") {
+			t.Fatalf("status --json leaked env secret:\n%s", out)
+		}
+		var payload statusPayloadJSON
+		if err := json.Unmarshal([]byte(out), &payload); err != nil {
+			t.Fatalf("invalid status --json: %v\n%s", err, out)
+		}
+		if payload.ModelsEnv != "NEXT_PROMPT_MODEL" || !payload.Configured {
+			t.Fatalf("expected models_env=NEXT_PROMPT_MODEL and configured=true: %+v", payload)
+		}
+		for _, p := range payload.Providers {
+			if p.ID == "openai" {
+				if p.KeySource != "env:OPENAI_API_KEY" || p.EffectiveBaseURL != "https://proxy.example.test" || p.SavedBaseURL != "" {
+					t.Fatalf("unexpected openai provider with env override: %+v", p)
+				}
+			}
 		}
 	})
 

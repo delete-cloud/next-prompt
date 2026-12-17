@@ -205,6 +205,7 @@ if (WIN) {
 process.env.NP_STUB_DIR = dir;
 const turnTsUrl = pathToFileURL(join(repo, "paseo-plugin/server/turn.ts")).href;
 const settingsServerTsUrl = pathToFileURL(join(repo, "paseo-plugin/server/settings.ts")).href;
+const settingsLogicTsUrl = pathToFileURL(join(repo, "paseo-plugin/client/settings_logic.ts")).href;
 const serverTsUrl = pathToFileURL(join(repo, "paseo-plugin/index.server.ts")).href;
 const clientTsxUrl = pathToFileURL(join(repo, "paseo-plugin/index.client.tsx")).href;
 const suggestionsVirtualUrl =
@@ -216,14 +217,30 @@ const suggestionsVirtualUrl =
 const settingsSharedVirtualUrl =
 	"data:text/javascript," +
 	encodeURIComponent(
-		'export const settingsGet = { name: "next-prompt.settings.get" };\n' +
+		'export const PROVIDER_PRESETS = [\n' +
+			'  { id: "deepseek", label: "DeepSeek", suggestedModel: "deepseek-chat", needsApiKey: true },\n' +
+			'  { id: "magpie", label: "Magpie (local gateway)", suggestedModel: "deepseek/deepseek-flash:nothink", needsApiKey: false },\n' +
+			'  { id: "openai", label: "OpenAI", suggestedModel: "gpt-4o-mini", needsApiKey: true },\n' +
+			'  { id: "anthropic", label: "Anthropic", suggestedModel: "claude-haiku-4-5", needsApiKey: true },\n' +
+			'  { id: "custom", label: "Custom endpoint", suggestedModel: "gpt-4o-mini", needsApiKey: false },\n' +
+			'];\n' +
+			'export const settingsGet = { name: "next-prompt.settings.get" };\n' +
 			'export const settingsToggle = { name: "next-prompt.settings.toggle" };\n' +
 			'export const settingsSave = { name: "next-prompt.settings.save" };\n' +
 			'export const settingsProbe = { name: "next-prompt.settings.probe" };\n' +
 			'export const settingsNativeClaude = { name: "next-prompt.settings.nativeClaude" };\n' +
 			'export const settingsListModels = { name: "next-prompt.settings.listModels" };\n' +
-			'export const CoreStatusSchema = { safeParse(v) { return v && typeof v === "object" && typeof v.version === "string" && Array.isArray(v.models) && Array.isArray(v.providers) ? { success: true, data: v } : { success: false }; } };\n' +
-			'export const ModelChoiceSchema = { safeParse(v) { return v && typeof v === "object" && typeof v.id === "string" && typeof v.display_id === "string" ? { success: true, data: v } : { success: false }; } };\n',
+			'const isStr = (v) => typeof v === "string";\n' +
+			'const isBool = (v) => typeof v === "boolean";\n' +
+			'export const CoreStatusSchema = { safeParse(v) {\n' +
+			'  if (!v || typeof v !== "object") return { success: false };\n' +
+			'  if (!isStr(v.version) || !isStr(v.data_dir) || !isBool(v.enabled) || !isBool(v.paused) || !isBool(v.pause_via_file) || !isStr(v.pause_env) || !isBool(v.configured) || !isStr(v.config_error) || !isStr(v.active_provider) || !isStr(v.native_claude) || !isStr(v.native_claude_origin)) return { success: false };\n' +
+			'  if (v.models_env !== undefined && !isStr(v.models_env)) return { success: false };\n' +
+			'  if (!Array.isArray(v.models) || !v.models.every(isStr)) return { success: false };\n' +
+			'  if (!Array.isArray(v.providers) || !v.providers.every((p) => p && isStr(p.id) && isStr(p.protocol) && isStr(p.default_protocol) && isStr(p.saved_protocol) && isStr(p.default_base_url) && isStr(p.saved_base_url) && isStr(p.effective_base_url) && isStr(p.key_source) && isBool(p.has_saved_key) && isBool(p.dual_auth) && Array.isArray(p.api_key_envs))) return { success: false };\n' +
+			'  return { success: true, data: v };\n' +
+			'} };\n' +
+			'export const ModelChoiceSchema = { safeParse(v) { return v && typeof v === "object" && isStr(v.id) && isStr(v.display_id) && isStr(v.display_name) ? { success: true, data: v } : { success: false }; } };\n',
 	);
 const settingsClientVirtualUrl =
 	"data:text/javascript," +
@@ -654,7 +671,7 @@ try {
 				if (specifier === "./shared/settings") return { url: settingsSharedVirtualUrl, shortCircuit: true };
 				if (specifier === "./client/settings") return { url: settingsClientVirtualUrl, shortCircuit: true };
 			}
-			if (context.parentURL === settingsServerTsUrl) {
+			if (context.parentURL === settingsServerTsUrl || context.parentURL === settingsLogicTsUrl) {
 				if (specifier === "./turn") return { url: turnTsUrl, shortCircuit: true };
 				if (specifier === "../shared/settings") return { url: settingsSharedVirtualUrl, shortCircuit: true };
 			}
@@ -973,8 +990,8 @@ try {
 				const offRec = JSON.parse(readFileSync(join(dir, "recorded-off.json"), "utf8"));
 				check(toggleRes.ok === true && offRec.args[0] === "off", "settings.toggle invokes next-prompt off/on");
 
-				const probeRes = await handlers.get("next-prompt.settings.probe")({});
-				check(probeRes.ok === true && probeRes.output.includes("deepseek:deepseek-chat"), "settings.probe invokes next-prompt probe --runs 1");
+				const probeRes = await handlers.get("next-prompt.settings.probe")({ model: "deepseek:deepseek-chat" });
+				check(probeRes.ok === true && probeRes.output.includes("deepseek:deepseek-chat"), "settings.probe invokes next-prompt probe --runs 1 <model>");
 
 				rmSync(join(dir, "recorded-native.json"), { force: true });
 				const nativeRes = await handlers.get("next-prompt.settings.nativeClaude")({ policy: "respect" });
@@ -1004,6 +1021,162 @@ try {
 				const missing = await handlers.get("next-prompt.settings.get")({});
 				process.env.NEXT_PROMPT_BIN = prevBin;
 				check(missing.cliState === "missing" && missing.status === null, "settings.get reports cliState=missing when binary does not exist");
+
+				// Client form-logic unit tests (paseo-plugin/client/settings_logic.ts)
+				const settingsLogic = await import(settingsLogicTsUrl);
+				{
+					const freshStatus = {
+						version: "0.2.3",
+						data_dir: "/tmp/fresh",
+						enabled: true,
+						paused: false,
+						pause_via_file: false,
+						pause_env: "",
+						configured: false,
+						config_error: "",
+						models: [],
+						models_env: "",
+						active_provider: "",
+						providers: [
+							{
+								id: "deepseek",
+								protocol: "chat",
+								default_protocol: "chat",
+								saved_protocol: "",
+								default_base_url: "https://api.deepseek.com",
+								saved_base_url: "",
+								effective_base_url: "https://api.deepseek.com",
+								key_source: "none",
+								has_saved_key: false,
+								dual_auth: false,
+								api_key_envs: ["DEEPSEEK_API_KEY"],
+							},
+							{
+								id: "openai",
+								protocol: "responses",
+								default_protocol: "chat",
+								saved_protocol: "responses",
+								default_base_url: "https://api.openai.com",
+								saved_base_url: "<invalid-url>",
+								effective_base_url: "https://api.openai.com",
+								key_source: "config",
+								has_saved_key: true,
+								dual_auth: false,
+								api_key_envs: ["OPENAI_API_KEY"],
+							},
+						],
+						native_claude: "override",
+						native_claude_origin: "default",
+					};
+
+					// 1. Fresh install explicitly binds built-in default URL (never omits or sends <invalid-url>)
+					const dsForm = settingsLogic.initialFormForProvider("deepseek", freshStatus);
+					const dsBuilt = settingsLogic.buildSaveRequest({
+						provider: "deepseek",
+						status: freshStatus,
+						model: dsForm.model,
+						baseUrl: dsForm.baseUrl,
+						protocol: dsForm.protocol,
+						apiKey: "sk-fresh-key",
+						clearApiKey: false,
+						dualAuth: false,
+						skipProbe: true,
+					});
+					check(
+						dsForm.baseUrl === "" &&
+							dsBuilt.ok &&
+							dsBuilt.payload.baseUrl === "https://api.deepseek.com" &&
+							dsBuilt.payload.apiKey === "sk-fresh-key",
+						"settings_logic binds fresh built-in save to explicit displayed default URL",
+					);
+
+					// 2. Malformed saved URL (<invalid-url>) is never prefilled and protocol reset back to default sends protocol="chat"
+					const oaForm = settingsLogic.initialFormForProvider("openai", freshStatus);
+					const oaBuilt = settingsLogic.buildSaveRequest({
+						provider: "openai",
+						status: freshStatus,
+						model: "gpt-4o-mini",
+						baseUrl: oaForm.baseUrl,
+						protocol: "chat",
+						apiKey: "",
+						clearApiKey: false,
+						dualAuth: false,
+						skipProbe: true,
+					});
+					check(
+						oaForm.baseUrl === "" &&
+							oaForm.hasMalformedSavedUrl === true &&
+							oaBuilt.ok &&
+							oaBuilt.payload.baseUrl === "https://api.openai.com" &&
+							oaBuilt.payload.protocol === "chat",
+						"settings_logic strips <invalid-url> sentinel and sends default protocol when resetting a saved override",
+					);
+
+					// 3. Stale generation guard rejects outdated host/provider completions
+					check(
+						settingsLogic.isStaleGeneration(2, 1) && !settingsLogic.isStaleGeneration(2, 2),
+						"settings_logic stale-generation guard rejects cross-host/cross-provider late responses",
+					);
+				}
+
+				// End-to-end test against the REAL compiled Go binary when NP_TEST_GO_BINARY is available
+				if (process.env.NP_TEST_GO_BINARY) {
+					const realDataDir = mkdtempSync(join(dir, "real-np-home-"));
+					rmSync(realDataDir, { recursive: true, force: true }); // start absent to test fresh install
+					const savedEnv = {
+						NEXT_PROMPT_BIN: process.env.NEXT_PROMPT_BIN,
+						NEXT_PROMPT_HOME: process.env.NEXT_PROMPT_HOME,
+						NEXT_PROMPT_MODEL: process.env.NEXT_PROMPT_MODEL,
+						DEEPSEEK_API_KEY: process.env.DEEPSEEK_API_KEY,
+						DEEPSEEK_BASE_URL: process.env.DEEPSEEK_BASE_URL,
+					};
+					try {
+						process.env.NEXT_PROMPT_BIN = process.env.NP_TEST_GO_BINARY;
+						process.env.NEXT_PROMPT_HOME = realDataDir;
+						delete process.env.NEXT_PROMPT_MODEL;
+						delete process.env.DEEPSEEK_API_KEY;
+						delete process.env.DEEPSEEK_BASE_URL;
+
+						const freshSnap = await handlers.get("next-prompt.settings.get")({});
+						const freshDs = freshSnap.status?.providers?.find((p) => p.id === "deepseek");
+						check(
+							freshSnap.cliState === "ready" &&
+								freshSnap.status?.configured === false &&
+								!existsSync(realDataDir) &&
+								freshDs?.saved_base_url === "" &&
+								freshDs?.default_base_url === "https://api.deepseek.com",
+							"real Go binary status --json on fresh install is read-only and returns empty saved_base_url",
+						);
+
+						const e2eForm = settingsLogic.initialFormForProvider("deepseek", freshSnap.status);
+						const e2eReq = settingsLogic.buildSaveRequest({
+							provider: "deepseek",
+							status: freshSnap.status,
+							model: e2eForm.model,
+							baseUrl: e2eForm.baseUrl,
+							protocol: e2eForm.protocol,
+							apiKey: "sk-real-e2e-secret-42",
+							clearApiKey: false,
+							dualAuth: false,
+							skipProbe: true,
+						});
+						const e2eSave = await handlers.get("next-prompt.settings.save")(e2eReq.payload);
+						const afterDs = e2eSave.settings?.status?.providers?.find((p) => p.id === "deepseek");
+						check(
+							e2eSave.ok === true &&
+								e2eSave.settings?.status?.configured === true &&
+								afterDs?.key_source === "config" &&
+								afterDs?.has_saved_key === true &&
+								!JSON.stringify(e2eSave).includes("sk-real-e2e-secret-42"),
+							"real Go binary fresh-install status -> save round-trip succeeds without leaking API key",
+						);
+					} finally {
+						for (const [k, v] of Object.entries(savedEnv)) {
+							if (v === undefined) delete process.env[k];
+							else process.env[k] = v;
+						}
+					}
+				}
 			}
 
 			liveSub.abort();

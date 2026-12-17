@@ -65,7 +65,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(settingsGet, async () => getSettings());
   server.handle(settingsToggle, async (input) => toggleEnabled(input));
   server.handle(settingsSave, async (input) => saveSettings(input));
-  server.handle(settingsProbe, async () => probeCurrentModel());
+  server.handle(settingsProbe, async (input) => probeCurrentModel(input));
   server.handle(settingsNativeClaude, async (input) => setNativeClaudePolicy(input));
   server.handle(settingsListModels, async (input) => listProviderModels(input));
 

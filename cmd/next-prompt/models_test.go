@@ -168,3 +168,53 @@ func TestModelsJSON(t *testing.T) {
 		t.Fatalf("unexpected primary model item: %+v", got.Models[0])
 	}
 }
+
+func TestModelsAndProbeRedactEchoedCredentialsOn200(t *testing.T) {
+	testutil.ClearModelEnv(t)
+	a := store.App{Home: t.TempDir(), Data: t.TempDir()}
+	t.Setenv("NEXT_PROMPT_HOME", a.Data)
+	t.Setenv("HOME", a.Home)
+	secret := "sk-echoed-secret-never-return-12345"
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			fmt.Fprintf(w, `{"data":[{"id":"m-%s","name":"Echo %s"}]}`, secret, secret)
+			return
+		}
+		fmt.Fprintf(w, `{"model":"m","choices":[{"message":{"content":"<next>use %s now</next>"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":4}}`, secret)
+	}))
+	defer server.Close()
+	if err := a.MutateConfig(func(cfg store.Configuration) error {
+		cfg["model"] = json.RawMessage(`["deepseek:deepseek-chat"]`)
+		cfg["providers"] = json.RawMessage(`{"deepseek":{"base_url":` + fmt.Sprintf("%q", server.URL) + `,"api_key":` + fmt.Sprintf("%q", secret) + `}}`)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	modelsOut, err := testutil.CaptureStdout(t, func() error {
+		if code := run([]string{"models", "--provider", "deepseek", "--all", "--json"}); code != 0 {
+			return fmt.Errorf("models exit %d", code)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(modelsOut, secret) || !strings.Contains(modelsOut, "[redacted]") {
+		t.Fatalf("models --json failed to redact echoed secret:\n%s", modelsOut)
+	}
+
+	probeOut, err := testutil.CaptureStdout(t, func() error {
+		if code := run([]string{"probe", "--runs", "1", "deepseek:deepseek-chat"}); code != 0 {
+			return fmt.Errorf("probe exit %d", code)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(probeOut, secret) || !strings.Contains(probeOut, "[redacted]") {
+		t.Fatalf("probe failed to redact echoed secret:\n%s", probeOut)
+	}
+}

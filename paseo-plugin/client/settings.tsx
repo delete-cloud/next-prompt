@@ -21,7 +21,6 @@ import {
   PROVIDER_PRESETS,
   type ProtocolId,
   type ProviderId,
-  type ProviderStatus,
   type SettingsSnapshot,
   settingsGet,
   settingsListModels,
@@ -30,83 +29,23 @@ import {
   settingsSave,
   settingsToggle,
 } from "../shared/settings";
+import {
+  buildSaveRequest,
+  CLAUDE_POLICY_OPTIONS,
+  describeKeyHint,
+  describeStatusHint,
+  initialFormForProvider,
+  INVALID_URL_SENTINEL,
+  isClaudePolicy,
+  isProtocolId,
+  isProviderId,
+  isStaleGeneration,
+  presetFor,
+  PROTOCOL_OPTIONS,
+} from "./settings_logic";
 
 const HOMEBREW_INSTALL_CMD = "brew install --cask delete-cloud/tap/next-prompt";
 const RELEASES_URL = "https://github.com/delete-cloud/next-prompt/releases";
-
-const PROTOCOL_OPTIONS: readonly { label: string; value: ProtocolId }[] = [
-  { label: "OpenAI Chat Completions (chat)", value: "chat" },
-  { label: "Anthropic Messages (messages)", value: "messages" },
-  { label: "OpenAI Responses (responses)", value: "responses" },
-  { label: "Google Gemini (gemini)", value: "gemini" },
-];
-
-const CLAUDE_POLICY_OPTIONS: readonly { label: string; value: ClaudeNativePolicy }[] = [
-  { label: "Default (show next-prompt in Paseo)", value: "default" },
-  { label: "Override (always show next-prompt)", value: "override" },
-  { label: "Shadow (predict silently for metrics)", value: "shadow" },
-  { label: "Respect (disable next-prompt for Claude)", value: "respect" },
-];
-
-function isProviderId(value: string): value is ProviderId {
-  return PROVIDER_PRESETS.some((preset) => preset.id === value);
-}
-
-function isProtocolId(value: string): value is ProtocolId {
-  return PROTOCOL_OPTIONS.some((option) => option.value === value);
-}
-
-function isClaudePolicy(value: string): value is ClaudeNativePolicy {
-  return CLAUDE_POLICY_OPTIONS.some((option) => option.value === value);
-}
-
-function presetFor(provider: ProviderId) {
-  return PROVIDER_PRESETS.find((preset) => preset.id === provider) ?? PROVIDER_PRESETS[0];
-}
-
-function stripProviderPrefix(models: readonly string[], provider: ProviderId): string {
-  const prefix = `${provider}:`;
-  return models
-    .map((id) => (id.startsWith(prefix) ? id.slice(prefix.length) : id))
-    .join(", ");
-}
-
-function describeKeyHint(info: ProviderStatus | undefined, provider: ProviderId): string {
-  if (!info) return "Stored in owner-only config.json (0600) on the daemon host.";
-  if (info.key_source === "config") {
-    return "Saved in owner-only config.json (0600). Leave blank to keep the existing key.";
-  }
-  if (info.key_source.startsWith("env:")) {
-    const envName = info.key_source.slice(4);
-    return `Using ${envName} from the host environment. Enter a key only to save one in config.json.`;
-  }
-  if (info.key_source === "default") {
-    return "Using the default local gateway key. Leave blank unless your gateway requires a token.";
-  }
-  if (provider === "ollama") {
-    return "Optional for local Ollama. Enter a key only if your Ollama server requires auth.";
-  }
-  if (info.api_key_envs.length > 0) {
-    return `Not configured yet. Paste your API key here, or set ${info.api_key_envs.join(" / ")} on the host.`;
-  }
-  return "Optional. Stored in owner-only config.json (0600) on the daemon host.";
-}
-
-function describeStatusHint(status: CoreStatus): string {
-  const parts: string[] = [];
-  if (status.models.length > 0) {
-    parts.push(`Model: ${status.models.join(", ")}`);
-  } else {
-    parts.push("No model configured yet — choose a provider and API key below.");
-  }
-  if (status.version) {
-    parts.push(`CLI ${status.version}`);
-  }
-  if (status.cache_24h?.summary) {
-    parts.push(`24h cache: ${status.cache_24h.summary}`);
-  }
-  return parts.join(" · ");
-}
 
 export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
   const toast = useToast();
@@ -129,6 +68,7 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
   const [provider, setProvider] = useState<ProviderId>("deepseek");
   const [protocol, setProtocol] = useState<ProtocolId>("chat");
   const [baseUrl, setBaseUrl] = useState("");
+  const [hasMalformedSavedUrl, setHasMalformedSavedUrl] = useState(false);
   const [apiKey, setApiKey] = useState("");
   const [clearApiKey, setClearApiKey] = useState(false);
   const [dualAuth, setDualAuth] = useState(false);
@@ -140,77 +80,70 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
   const apiKeyInputRef = useRef<SettingsInputHandle | null>(null);
   const baseUrlInputRef = useRef<SettingsInputHandle | null>(null);
   const modelInputRef = useRef<SettingsInputHandle | null>(null);
-  const requestSeqRef = useRef(0);
+  // hostGenRef increments on every host switch; every async RPC checks it before mutating UI state.
+  const hostGenRef = useRef(0);
+  // loadSeqRef prevents out-of-order refresh calls on the same host from overwriting newer snapshots.
+  const loadSeqRef = useRef(0);
+  // providerGenRef increments on every host or provider change so slow model listings cannot leak across providers.
+  const providerGenRef = useRef(0);
 
   const syncFormForProvider = useCallback(
-    (nextProvider: ProviderId, status: CoreStatus | null) => {
-      const info = status?.providers.find((p) => p.id === nextProvider);
-      const preset = presetFor(nextProvider);
-      const nextProto =
-        info && isProtocolId(info.saved_protocol || info.protocol || info.default_protocol)
-          ? ((info.saved_protocol || info.protocol || info.default_protocol) as ProtocolId)
-          : "chat";
-      const nextBaseUrl =
-        nextProvider === "custom"
-          ? info?.saved_base_url ?? ""
-          : info?.saved_base_url && info.saved_base_url !== info.default_base_url
-            ? info.saved_base_url
-            : "";
-      const nextModel =
-        status && status.active_provider === nextProvider && status.models.length > 0
-          ? stripProviderPrefix(status.models, nextProvider)
-          : preset.suggestedModel;
-
-      setProvider(nextProvider);
-      setProtocol(nextProto);
-      setBaseUrl(nextBaseUrl);
+    (nextProvider: ProviderId, nextStatus: CoreStatus | null) => {
+      providerGenRef.current += 1;
+      const form = initialFormForProvider(nextProvider, nextStatus);
+      setProvider(form.provider);
+      setProtocol(form.protocol);
+      setBaseUrl(form.baseUrl);
+      setHasMalformedSavedUrl(form.hasMalformedSavedUrl);
       setApiKey("");
       setClearApiKey(false);
-      setDualAuth(info?.dual_auth ?? false);
-      setModel(nextModel);
+      setDualAuth(form.dualAuth);
+      setModel(form.model);
       setFetchedModels([]);
       setModelsError(null);
+      setFetchingModels(false);
 
-      baseUrlInputRef.current?.replaceText(nextBaseUrl);
+      baseUrlInputRef.current?.replaceText(form.baseUrl);
       apiKeyInputRef.current?.replaceText("");
-      modelInputRef.current?.replaceText(nextModel);
+      modelInputRef.current?.replaceText(form.model);
     },
     [],
   );
 
-  const loadSnapshot = useCallback(
-    async (preserveProvider: boolean) => {
-      const seq = ++requestSeqRef.current;
-      setLoading(true);
-      setLoadError(null);
-      try {
-        const next = await fetchSettings({});
-        if (seq !== requestSeqRef.current) return;
-        setSnapshot(next);
-        if (next.cliState === "ready" && next.status) {
-          const preferred: ProviderId =
-            preserveProvider
-              ? provider
-              : isProviderId(next.status.active_provider)
-                ? next.status.active_provider
-                : "deepseek";
-          syncFormForProvider(preferred, next.status);
-        }
-      } catch (error) {
-        if (seq !== requestSeqRef.current) return;
-        setLoadError(error instanceof Error ? error.message : String(error));
-      } finally {
-        if (seq === requestSeqRef.current) {
-          setLoading(false);
-        }
+  const loadSnapshot = useCallback(async () => {
+    const hostGen = hostGenRef.current;
+    const seq = ++loadSeqRef.current;
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const next = await fetchSettings({});
+      if (isStaleGeneration(hostGenRef.current, hostGen) || isStaleGeneration(loadSeqRef.current, seq)) return;
+      setSnapshot(next);
+      if (next.cliState === "ready" && next.status) {
+        const preferred: ProviderId = isProviderId(next.status.active_provider)
+          ? next.status.active_provider
+          : "deepseek";
+        syncFormForProvider(preferred, next.status);
       }
-    },
-    [fetchSettings, provider, syncFormForProvider],
-  );
+    } catch (error) {
+      if (isStaleGeneration(hostGenRef.current, hostGen) || isStaleGeneration(loadSeqRef.current, seq)) return;
+      setLoadError(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (!isStaleGeneration(hostGenRef.current, hostGen) && !isStaleGeneration(loadSeqRef.current, seq)) {
+        setLoading(false);
+      }
+    }
+  }, [fetchSettings, syncFormForProvider]);
 
-  // Reload whenever the selected host changes, and discard any unsaved secret immediately.
+  // Reload whenever the selected host changes, invalidating all in-flight RPCs and discarding unsaved secrets.
   useEffect(() => {
+    hostGenRef.current += 1;
+    providerGenRef.current += 1;
     setSnapshot(null);
+    setBusy(false);
+    setFetchingModels(false);
+    setFetchedModels([]);
+    setModelsError(null);
     setApiKey("");
     setClearApiKey(false);
     setProbeMessage(null);
@@ -218,10 +151,8 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
     setSaveMessage(null);
     setSaveError(null);
     apiKeyInputRef.current?.replaceText("");
-    void loadSnapshot(false);
-    // Intentionally keyed on host.id so switching hosts resets the form for that host.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [host.id]);
+    void loadSnapshot();
+  }, [host.id, loadSnapshot]);
 
   const status = snapshot?.cliState === "ready" ? snapshot.status : null;
   const providerInfo = useMemo(
@@ -255,9 +186,11 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
 
   const handleToggle = useCallback(
     async (nextEnabled: boolean) => {
+      const hostGen = hostGenRef.current;
       setBusy(true);
       try {
         const res = await runToggle({ enabled: nextEnabled });
+        if (isStaleGeneration(hostGenRef.current, hostGen)) return;
         setSnapshot(res.settings);
         if (res.ok) {
           toast.show(nextEnabled ? "Next prompt enabled" : "Next prompt paused", { variant: "success" });
@@ -265,20 +198,24 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
           toast.error(res.message);
         }
       } catch (error) {
+        if (isStaleGeneration(hostGenRef.current, hostGen)) return;
         toast.error(error instanceof Error ? error.message : String(error));
       } finally {
-        setBusy(false);
+        if (!isStaleGeneration(hostGenRef.current, hostGen)) setBusy(false);
       }
     },
     [runToggle, toast],
   );
 
   const handleProbe = useCallback(async () => {
+    const hostGen = hostGenRef.current;
+    const primaryModel = status?.models[0];
     setBusy(true);
     setProbeMessage(null);
     setProbeError(null);
     try {
-      const res = await runProbe({});
+      const res = await runProbe({ model: primaryModel });
+      if (isStaleGeneration(hostGenRef.current, hostGen)) return;
       if (res.ok) {
         setProbeMessage(res.output);
         toast.show("Model probe succeeded", { variant: "success" });
@@ -287,13 +224,14 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
         toast.error("Model probe failed");
       }
     } catch (error) {
+      if (isStaleGeneration(hostGenRef.current, hostGen)) return;
       const msg = error instanceof Error ? error.message : String(error);
       setProbeError(msg);
       toast.error(msg);
     } finally {
-      setBusy(false);
+      if (!isStaleGeneration(hostGenRef.current, hostGen)) setBusy(false);
     }
-  }, [runProbe, toast]);
+  }, [runProbe, status, toast]);
 
   const handleProviderChange = useCallback(
     (nextProvider: ProviderId) => {
@@ -305,10 +243,15 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
   );
 
   const handleFetchModels = useCallback(async () => {
+    const hostGen = hostGenRef.current;
+    const providerGen = providerGenRef.current;
     setFetchingModels(true);
     setModelsError(null);
     try {
       const res = await runListModels({ provider });
+      if (isStaleGeneration(hostGenRef.current, hostGen) || isStaleGeneration(providerGenRef.current, providerGen)) {
+        return;
+      }
       if (!res.ok) {
         setFetchedModels([]);
         setModelsError(res.error);
@@ -322,58 +265,49 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
         toast.show(`Loaded ${res.models.length} model(s)`, { variant: "info" });
       }
     } catch (error) {
+      if (isStaleGeneration(hostGenRef.current, hostGen) || isStaleGeneration(providerGenRef.current, providerGen)) {
+        return;
+      }
       const msg = error instanceof Error ? error.message : String(error);
       setModelsError(msg);
       toast.error(msg);
     } finally {
-      setFetchingModels(false);
+      if (!isStaleGeneration(hostGenRef.current, hostGen) && !isStaleGeneration(providerGenRef.current, providerGen)) {
+        setFetchingModels(false);
+      }
     }
   }, [provider, runListModels, toast]);
 
   const handleSave = useCallback(
     async (skipProbe: boolean) => {
-      const currentModel = (modelInputRef.current?.getText() ?? model).trim();
-      const currentBaseUrl = (baseUrlInputRef.current?.getText() ?? baseUrl).trim();
-      const currentApiKey = (apiKeyInputRef.current?.getText() ?? apiKey).trim();
+      const currentModel = modelInputRef.current?.getText() ?? model;
+      const currentBaseUrl = baseUrlInputRef.current?.getText() ?? baseUrl;
+      const currentApiKey = apiKeyInputRef.current?.getText() ?? apiKey;
 
-      if (!currentModel) {
-        const msg = "Enter a model ID before saving.";
-        setSaveError(msg);
-        toast.error(msg);
+      const built = buildSaveRequest({
+        provider,
+        status,
+        model: currentModel,
+        baseUrl: currentBaseUrl,
+        protocol,
+        apiKey: currentApiKey,
+        clearApiKey,
+        dualAuth,
+        skipProbe,
+      });
+      if (!built.ok) {
+        setSaveError(built.error);
+        toast.error(built.error);
         return;
       }
-      if (provider === "custom" && !currentBaseUrl) {
-        const msg = "Base URL is required for a custom endpoint.";
-        setSaveError(msg);
-        toast.error(msg);
-        return;
-      }
 
-      // If the user cleared a previously customized Base URL on a built-in provider,
-      // explicitly pass the provider's default URL so `next-prompt setup` resets it cleanly.
-      const effectiveBaseUrlArg =
-        currentBaseUrl ||
-        (provider !== "custom" &&
-        providerInfo?.saved_base_url &&
-        providerInfo.default_base_url &&
-        providerInfo.saved_base_url !== providerInfo.default_base_url
-          ? providerInfo.default_base_url
-          : undefined);
-
+      const hostGen = hostGenRef.current;
       setBusy(true);
       setSaveMessage(null);
       setSaveError(null);
       try {
-        const res = await runSave({
-          provider,
-          model: currentModel,
-          baseUrl: effectiveBaseUrlArg,
-          protocol: provider === "custom" || protocol !== providerInfo?.default_protocol ? protocol : undefined,
-          apiKey: clearApiKey ? undefined : currentApiKey || undefined,
-          clearApiKey: clearApiKey || undefined,
-          dualAuth: provider === "custom" ? dualAuth : undefined,
-          skipProbe,
-        });
+        const res = await runSave(built.payload);
+        if (isStaleGeneration(hostGenRef.current, hostGen)) return;
         setSnapshot(res.settings);
         if (res.ok) {
           setSaveMessage(res.message);
@@ -389,31 +323,35 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
           toast.error(res.message);
         }
       } catch (error) {
+        if (isStaleGeneration(hostGenRef.current, hostGen)) return;
         const msg = error instanceof Error ? error.message : String(error);
         setSaveError(msg);
         toast.error(msg);
       } finally {
-        setBusy(false);
+        if (!isStaleGeneration(hostGenRef.current, hostGen)) setBusy(false);
       }
     },
-    [apiKey, baseUrl, clearApiKey, dualAuth, model, protocol, provider, providerInfo, runSave, syncFormForProvider, toast],
+    [apiKey, baseUrl, clearApiKey, dualAuth, model, protocol, provider, runSave, status, syncFormForProvider, toast],
   );
 
   const handleClaudePolicyChange = useCallback(
     async (policy: ClaudeNativePolicy) => {
+      const hostGen = hostGenRef.current;
       setBusy(true);
       try {
         const res = await runNativeClaude({ policy });
+        if (isStaleGeneration(hostGenRef.current, hostGen)) return;
         setSnapshot(res.settings);
         if (res.ok) {
-          toast.show("Updated Claude suggestion policy", { variant: "success" });
+          toast.show("Updated global Claude suggestion policy", { variant: "success" });
         } else {
           toast.error(res.message);
         }
       } catch (error) {
+        if (isStaleGeneration(hostGenRef.current, hostGen)) return;
         toast.error(error instanceof Error ? error.message : String(error));
       } finally {
-        setBusy(false);
+        if (!isStaleGeneration(hostGenRef.current, hostGen)) setBusy(false);
       }
     },
     [runNativeClaude, toast],
@@ -436,7 +374,7 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
               error={loadError}
               actionLabel="Retry"
               disabled={loading}
-              onPress={() => void loadSnapshot(false)}
+              onPress={() => void loadSnapshot()}
             />
           </SettingsCard>
         </SettingsSection>
@@ -471,7 +409,7 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
               hint="Re-check after installing next-prompt on this host."
               actionLabel="Refresh"
               disabled={loading}
-              onPress={() => void loadSnapshot(false)}
+              onPress={() => void loadSnapshot()}
             />
           </SettingsCard>
         </SettingsSection>
@@ -498,7 +436,7 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
               error={snapshot?.error || "Unknown error"}
               actionLabel="Refresh"
               disabled={loading}
-              onPress={() => void loadSnapshot(false)}
+              onPress={() => void loadSnapshot()}
             />
           </SettingsCard>
         </SettingsSection>
@@ -522,6 +460,12 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
   const preset = presetFor(provider);
   const showProtocolSelect =
     provider === "custom" || Boolean(providerInfo?.saved_protocol && providerInfo.saved_protocol !== providerInfo.default_protocol);
+  const displayedDefaultUrl =
+    providerInfo?.effective_base_url && providerInfo.effective_base_url !== INVALID_URL_SENTINEL
+      ? providerInfo.effective_base_url
+      : providerInfo?.default_base_url && providerInfo.default_base_url !== INVALID_URL_SENTINEL
+        ? providerInfo.default_base_url
+        : "";
 
   return (
     <ScrollView contentContainerStyle={{ padding: contentPadding, gap: 16 }}>
@@ -595,7 +539,11 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
           <SettingsInput
             ref={modelInputRef}
             label="Model"
-            hint="Model ID (append :nothink to skip reasoning, or separate fallback models with commas)."
+            hint={
+              status.models_env
+                ? `Note: ${status.models_env} is set on ${host.label} and overrides the saved model until unset.`
+                : "Model ID (append :nothink to skip reasoning, or separate fallback models with commas)."
+            }
             initialValue={model}
             placeholder={preset.suggestedModel}
             disabled={busy}
@@ -636,15 +584,21 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
             hint={
               provider === "custom"
                 ? "Required. Full API base URL (for example https://api.example.com/v1)."
-                : providerInfo?.default_base_url
-                  ? `Optional override. Leave blank for default (${providerInfo.default_base_url}).`
+                : displayedDefaultUrl
+                  ? `Optional override. Leave blank to use ${displayedDefaultUrl}.`
                   : "Optional custom endpoint base URL."
             }
+            error={
+              hasMalformedSavedUrl
+                ? "Saved Base URL in config.json is invalid; enter a valid http(s) URL or save to reset."
+                : null
+            }
             initialValue={baseUrl}
-            placeholder={providerInfo?.default_base_url || "https://api.example.com/v1"}
+            placeholder={displayedDefaultUrl || "https://api.example.com/v1"}
             disabled={busy}
             onChangeText={(text) => {
               setBaseUrl(text);
+              setHasMalformedSavedUrl(false);
               setSaveError(null);
             }}
           />
@@ -687,11 +641,11 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title="Native suggestions">
+      <SettingsSection title={`Native suggestions (global on ${host.label})`}>
         <SettingsCard>
           <SettingsSelect
-            label="Claude Code in Paseo"
-            hint="Paseo does not display Claude Code's native suggestions, so next-prompt shows suggestions by default."
+            label="Claude Code policy (global)"
+            hint="Applies to Claude across Paseo, CLI hooks, and shims on this host (writes native_suggestions.claude). Default shows suggestions in Paseo and respects native suggestions in Claude CLI."
             value={currentClaudePolicy}
             options={CLAUDE_POLICY_OPTIONS}
             disabled={busy}

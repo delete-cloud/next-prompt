@@ -67,6 +67,7 @@ export const CoreStatusSchema = z.object({
   configured: z.boolean(),
   config_error: z.string(),
   models: z.array(z.string()),
+  models_env: z.string().optional(),
   active_provider: z.string(),
   providers: z.array(ProviderStatusSchema),
   native_claude: z.string(),
@@ -125,7 +126,7 @@ export const settingsSave = defineRpc({
 
 export const settingsProbe = defineRpc({
   name: "next-prompt.settings.probe",
-  input: z.object({}),
+  input: z.object({ model: z.string().optional() }),
   output: z.object({
     ok: z.boolean(),
     output: z.string(),

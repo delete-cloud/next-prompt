@@ -7,6 +7,7 @@ import {
   type SettingsSnapshot,
   type settingsListModels,
   type settingsNativeClaude,
+  type settingsProbe,
   type settingsSave,
   type settingsToggle,
 } from "../shared/settings";
@@ -145,6 +146,13 @@ function firstNonEmpty(a: string, b: string, fallback: string): string {
   const tb = b.trim();
   if (tb) return tb;
   return fallback;
+}
+
+function friendlySetupError(message: string): string {
+  if (/base URL origin changed;/i.test(message)) {
+    return 'Base URL changed to a different host. Enter an API key for the new host, or turn on "Clear saved API key".';
+  }
+  return message;
 }
 
 export async function getSettings(): Promise<SettingsSnapshot> {
@@ -309,7 +317,7 @@ export async function saveSettings(input: RpcInput<typeof settingsSave>) {
       : firstNonEmpty(res.stderr, res.stdout, res.spawnError || `next-prompt setup exited with code ${res.code}`);
     return {
       ok: false,
-      message: redactSecret(rawMsg, apiKey),
+      message: friendlySetupError(redactSecret(rawMsg, apiKey)),
       settings,
     };
   }
@@ -327,13 +335,18 @@ export async function saveSettings(input: RpcInput<typeof settingsSave>) {
   };
 }
 
-export async function probeCurrentModel() {
-  const res = await runCore(["probe", "--runs", "1"], { timeoutMs: 30000 });
+export async function probeCurrentModel(input: RpcInput<typeof settingsProbe> = {}) {
+  const model = input.model?.trim() ?? "";
+  if (model && /[\r\n\0]/.test(model)) {
+    return { ok: false, output: "Model ID must be a single line." };
+  }
+  const args = model ? ["probe", "--runs", "1", model] : ["probe", "--runs", "1"];
+  const res = await runCore(args, { timeoutMs: 55000 });
   if (res.missing) {
     return { ok: false, output: res.spawnError || "next-prompt CLI was not found on this host." };
   }
   if (res.timedOut) {
-    return { ok: false, output: "Probe timed out after 30s." };
+    return { ok: false, output: "Probe timed out after 55s." };
   }
   const output = firstNonEmpty(res.stdout, res.stderr, res.code === 0 ? "Probe succeeded." : `Probe failed (exit ${res.code}).`);
   return {
@@ -364,7 +377,7 @@ export async function setNativeClaudePolicy({ policy }: RpcInput<typeof settings
 }
 
 export async function listProviderModels({ provider }: RpcInput<typeof settingsListModels>) {
-  const res = await runCore(["models", "--provider", provider, "--all", "--json"], { timeoutMs: 15000 });
+  const res = await runCore(["models", "--provider", provider, "--all", "--json"], { timeoutMs: 20000 });
   if (res.missing) {
     return { ok: false, error: res.spawnError || "next-prompt CLI was not found on this host.", models: [] };
   }

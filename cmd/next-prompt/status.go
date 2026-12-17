@@ -332,11 +332,30 @@ type statusPayloadJSON struct {
 	Configured     bool                 `json:"configured"`
 	ConfigError    string               `json:"config_error"`
 	Models         []string             `json:"models"`
+	ModelsEnv      string               `json:"models_env"`
 	ActiveProvider string               `json:"active_provider"`
 	Providers      []statusProviderJSON `json:"providers"`
 	NativeClaude   string               `json:"native_claude"`
 	NativeClaudeBy string               `json:"native_claude_origin"`
 	Cache24h       *statusCache24hJSON  `json:"cache_24h,omitempty"`
+}
+
+func sanitizeOptionalBaseURL(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	return engine.SanitizeBaseURL(raw)
+}
+
+func modelsEnvVar() string {
+	switch {
+	case os.Getenv("NEXT_PROMPT_MODEL") != "":
+		return "NEXT_PROMPT_MODEL"
+	case os.Getenv("NP_SHADOW_MODEL") != "":
+		return "NP_SHADOW_MODEL"
+	default:
+		return ""
+	}
 }
 
 func providerStatusJSON(provider string, cfg store.Configuration) statusProviderJSON {
@@ -357,7 +376,9 @@ func providerStatusJSON(provider string, cfg store.Configuration) statusProvider
 	case entry.APIKey != "":
 		keySource = "config"
 	default:
-		if envName, _ := engine.DetectEnvAPIKey(provider); envName != "" && (provider == "custom" || engine.SameOrigin(effURL, def.BaseURL)) {
+		// Matches internal/llm/providers.go resolve(): built-in providers use ambient env keys
+		// when either the effective URL shares the default origin or no base_url is explicitly saved.
+		if envName, _ := engine.DetectEnvAPIKey(provider); envName != "" && (entry.BaseURL == "" || engine.SameOrigin(effURL, def.BaseURL)) {
 			keySource = "env:" + envName
 		} else if def.DefaultAPIKey != "" {
 			keySource = "default"
@@ -372,9 +393,9 @@ func providerStatusJSON(provider string, cfg store.Configuration) statusProvider
 		Protocol:         string(proto),
 		DefaultProtocol:  string(def.Protocol),
 		SavedProtocol:    string(entry.Protocol),
-		DefaultBaseURL:   engine.SanitizeBaseURL(def.BaseURL),
-		SavedBaseURL:     engine.SanitizeBaseURL(entry.BaseURL),
-		EffectiveBaseURL: engine.SanitizeBaseURL(effURL),
+		DefaultBaseURL:   sanitizeOptionalBaseURL(def.BaseURL),
+		SavedBaseURL:     sanitizeOptionalBaseURL(entry.BaseURL),
+		EffectiveBaseURL: sanitizeOptionalBaseURL(effURL),
 		KeySource:        keySource,
 		HasSavedKey:      entry.APIKey != "",
 		DualAuth:         entry.DualAuth,
@@ -423,6 +444,7 @@ func statusJSON(a store.App) error {
 		Configured:     configured,
 		ConfigError:    configError,
 		Models:         models,
+		ModelsEnv:      modelsEnvVar(),
 		ActiveProvider: activeProvider,
 		Providers:      providers,
 		NativeClaude:   string(claudePolicy),
