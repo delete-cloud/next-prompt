@@ -134,6 +134,13 @@ CLI hooks predict in the background. For example, `next-prompt install --only co
 
 On Windows, Devin falls back to the legacy `~/.config/devin/config.json` path. Uninstall cleans both locations. Claude Code defaults to [respecting native suggestions](REFERENCE.md#what-clauderespect-changes), including when its hook is present for Grok.
 
+### Codex hook trust
+
+Codex CLI gates user hooks in `~/.codex/hooks.json` with per-slot `trusted_hash` entries under `[hooks.state."<hooks.json>:<event>:<group_index>:<handler_index>"]` in `~/.codex/config.toml`. Untrusted or modified hooks are skipped silently (especially in non-interactive `codex exec`).
+
+- **After first install (or if the `next-prompt` binary path moves):** open Codex and run `/hooks` to approve `next-prompt`'s `Stop` and `UserPromptSubmit` hooks.
+- **Upgrades at the same binary path:** `next-prompt install --refresh` updates its hook groups in place instead of moving them to the end of the array, so unchanged upgrades do not rewrite `~/.codex/hooks.json` or shift the `group_index` of `next-prompt` or neighboring hooks. If `~/.codex/config.toml` is still missing a `trusted_hash` for either event, `install` and `install --refresh` print a reminder to run `/hooks`.
+
 CLI hooks also work inside terminals and multiplexers such as Herdr CLI / [Herdr GUI](#herdr-gui-herdr-app), which are automatically detected and grouped under `herdr` in logs and reports (via `HERDR_ENV`, `HERDR_PANE_ID`, `HC_TERMINAL_ID`, `TERM_PROGRAM=herdr`, or process ancestry). In Herdr GUI, install the bundled mod (`next-prompt install --only herdr`) for an interactive suggestion bar matched per pane by `HC_TERMINAL_ID`.
 
 ### Use a suggestion
