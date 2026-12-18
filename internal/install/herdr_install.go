@@ -2,6 +2,7 @@ package install
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"time"
 
 	assets "github.com/delete-cloud/next-prompt"
 	"github.com/delete-cloud/next-prompt/internal/platform"
@@ -20,8 +22,15 @@ import (
 )
 
 const (
-	herdrModManifestName = ".manifest.json"
-	herdrInstallLockName = ".next-prompt-herdr.lock"
+	herdrModManifestName  = ".manifest.json"
+	herdrInstallLockName  = ".next-prompt-herdr.lock"
+	herdrModName          = "next-prompt"
+	herdrModOverlayID     = "mod-next-prompt"
+	herdrCLIMaxOutput     = 256 << 10
+	herdrCLITimeout       = 5 * time.Second
+	herdrOpenMaxAttempts  = 5
+	herdrOpenRetryDelay   = 250 * time.Millisecond
+	herdrManualEnableHint = "enable once in Herdr via Palette: 'Next Prompt: Toggle floating card' or 'herdr-app do mod.open --name next-prompt'"
 )
 
 // Test hook invoked right before writeHerdrModFile replaces a Herdr mod asset.
@@ -30,6 +39,26 @@ var beforeHerdrFileWrite func(name, target string)
 // HerdrDetected reports whether Herdr GUI (herdr-app) is detected on this machine.
 // Swappable in tests for deterministic auto-install behavior.
 var HerdrDetected = defaultHerdrDetected
+
+// HerdrCLIResult holds the outcome of invoking the herdr-app CLI.
+type HerdrCLIResult struct {
+	Code     int
+	Stdout   string
+	Stderr   string
+	TimedOut bool
+	Err      error
+}
+
+// HerdrCLIRunner invokes a herdr-app CLI subcommand against herdrHome.
+type HerdrCLIRunner func(herdrHome string, args []string, timeout time.Duration) HerdrCLIResult
+
+// HerdrRunCLI runs the herdr-app CLI against a specific HERDR_APP_HOME.
+// Swappable in tests so unit tests never spawn the real herdr-app binary.
+var HerdrRunCLI HerdrCLIRunner = defaultHerdrCLIRunner
+
+// herdrSleep waits between bounded retries when Herdr has not yet indexed a
+// freshly created mod directory. Swappable in tests for zero-delay execution.
+var herdrSleep = time.Sleep
 
 // HerdrModStatus summarizes the on-disk state of the Herdr GUI mod directory.
 type HerdrModStatus string
@@ -76,6 +105,196 @@ func defaultHerdrDetected(a store.App) bool {
 		}
 	}
 	return false
+}
+
+type herdrCappedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (b *herdrCappedBuffer) Write(p []byte) (int, error) {
+	if room := b.max - b.buf.Len(); room > 0 {
+		b.buf.Write(p[:min(len(p), room)])
+	}
+	return len(p), nil
+}
+
+func (b *herdrCappedBuffer) String() string { return b.buf.String() }
+
+func withEnvOverride(environ []string, key, value string) []string {
+	out := make([]string, 0, len(environ)+1)
+	replaced := false
+	for _, kv := range environ {
+		name, _, _ := strings.Cut(kv, "=")
+		match := name == key
+		if runtime.GOOS == "windows" {
+			match = strings.EqualFold(name, key)
+		}
+		if match {
+			if !replaced {
+				out = append(out, key+"="+value)
+				replaced = true
+			}
+			continue
+		}
+		out = append(out, kv)
+	}
+	if !replaced {
+		out = append(out, key+"="+value)
+	}
+	return out
+}
+
+func findHerdrCLI() (string, error) {
+	if bin, err := exec.LookPath("herdr-app"); err == nil {
+		return bin, nil
+	}
+	if runtime.GOOS != "windows" {
+		if home := strings.TrimSpace(os.Getenv("HOME")); home != "" {
+			candidate := filepath.Join(home, ".local", "bin", "herdr-app")
+			if err := platform.CheckExecutableAccess(candidate); err == nil {
+				return candidate, nil
+			}
+		}
+	}
+	return "", exec.ErrNotFound
+}
+
+func defaultHerdrCLIRunner(herdrHome string, args []string, timeout time.Duration) HerdrCLIResult {
+	bin, err := findHerdrCLI()
+	if err != nil {
+		return HerdrCLIResult{Code: -1, Err: err}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Env = withEnvOverride(os.Environ(), "HERDR_APP_HOME", herdrHome)
+	stdout := &herdrCappedBuffer{max: herdrCLIMaxOutput}
+	stderr := &herdrCappedBuffer{max: herdrCLIMaxOutput}
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	cmd.WaitDelay = 2 * time.Second
+	err = cmd.Run()
+	res := HerdrCLIResult{Stdout: stdout.String(), Stderr: stderr.String()}
+	var exitErr *exec.ExitError
+	switch {
+	case ctx.Err() == context.DeadlineExceeded:
+		res.Code, res.TimedOut = -1, true
+	case errors.As(err, &exitErr):
+		res.Code = exitErr.ExitCode()
+	case err != nil:
+		res.Code, res.Err = -1, err
+	}
+	return res
+}
+
+func herdrResultError(res HerdrCLIResult) string {
+	var payload struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(res.Stdout), &payload); err == nil && strings.TrimSpace(payload.Error) != "" {
+		return strings.TrimSpace(payload.Error)
+	}
+	if res.TimedOut {
+		return "timed out"
+	}
+	if res.Err != nil {
+		return res.Err.Error()
+	}
+	if s := strings.TrimSpace(res.Stderr); s != "" {
+		return s
+	}
+	if res.Code != 0 {
+		return fmt.Sprintf("exit code %d", res.Code)
+	}
+	return ""
+}
+
+type herdrStatus struct {
+	Overlays []string       `json:"overlays"`
+	Floats   map[string]any `json:"floats"`
+	Error    string         `json:"error"`
+}
+
+func queryHerdrStatus(herdrHome string) (herdrStatus, bool) {
+	if HerdrRunCLI == nil {
+		return herdrStatus{}, false
+	}
+	res := HerdrRunCLI(herdrHome, []string{"status"}, herdrCLITimeout)
+	if herdrResultError(res) != "" {
+		return herdrStatus{}, false
+	}
+	var st herdrStatus
+	if err := json.Unmarshal([]byte(res.Stdout), &st); err != nil || strings.TrimSpace(st.Error) != "" {
+		return herdrStatus{}, false
+	}
+	return st, true
+}
+
+type herdrOpenOutcome int
+
+const (
+	herdrCardFallback herdrOpenOutcome = iota
+	herdrCardOpened
+	herdrCardAlreadyOpen
+)
+
+func ensureHerdrFloatingCardOpen(herdrHome string) herdrOpenOutcome {
+	st, ok := queryHerdrStatus(herdrHome)
+	if !ok {
+		return herdrCardFallback
+	}
+	if slices.Contains(st.Overlays, herdrModName) {
+		return herdrCardAlreadyOpen
+	}
+	if _, mounted := st.Floats[herdrModName]; mounted {
+		return herdrCardAlreadyOpen
+	}
+	for attempt := 0; attempt < herdrOpenMaxAttempts; attempt++ {
+		res := HerdrRunCLI(herdrHome, []string{"do", "mod.open", "--name", herdrModName}, herdrCLITimeout)
+		errMsg := herdrResultError(res)
+		if errMsg == "" {
+			return herdrCardOpened
+		}
+		if attempt+1 < herdrOpenMaxAttempts && strings.Contains(strings.ToLower(errMsg), "no mod folder") {
+			if herdrSleep != nil {
+				herdrSleep(herdrOpenRetryDelay)
+			}
+			continue
+		}
+		return herdrCardFallback
+	}
+	return herdrCardFallback
+}
+
+// closeHerdrFloatingCardIfOpen closes the floating card overlay in a running Herdr
+// instance before uninstall deletes mod files. For overlays opened via mod.open the
+// overlay ID is "mod-next-prompt"; for overlays restored on restart via keep:true
+// Herdr assigns an opaque ID (e.g. "o1") not exposed by `status`, so replacing it
+// via `mod.open` (same key) and closing "mod-next-prompt" cleanly removes both the
+// window and its kept entry in windows.json.
+func closeHerdrFloatingCardIfOpen(herdrHome string) bool {
+	st, ok := queryHerdrStatus(herdrHome)
+	if !ok || !slices.Contains(st.Overlays, herdrModName) {
+		return false
+	}
+	if herdrResultError(HerdrRunCLI(herdrHome, []string{"do", "overlay.close", "--id", herdrModOverlayID}, herdrCLITimeout)) != "" {
+		return false
+	}
+	st2, ok := queryHerdrStatus(herdrHome)
+	if !ok {
+		return false
+	}
+	if !slices.Contains(st2.Overlays, herdrModName) {
+		return true
+	}
+	if herdrResultError(HerdrRunCLI(herdrHome, []string{"do", "mod.open", "--name", herdrModName}, herdrCLITimeout)) != "" {
+		return false
+	}
+	if herdrResultError(HerdrRunCLI(herdrHome, []string{"do", "overlay.close", "--id", herdrModOverlayID}, herdrCLITimeout)) != "" {
+		return false
+	}
+	st3, ok := queryHerdrStatus(herdrHome)
+	return ok && !slices.Contains(st3.Overlays, herdrModName)
 }
 
 func embeddedHerdrModFiles() ([]runtimeAsset, error) {
@@ -331,7 +550,11 @@ func installOrRefreshHerdrMod(a store.App, explicit, refreshOnly bool) (string, 
 	if err != nil {
 		return "", false, err
 	}
-	defer lock.Close()
+	defer func() {
+		if lock != nil {
+			_ = lock.Close()
+		}
+	}()
 
 	modDir := HerdrModDir(a)
 	dirExists, existing, manifestState, err := readHerdrManifestWithState(a)
@@ -385,7 +608,17 @@ func installOrRefreshHerdrMod(a store.App, explicit, refreshOnly bool) (string, 
 	if err := errors.Join(writeErr, pruneErr); err != nil {
 		return "", false, err
 	}
-	return "installed in: " + modDir + " (restart Herdr to activate)", true, nil
+	_ = lock.Close()
+	lock = nil
+
+	switch ensureHerdrFloatingCardOpen(HerdrAppHome(a)) {
+	case herdrCardOpened:
+		return "installed in: " + modDir + " (floating card opened in running Herdr)", true, nil
+	case herdrCardAlreadyOpen:
+		return "installed in: " + modDir + " (floating card already open in running Herdr)", true, nil
+	default:
+		return "installed in: " + modDir + " (" + herdrManualEnableHint + ")", true, nil
+	}
 }
 
 func pruneObsoleteHerdrFiles(a store.App, modDir string, existing *runtimeManifest, planned map[string]struct{}) (map[string]string, error) {
@@ -476,6 +709,8 @@ func uninstallHerdrMod(a store.App) (string, error) {
 	if manifest == nil {
 		return "skipped: " + modDir + " has no installer manifest (unmanaged)", nil
 	}
+
+	closedCard := closeHerdrFloatingCardIfOpen(HerdrAppHome(a))
 
 	dirs := map[string]struct{}{modDir: {}}
 	removed := false
@@ -568,15 +803,19 @@ func uninstallHerdrMod(a store.App) (string, error) {
 		}
 	}
 
+	closedNote := ""
+	if closedCard {
+		closedNote = " (closed floating card in running Herdr)"
+	}
 	switch {
 	case dirRemoved:
-		return "removed: " + modDir, nil
+		return "removed: " + modDir + closedNote, nil
 	case removed:
-		return "removed managed files in: " + modDir + " (preserved local files)", nil
+		return "removed managed files in: " + modDir + " (preserved local files)" + closedNote, nil
 	case preserved:
-		return "nothing to remove (preserved local files in " + modDir + ")", nil
+		return "nothing to remove (preserved local files in " + modDir + ")" + closedNote, nil
 	default:
-		return "nothing to remove", nil
+		return "nothing to remove" + closedNote, nil
 	}
 }
 

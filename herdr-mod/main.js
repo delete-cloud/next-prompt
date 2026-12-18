@@ -1,12 +1,12 @@
 import { View, div } from "gpui-kit";
-import { h_flex } from "gpui-base";
+import { h_flex, v_flex } from "gpui-base";
 import {
   checking,
-  closeOverlay,
   exec,
   focused,
   home,
   nextCommand,
+  placement,
   props,
   readTextFile,
   run,
@@ -34,8 +34,8 @@ const CLIPBOARD_RESTORE_MS = 500;
 const EXEC_TIMEOUT_MS = 5000;
 const SHARED_SYNC_KEY = "next-prompt:sync";
 
-// Module-level sets are shared across docked and floating overlay copies in herdr-app
-// without performing any host side effects at import time.
+// Module-level sets are shared across any active copies in herdr-app without
+// performing any host side effects at import time.
 const sharedDismissedIds = new Set();
 const sharedAcceptedIds = new Set();
 const activeInstances = new Set();
@@ -62,7 +62,7 @@ function execSucceeded(res) {
   return true;
 }
 
-export default class NextPromptBar extends View {
+export default class NextPromptCard extends View {
   init(modProps, cx) {
     this.homeDir = home() ?? "";
     const customDataDir = modProps?.dataDir ?? props()?.dataDir ?? null;
@@ -323,8 +323,6 @@ export default class NextPromptBar extends View {
   }
 
   render(cx) {
-    const t = theme();
-    const overlayId = props()?.overlay ?? null;
     const rawAddr = focusedTerminalAddress();
     const addr = parseTerminalAddress(rawAddr);
     const visible = window()?.visible;
@@ -354,151 +352,131 @@ export default class NextPromptBar extends View {
     }
 
     const state = this.currentState();
+    if (state.status !== "ready" || !state.suggestion) {
+      // Render nothing so both the frameless overlay window and a layout
+      // floating block completely disappear when idle or paused.
+      return div();
+    }
 
-    const root = overlayId
+    const t = theme();
+    const s = state.suggestion;
+    const summary = displaySummary(s.text);
+    const floatSpot = placement();
+
+    const textEl = div()
+      .id("np-suggestion-text")
+      .flex_1()
+      .min_w_0()
+      .overflow_hidden()
+      .truncate()
+      .whitespace_nowrap()
+      .text_size(12.5)
+      .text_color(t.foreground)
+      .tooltip(s.text)
+      .child(summary);
+
+    const sourceTag = s.source
       ? h_flex()
-          .w_full()
-          .h_full()
+          .flex_none()
+          .h(20)
+          .px(5)
           .items_center()
-          .justify_between()
-          .gap_2()
-          .px_3()
-          .bg(t.surface)
-          .border_1()
-          .border_color(t.border)
-          .rounded_lg()
-          .text_sm()
-      : h_flex()
-          .w_full()
-          .h_full()
-          .items_center()
-          .justify_between()
-          .gap_2()
-          .px_3()
-          .bg(t.chrome)
-          .border_t_1()
-          .border_color(t.border)
-          .text_sm();
-
-    const left = h_flex().flex_1().min_w_0().items_center().gap_2();
-    const right = h_flex().flex_shrink_0().items_center().gap_1p5();
-
-    if (state.status === "ready" && state.suggestion) {
-      const s = state.suggestion;
-      const summary = displaySummary(s.text);
-
-      left.child(
-        div()
-          .flex_shrink_0()
-          .px_1p5()
-          .py_0p5()
-          .rounded_sm()
+          .rounded(5)
           .bg(t.raised)
-          .text_color(t.accent)
-          .text_xs()
-          .font_semibold()
-          .child(">_"),
-      );
-
-      left.child(
-        div()
-          .id("np-suggestion-text")
-          .flex_1()
-          .min_w_0()
-          .overflow_hidden()
-          .truncate()
-          .whitespace_nowrap()
-          .text_color(t.foreground)
-          .tooltip(s.text)
-          .child(summary),
-      );
-
-      if (s.source) {
-        right.child(
-          div()
-            .flex_shrink_0()
-            .px_1p5()
-            .py_0p5()
-            .rounded_sm()
-            .bg(t.raised)
-            .text_color(t.dim)
-            .text_xs()
-            .child(s.source),
-        );
-      }
-
-      right.child(
-        div()
-          .id("np-insert-btn")
-          .flex_shrink_0()
-          .px_2()
-          .py_0p5()
-          .rounded_sm()
-          .bg(t.solid)
-          .text_color(t.solid_foreground)
-          .text_xs()
-          .font_medium()
-          .cursor_pointer()
-          .tooltip("Insert suggestion into focused terminal (does not press Enter)")
-          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .on_click((_e, cx) => this.insertActive(cx))
-          .child("Insert"),
-      );
-
-      right.child(
-        div()
-          .id("np-dismiss-btn")
-          .flex_shrink_0()
-          .px_1p5()
-          .py_0p5()
-          .rounded_sm()
-          .text_color(t.muted)
-          .hover((style) => style.bg(t.hover).text_color(t.foreground))
-          .text_xs()
-          .cursor_pointer()
-          .tooltip("Dismiss suggestion")
-          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .on_click((_e, cx) => this.dismissActive(cx))
-          .child("×"),
-      );
-    } else if (state.status === "paused") {
-      left.child(
-        div()
-          .text_xs()
-          .text_color(t.muted)
-          .child("next-prompt · paused"),
-      );
-    } else {
-      left.child(
-        div()
-          .text_xs()
           .text_color(t.dim)
-          .child("next-prompt · waiting for turn"),
-      );
-    }
+          .text_size(11)
+          .child(s.source)
+      : null;
 
-    if (overlayId) {
-      if (state.status === "ready") {
-        right.child(div().w_px().h_3p5().bg(t.border));
+    const insertBtn = h_flex()
+      .id("np-insert-btn")
+      .flex_none()
+      .h(24)
+      .px(10)
+      .items_center()
+      .justify_center()
+      .rounded(6)
+      .bg(t.solid)
+      .text_color(t.solid_foreground)
+      .text_size(12)
+      .font_medium()
+      .cursor_pointer()
+      .hover((style) => style.opacity(0.88))
+      .tooltip("Insert suggestion into focused terminal (does not press Enter)")
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => this.insertActive(cx))
+      .child("Insert");
+
+    const dismissBtn = h_flex()
+      .id("np-dismiss-btn")
+      .flex_none()
+      .size(24)
+      .items_center()
+      .justify_center()
+      .rounded(6)
+      .text_color(t.muted)
+      .hover((style) => style.bg(t.hover).text_color(t.foreground))
+      .text_size(13)
+      .cursor_pointer()
+      .tooltip("Dismiss suggestion")
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => this.dismissActive(cx))
+      .child("×");
+
+    if (floatSpot?.vertical) {
+      const footer = h_flex().w_full().items_center().justify_between().gap(6);
+      const leftSlot = h_flex().items_center().gap(6);
+      if (sourceTag) {
+        leftSlot.child(sourceTag);
       }
-      right.child(
-        div()
-          .id("np-close-overlay-btn")
-          .flex_shrink_0()
-          .px_1p5()
-          .py_0p5()
-          .rounded_sm()
-          .text_color(t.muted)
-          .hover((style) => style.bg(t.hover).text_color(t.foreground))
-          .text_xs()
-          .cursor_pointer()
-          .tooltip("Close floating bar")
-          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .on_click((_e, _cx) => closeOverlay(overlayId))
-          .child("×"),
-      );
+      const rightSlot = h_flex().flex_none().items_center().gap(4).child(insertBtn).child(dismissBtn);
+      return v_flex()
+        .id("np-card")
+        .w(240)
+        .px(10)
+        .py(4)
+        .gap(6)
+        .child(textEl)
+        .child(footer.child(leftSlot).child(rightSlot));
     }
 
-    return root.child(left).child(right);
+    const controls = h_flex().flex_none().items_center().gap(4);
+    if (sourceTag) {
+      controls.child(sourceTag);
+    }
+    controls.child(insertBtn).child(dismissBtn);
+
+    if (floatSpot) {
+      // Mounted as a layout floating block: Herdr provides the outer card frame.
+      return h_flex()
+        .id("np-card")
+        .min_w(240)
+        .max_w(540)
+        .pl(12)
+        .pr(6)
+        .py(2)
+        .gap(8)
+        .items_center()
+        .child(textEl)
+        .child(controls);
+    }
+
+    // Mounted as a frameless overlay window (`mod.open`): draw matching theme card chrome.
+    return h_flex()
+      .id("np-card")
+      .min_w(260)
+      .max_w(540)
+      .h(38)
+      .pl(13)
+      .pr(8)
+      .gap(8)
+      .items_center()
+      .bg(t.popover)
+      .border_1()
+      .border_color(t.border)
+      .rounded(10)
+      .shadow_lg()
+      .child(textEl)
+      .child(controls);
   }
 }

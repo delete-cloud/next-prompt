@@ -117,7 +117,7 @@ For a single host, use `next-prompt install --only lody` or another [install tar
 | :--- | :--- | :--- | :--- |
 | [Lody](docs/HOSTS.md#lody) | macOS, Linux, Windows | Tab to insert ghost text | Wrap managed agents automatically, add Custom ACP via `np-acp` or opt into the `np-claude` shim. |
 | [Paseo](docs/HOSTS.md#paseo) | macOS, Linux, Windows | Click a suggestion above the composer | Enable the bundled plugin on Paseo `>= 0.18.1` for any provider. |
-| [Herdr GUI](docs/HOSTS.md#herdr-gui-herdr-app) | macOS, Linux, Windows | Docked or floating suggestion bar (`terminal.paste`, no Enter) | `next-prompt install` installs the bundled `herdr-mod/` into `~/.config/herdr-app/mods/next-prompt`. |
+| [Herdr GUI](docs/HOSTS.md#herdr-gui-herdr-app) | macOS, Linux, Windows | Floating suggestion card (auto-hides when idle; `terminal.paste`, no Enter) | `next-prompt install` installs the bundled `herdr-mod/` into `~/.config/herdr-app/mods/next-prompt`. |
 | [T3 Code](docs/HOSTS.md#t3-code) | macOS (experimental) | Tab to insert ghost text | Pair a separate `np-t3` environment for Devin or Antigravity. |
 | [CLI hooks](docs/HOSTS.md#cli-hooks-and-terminal-fallback) | macOS, Linux, Windows | Use `last`, `paste` or desktop notifications where available | Install hooks for Claude Code, Codex, Devin or AGY. Grok reuses Claude and Codex hooks. |
 

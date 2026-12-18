@@ -2,15 +2,40 @@ package install
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/delete-cloud/next-prompt/internal/store"
 	"github.com/delete-cloud/next-prompt/internal/testutil"
 )
+
+func TestMain(m *testing.M) {
+	// Never invoke the real herdr-app binary from unit tests or CI.
+	HerdrRunCLI = func(string, []string, time.Duration) HerdrCLIResult {
+		return HerdrCLIResult{Code: -1, Err: exec.ErrNotFound}
+	}
+	herdrSleep = func(time.Duration) {}
+	os.Exit(m.Run())
+}
+
+func stubHerdrCLI(t *testing.T, fn HerdrCLIRunner) {
+	t.Helper()
+	origRun := HerdrRunCLI
+	origSleep := herdrSleep
+	HerdrRunCLI = fn
+	herdrSleep = func(time.Duration) {}
+	t.Cleanup(func() {
+		HerdrRunCLI = origRun
+		herdrSleep = origSleep
+	})
+}
 
 func stubHerdrDetected(t *testing.T, detected bool) {
 	t.Helper()
@@ -72,12 +97,27 @@ func TestHerdrInstallAutoDetectAndIdempotentReinstall(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(msg, "installed in: "+HerdrModDir(a)) {
+		if !strings.Contains(msg, "installed in: "+HerdrModDir(a)) || !strings.Contains(msg, "Next Prompt: Toggle floating card") {
 			t.Fatalf("unexpected message: %q", msg)
 		}
 		info, err := InspectHerdrMod(a)
 		if err != nil || info.Status != HerdrModInstalled {
 			t.Fatalf("InspectHerdrMod = (%+v, %v), want installed", info, err)
+		}
+		var modMeta struct {
+			Place   string `json:"place"`
+			Overlay struct {
+				Kind  string `json:"kind"`
+				Frame string `json:"frame"`
+				Key   string `json:"key"`
+				Keep  bool   `json:"keep"`
+			} `json:"overlay"`
+		}
+		if err := json.Unmarshal(testutil.MustReadRuntimeFile(t, filepath.Join(HerdrModDir(a), "mod.json")), &modMeta); err != nil {
+			t.Fatalf("unmarshal installed mod.json: %v", err)
+		}
+		if modMeta.Place != "none" || modMeta.Overlay.Kind != "window" || modMeta.Overlay.Frame != "none" || modMeta.Overlay.Key != "next-prompt-card" || !modMeta.Overlay.Keep {
+			t.Fatalf("unexpected installed mod.json contract: %+v", modMeta)
 		}
 	})
 
@@ -496,5 +536,452 @@ func TestHerdrRuntimeMaterialization(t *testing.T) {
 	}
 	if _, err := os.Lstat(a.Path("runtime/herdr-mod")); !os.IsNotExist(err) {
 		t.Fatalf("runtime/herdr-mod survived runtime uninstall: %v", err)
+	}
+}
+
+type herdrCLICall struct {
+	Home string
+	Args []string
+}
+
+func TestHerdrInstallAutoOpenFloatingCard(t *testing.T) {
+	t.Run("opens floating card when Herdr is running and card is not open", func(t *testing.T) {
+		a := testutil.RuntimeCLIApp(t)
+		customHome := filepath.Join(a.Home, "iso-herdr")
+		t.Setenv("HERDR_APP_HOME", customHome)
+		stubHerdrDetected(t, true)
+
+		var calls []herdrCLICall
+		stubHerdrCLI(t, func(herdrHome string, args []string, timeout time.Duration) HerdrCLIResult {
+			calls = append(calls, herdrCLICall{Home: herdrHome, Args: append([]string(nil), args...)})
+			if timeout <= 0 {
+				t.Errorf("expected positive timeout, got %v", timeout)
+			}
+			if reflect.DeepEqual(args, []string{"status"}) {
+				return HerdrCLIResult{Code: 0, Stdout: `{"layout":"main","floats":{},"overlays":["frame-welcome"],"errors":[]}`}
+			}
+			if reflect.DeepEqual(args, []string{"do", "mod.open", "--name", "next-prompt"}) {
+				// Files must already be written to disk before mod.open runs.
+				if _, err := os.Stat(filepath.Join(HerdrModDir(a), "mod.json")); err != nil {
+					t.Errorf("mod.json missing when mod.open ran: %v", err)
+				}
+				return HerdrCLIResult{Code: 0, Stdout: `{"ok":true}`}
+			}
+			t.Fatalf("unexpected herdr-app args: %v", args)
+			return HerdrCLIResult{Code: 1}
+		})
+
+		msg, err := installHerdrMod(a, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(msg, "floating card opened in running Herdr") {
+			t.Fatalf("unexpected message: %q", msg)
+		}
+		wantCalls := []herdrCLICall{
+			{Home: customHome, Args: []string{"status"}},
+			{Home: customHome, Args: []string{"do", "mod.open", "--name", "next-prompt"}},
+		}
+		if !reflect.DeepEqual(calls, wantCalls) {
+			t.Fatalf("herdr-app calls = %#v, want %#v", calls, wantCalls)
+		}
+	})
+
+	t.Run("does not toggle when floating card is already open across install and refresh", func(t *testing.T) {
+		a := testutil.RuntimeCLIApp(t)
+		customHome := filepath.Join(a.Home, "iso-herdr")
+		t.Setenv("HERDR_APP_HOME", customHome)
+
+		var calls []herdrCLICall
+		stubHerdrCLI(t, func(herdrHome string, args []string, _ time.Duration) HerdrCLIResult {
+			calls = append(calls, herdrCLICall{Home: herdrHome, Args: append([]string(nil), args...)})
+			if reflect.DeepEqual(args, []string{"status"}) {
+				return HerdrCLIResult{Code: 0, Stdout: `{"layout":"main","floats":{},"overlays":["frame-welcome","next-prompt"],"errors":[]}`}
+			}
+			t.Fatalf("must not invoke %v when card is already open", args)
+			return HerdrCLIResult{Code: 1}
+		})
+
+		msg, err := installHerdrMod(a, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(msg, "floating card already open in running Herdr") {
+			t.Fatalf("install message = %q", msg)
+		}
+
+		refreshMsg, didRefresh, err := refreshHerdrMod(a)
+		if err != nil || !didRefresh {
+			t.Fatalf("refreshHerdrMod = (%q, %v, %v), want refreshed", refreshMsg, didRefresh, err)
+		}
+		if !strings.Contains(refreshMsg, "floating card already open in running Herdr") {
+			t.Fatalf("refresh message = %q", refreshMsg)
+		}
+
+		wantCalls := []herdrCLICall{
+			{Home: customHome, Args: []string{"status"}},
+			{Home: customHome, Args: []string{"status"}},
+		}
+		if !reflect.DeepEqual(calls, wantCalls) {
+			t.Fatalf("herdr-app calls = %#v, want %#v", calls, wantCalls)
+		}
+	})
+
+	t.Run("does not open duplicate overlay when mounted as a layout floating block", func(t *testing.T) {
+		a := testutil.RuntimeCLIApp(t)
+		var calls []herdrCLICall
+		stubHerdrCLI(t, func(herdrHome string, args []string, _ time.Duration) HerdrCLIResult {
+			calls = append(calls, herdrCLICall{Home: herdrHome, Args: append([]string(nil), args...)})
+			if reflect.DeepEqual(args, []string{"status"}) {
+				return HerdrCLIResult{Code: 0, Stdout: `{"layout":"my-main","floats":{"next-prompt":{"edge":"bottom"}},"overlays":[],"errors":[]}`}
+			}
+			t.Fatalf("must not invoke %v when mounted in floats", args)
+			return HerdrCLIResult{Code: 1}
+		})
+
+		msg, err := installHerdrMod(a, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(msg, "floating card already open in running Herdr") {
+			t.Fatalf("unexpected message: %q", msg)
+		}
+		if len(calls) != 1 || !reflect.DeepEqual(calls[0].Args, []string{"status"}) {
+			t.Fatalf("unexpected calls: %#v", calls)
+		}
+	})
+
+	t.Run("refresh opens floating card when Herdr is running and card is closed", func(t *testing.T) {
+		a := testutil.RuntimeCLIApp(t)
+		// Initial install while Herdr is not running.
+		if _, err := installHerdrMod(a, true); err != nil {
+			t.Fatal(err)
+		}
+
+		var calls []herdrCLICall
+		stubHerdrCLI(t, func(herdrHome string, args []string, _ time.Duration) HerdrCLIResult {
+			calls = append(calls, herdrCLICall{Home: herdrHome, Args: append([]string(nil), args...)})
+			if reflect.DeepEqual(args, []string{"status"}) {
+				return HerdrCLIResult{Code: 0, Stdout: `{"layout":"main","floats":{},"overlays":[],"errors":[]}`}
+			}
+			if reflect.DeepEqual(args, []string{"do", "mod.open", "--name", "next-prompt"}) {
+				return HerdrCLIResult{Code: 0, Stdout: `{"ok":true}`}
+			}
+			t.Fatalf("unexpected args: %v", args)
+			return HerdrCLIResult{Code: 1}
+		})
+
+		out, err := testutil.CaptureStdout(t, func() error {
+			return Refresh(a, "herdr")
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out, "refreshed:") || !strings.Contains(out, "floating card opened in running Herdr") {
+			t.Fatalf("unexpected Refresh output:\n%s", out)
+		}
+		if len(calls) != 2 {
+			t.Fatalf("expected status + mod.open, got %#v", calls)
+		}
+	})
+
+	t.Run("retries mod.open briefly when freshly created mod folder is not indexed yet", func(t *testing.T) {
+		a := testutil.RuntimeCLIApp(t)
+		var openAttempts, sleeps int
+		stubHerdrCLI(t, func(_ string, args []string, _ time.Duration) HerdrCLIResult {
+			if reflect.DeepEqual(args, []string{"status"}) {
+				return HerdrCLIResult{Code: 0, Stdout: `{"overlays":[],"floats":{}}`}
+			}
+			if reflect.DeepEqual(args, []string{"do", "mod.open", "--name", "next-prompt"}) {
+				openAttempts++
+				if openAttempts < 3 {
+					return HerdrCLIResult{Code: 1, Stdout: `{"error":"no mod folder \"next-prompt\""}`}
+				}
+				return HerdrCLIResult{Code: 0, Stdout: `{"ok":true}`}
+			}
+			t.Fatalf("unexpected args: %v", args)
+			return HerdrCLIResult{Code: 1}
+		})
+		herdrSleep = func(d time.Duration) {
+			if d != herdrOpenRetryDelay {
+				t.Errorf("sleep delay = %v, want %v", d, herdrOpenRetryDelay)
+			}
+			sleeps++
+		}
+
+		msg, err := installHerdrMod(a, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(msg, "floating card opened in running Herdr") {
+			t.Fatalf("expected opened after retry, got %q", msg)
+		}
+		if openAttempts != 3 || sleeps != 2 {
+			t.Fatalf("openAttempts=%d sleeps=%d, want 3 and 2", openAttempts, sleeps)
+		}
+	})
+
+	t.Run("falls back to manual hint without failing when Herdr is not running, CLI absent, or command fails", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			runner HerdrCLIRunner
+		}{
+			{
+				name: "herdr not running",
+				runner: func(_ string, args []string, _ time.Duration) HerdrCLIResult {
+					if !reflect.DeepEqual(args, []string{"status"}) {
+						t.Fatalf("unexpected follow-up call %v when Herdr is not running", args)
+					}
+					return HerdrCLIResult{Code: 2, Stderr: "herdr-app: no Herdr window at .../herdr-app.sock: Connection refused"}
+				},
+			},
+			{
+				name: "CLI not found",
+				runner: func(_ string, args []string, _ time.Duration) HerdrCLIResult {
+					if !reflect.DeepEqual(args, []string{"status"}) {
+						t.Fatalf("unexpected follow-up call %v when CLI is absent", args)
+					}
+					return HerdrCLIResult{Code: -1, Err: exec.ErrNotFound}
+				},
+			},
+			{
+				name: "status returns invalid JSON",
+				runner: func(_ string, args []string, _ time.Duration) HerdrCLIResult {
+					if !reflect.DeepEqual(args, []string{"status"}) {
+						t.Fatalf("unexpected follow-up call %v on corrupt status", args)
+					}
+					return HerdrCLIResult{Code: 0, Stdout: "not-json"}
+				},
+			},
+			{
+				name: "mod.open exits nonzero",
+				runner: func(_ string, args []string, _ time.Duration) HerdrCLIResult {
+					if reflect.DeepEqual(args, []string{"status"}) {
+						return HerdrCLIResult{Code: 0, Stdout: `{"overlays":[],"floats":{}}`}
+					}
+					return HerdrCLIResult{Code: 1, Stdout: `{"error":"permission denied"}`}
+				},
+			},
+			{
+				name: "mod.open times out",
+				runner: func(_ string, args []string, _ time.Duration) HerdrCLIResult {
+					if reflect.DeepEqual(args, []string{"status"}) {
+						return HerdrCLIResult{Code: 0, Stdout: `{"overlays":[],"floats":{}}`}
+					}
+					return HerdrCLIResult{Code: -1, TimedOut: true}
+				},
+			},
+			{
+				name: "mod.open exceeds no-mod-folder retries",
+				runner: func(_ string, args []string, _ time.Duration) HerdrCLIResult {
+					if reflect.DeepEqual(args, []string{"status"}) {
+						return HerdrCLIResult{Code: 0, Stdout: `{"overlays":[],"floats":{}}`}
+					}
+					return HerdrCLIResult{Code: 1, Stdout: `{"error":"no mod folder \"next-prompt\""}`}
+				},
+			},
+			{
+				name: "runner returns unexpected error",
+				runner: func(_ string, _ []string, _ time.Duration) HerdrCLIResult {
+					return HerdrCLIResult{Code: -1, Err: errors.New("boom")}
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				a := testutil.RuntimeCLIApp(t)
+				stubHerdrCLI(t, tc.runner)
+				msg, err := installHerdrMod(a, true)
+				if err != nil {
+					t.Fatalf("installHerdrMod failed on %s: %v", tc.name, err)
+				}
+				if !strings.Contains(msg, herdrManualEnableHint) {
+					t.Fatalf("expected manual enable hint for %s, got %q", tc.name, msg)
+				}
+				info, err := InspectHerdrMod(a)
+				if err != nil || info.Status != HerdrModInstalled {
+					t.Fatalf("mod should still be installed: (%+v, %v)", info, err)
+				}
+			})
+		}
+	})
+}
+
+func TestHerdrUninstallClosesFloatingCard(t *testing.T) {
+	t.Run("closes mod.open overlay before removing files", func(t *testing.T) {
+		a := testutil.RuntimeCLIApp(t)
+		if _, err := installHerdrMod(a, true); err != nil {
+			t.Fatal(err)
+		}
+		modDir := HerdrModDir(a)
+
+		open := true
+		var calls []herdrCLICall
+		stubHerdrCLI(t, func(herdrHome string, args []string, _ time.Duration) HerdrCLIResult {
+			calls = append(calls, herdrCLICall{Home: herdrHome, Args: append([]string(nil), args...)})
+			// Mod files must still exist when closing the card so Herdr does not log reload errors.
+			if _, err := os.Stat(filepath.Join(modDir, "main.js")); err != nil {
+				t.Errorf("main.js was removed before closing overlay: %v", err)
+			}
+			if reflect.DeepEqual(args, []string{"status"}) {
+				if open {
+					return HerdrCLIResult{Code: 0, Stdout: `{"overlays":["frame-welcome","next-prompt"]}`}
+				}
+				return HerdrCLIResult{Code: 0, Stdout: `{"overlays":["frame-welcome"]}`}
+			}
+			if reflect.DeepEqual(args, []string{"do", "overlay.close", "--id", "mod-next-prompt"}) {
+				open = false
+				return HerdrCLIResult{Code: 0, Stdout: `{"ok":true}`}
+			}
+			t.Fatalf("unexpected args: %v", args)
+			return HerdrCLIResult{Code: 1}
+		})
+
+		msg, err := uninstallHerdrMod(a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(msg, "removed: "+modDir) || !strings.Contains(msg, "closed floating card in running Herdr") {
+			t.Fatalf("unexpected uninstall message: %q", msg)
+		}
+		if _, err := os.Lstat(modDir); !os.IsNotExist(err) {
+			t.Fatalf("mod dir still exists after uninstall: %v", err)
+		}
+		if len(calls) != 3 {
+			t.Fatalf("expected status + overlay.close + status, got %#v", calls)
+		}
+	})
+
+	t.Run("closes restart-restored keep:true overlay via mod.open replace + overlay.close", func(t *testing.T) {
+		a := testutil.RuntimeCLIApp(t)
+		if _, err := installHerdrMod(a, true); err != nil {
+			t.Fatal(err)
+		}
+		modDir := HerdrModDir(a)
+
+		// Simulate keep:true restored overlay with opaque ID "o1":
+		// first overlay.close(mod-next-prompt) is a no-op; mod.open replaces o1 with mod-next-prompt;
+		// second overlay.close(mod-next-prompt) closes it.
+		state := "kept_o1"
+		var calls [][]string
+		stubHerdrCLI(t, func(_ string, args []string, _ time.Duration) HerdrCLIResult {
+			calls = append(calls, append([]string(nil), args...))
+			switch {
+			case reflect.DeepEqual(args, []string{"status"}):
+				if state == "closed" {
+					return HerdrCLIResult{Code: 0, Stdout: `{"overlays":["frame-welcome"]}`}
+				}
+				return HerdrCLIResult{Code: 0, Stdout: `{"overlays":["next-prompt","frame-welcome"]}`}
+			case reflect.DeepEqual(args, []string{"do", "overlay.close", "--id", "mod-next-prompt"}):
+				if state == "mod_open" {
+					state = "closed"
+				}
+				return HerdrCLIResult{Code: 0, Stdout: `{"ok":true}`}
+			case reflect.DeepEqual(args, []string{"do", "mod.open", "--name", "next-prompt"}):
+				if state == "kept_o1" {
+					state = "mod_open"
+				}
+				return HerdrCLIResult{Code: 0, Stdout: `{"ok":true}`}
+			default:
+				t.Fatalf("unexpected args: %v", args)
+				return HerdrCLIResult{Code: 1}
+			}
+		})
+
+		msg, err := uninstallHerdrMod(a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(msg, "closed floating card in running Herdr") {
+			t.Fatalf("unexpected message: %q", msg)
+		}
+		if _, err := os.Lstat(modDir); !os.IsNotExist(err) {
+			t.Fatalf("mod dir still exists: %v", err)
+		}
+		want := [][]string{
+			{"status"},
+			{"do", "overlay.close", "--id", "mod-next-prompt"},
+			{"status"},
+			{"do", "mod.open", "--name", "next-prompt"},
+			{"do", "overlay.close", "--id", "mod-next-prompt"},
+			{"status"},
+		}
+		if !reflect.DeepEqual(calls, want) {
+			t.Fatalf("calls = %#v, want %#v", calls, want)
+		}
+	})
+
+	t.Run("uninstall succeeds without error when close command fails or card is already closed", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			runner HerdrCLIRunner
+		}{
+			{
+				name: "card not open",
+				runner: func(_ string, args []string, _ time.Duration) HerdrCLIResult {
+					if !reflect.DeepEqual(args, []string{"status"}) {
+						t.Fatalf("unexpected call %v when card is not open", args)
+					}
+					return HerdrCLIResult{Code: 0, Stdout: `{"overlays":["frame-welcome"]}`}
+				},
+			},
+			{
+				name: "overlay.close fails",
+				runner: func(_ string, args []string, _ time.Duration) HerdrCLIResult {
+					if reflect.DeepEqual(args, []string{"status"}) {
+						return HerdrCLIResult{Code: 0, Stdout: `{"overlays":["next-prompt"]}`}
+					}
+					return HerdrCLIResult{Code: 1, Stdout: `{"error":"window busy"}`}
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				a := testutil.RuntimeCLIApp(t)
+				if _, err := installHerdrMod(a, true); err != nil {
+					t.Fatal(err)
+				}
+				modDir := HerdrModDir(a)
+				stubHerdrCLI(t, tc.runner)
+
+				msg, err := uninstallHerdrMod(a)
+				if err != nil {
+					t.Fatalf("uninstall failed on %s: %v", tc.name, err)
+				}
+				if msg != "removed: "+modDir {
+					t.Fatalf("uninstall message = %q, want %q", msg, "removed: "+modDir)
+				}
+				if _, err := os.Lstat(modDir); !os.IsNotExist(err) {
+					t.Fatalf("mod dir still exists: %v", err)
+				}
+			})
+		}
+	})
+
+	t.Run("unmanaged mod directory never invokes herdr-app", func(t *testing.T) {
+		a := testutil.RuntimeCLIApp(t)
+		testutil.PutInstallFixture(t, filepath.Join(HerdrModDir(a), "main.js"), "// user mod\n", 0644)
+		stubHerdrCLI(t, func(_ string, args []string, _ time.Duration) HerdrCLIResult {
+			t.Fatalf("unmanaged uninstall must not invoke herdr-app: %v", args)
+			return HerdrCLIResult{Code: 1}
+		})
+		msg, err := uninstallHerdrMod(a)
+		if err != nil || !strings.Contains(msg, "unmanaged") {
+			t.Fatalf("uninstallHerdrMod = (%q, %v), want unmanaged skip", msg, err)
+		}
+	})
+}
+
+func TestWithEnvOverride(t *testing.T) {
+	base := []string{"FOO=1", "HERDR_APP_HOME=/old", "BAR=2", "HERDR_APP_HOME=/dup"}
+	got := withEnvOverride(base, "HERDR_APP_HOME", "/new")
+	want := []string{"FOO=1", "HERDR_APP_HOME=/new", "BAR=2"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("withEnvOverride replace = %#v, want %#v", got, want)
+	}
+	gotAppend := withEnvOverride([]string{"FOO=1"}, "HERDR_APP_HOME", "/added")
+	wantAppend := []string{"FOO=1", "HERDR_APP_HOME=/added"}
+	if !reflect.DeepEqual(gotAppend, wantAppend) {
+		t.Fatalf("withEnvOverride append = %#v, want %#v", gotAppend, wantAppend)
 	}
 }

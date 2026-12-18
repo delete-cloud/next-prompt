@@ -1,23 +1,24 @@
 {
-  "place": "bottom",
-  "size": 38,
+  "place": "none",
   "title": "Next Prompt",
   "overlay": {
     "kind": "window",
-    "width": 560,
-    "height": 46,
     "frame": "none",
-    "key": "next-prompt",
+    "at": {
+      "x": 480,
+      "y": 9999
+    },
+    "key": "next-prompt-card",
     "keep": true
   },
   "palette": [
     {
-      "title": "Next Prompt: Toggle floating bar",
+      "title": "Next Prompt: Toggle floating card",
       "command": "mod.open",
       "args": {
         "name": "next-prompt"
       },
-      "words": "suggestion prompt bar floating overlay"
+      "words": "suggestion prompt card floating overlay"
     },
     {
       "title": "Next Prompt: Insert suggestion",
