@@ -183,6 +183,11 @@ func TestInstallRespectsClaude(t *testing.T) {
 			!strings.Contains(string(data), "/opt/np/next-prompt") || strings.Contains(string(data), "/old/") {
 			t.Fatalf("out:\n%s\n%s", out, data)
 		}
+		out2 := f.run(t, nil, false)
+		if !strings.Contains(out2, "claude  up to date: "+f.claude+" (native=respect: skipped for Claude turns; still active for Grok/compat harnesses)") ||
+			strings.Contains(out2, "refreshed") {
+			t.Fatalf("unchanged second run out:\n%s", out2)
+		}
 	})
 	t.Run("grok compat installs claude", func(t *testing.T) {
 		f := newInstallFixture(t, "{}\n", "", true)

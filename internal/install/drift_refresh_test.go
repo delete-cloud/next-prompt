@@ -1,12 +1,14 @@
 package install
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/delete-cloud/next-prompt/internal/store"
 	"github.com/delete-cloud/next-prompt/internal/testutil"
@@ -737,8 +739,8 @@ func TestRefreshOnlyUpdatesAlreadyInstalledIntegrations(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(out, "runtime refreshed in:") || !strings.Contains(out, "codex   refreshed:") {
-			t.Fatalf("expected runtime + codex refresh, got:\n%s", out)
+		if !strings.Contains(out, "runtime refreshed in:") || !strings.Contains(out, "codex   up to date: "+codexHooks) {
+			t.Fatalf("expected runtime refresh + codex up to date, got:\n%s", out)
 		}
 		if rtInfo, err := InspectRuntime(a); err != nil || rtInfo.Status != RuntimeCurrent {
 			t.Fatalf("post-refresh InspectRuntime = (%+v, %v), want current", rtInfo, err)
@@ -754,4 +756,243 @@ func TestRefreshOnlyUpdatesAlreadyInstalledIntegrations(t *testing.T) {
 			t.Fatal("Refresh unexpectedly enabled lody_launchers")
 		}
 	})
+}
+
+func TestRefreshAndInstallUpToDateWordingAndNoOp(t *testing.T) {
+	a := testutil.ScratchApp(t)
+	t.Setenv("PASEO_HOME", filepath.Join(a.Home, ".paseo"))
+	t.Setenv("HERDR_APP_HOME", filepath.Join(a.Home, "herdr-home"))
+	t.Setenv("LODY_DATA_DIR", filepath.Join(a.Home, "lody-data"))
+	t.Setenv("NEXT_PROMPT_LODY_RUNTIMES", "")
+	t.Setenv("NEXT_PROMPT_LODY_ACP_BIN", "")
+	t.Setenv("APPDATA", filepath.Join(a.Home, "AppData", "Roaming"))
+
+	prevHerdrCLI := HerdrRunCLI
+	HerdrRunCLI = func(string, []string, time.Duration) HerdrCLIResult {
+		return HerdrCLIResult{Code: -1, Err: os.ErrNotExist}
+	}
+	t.Cleanup(func() { HerdrRunCLI = prevHerdrCLI })
+
+	exe1 := filepath.Join(a.Home, "bin-v1", "next-prompt")
+	exe2 := filepath.Join(a.Home, "bin-v2", "next-prompt")
+	if runtime.GOOS == "windows" {
+		exe1 += ".exe"
+		exe2 += ".exe"
+	}
+	testutil.PutInstallFixture(t, exe1, "stub1", 0755)
+	testutil.PutInstallFixture(t, exe2, "stub2", 0755)
+	t.Setenv("NEXT_PROMPT_BIN", exe1)
+
+	codexPath := filepath.Join(a.Home, ".codex", "hooks.json")
+	devinPath := devinHookPath(a.Home, runtime.GOOS, windowsAppData(a))
+	agyPath := filepath.Join(a.Home, ".gemini", "config", "hooks.json")
+	claudePath := filepath.Join(a.Home, ".claude", "settings.json")
+	testutil.PutInstallFixture(t, codexPath, `{"hooks":{}}`+"\n", 0600)
+	testutil.PutInstallFixture(t, devinPath, `{"hooks":{}}`+"\n", 0600)
+	testutil.PutInstallFixture(t, claudePath, `{"hooks":{}}`+"\n", 0600)
+	if err := os.MkdirAll(filepath.Dir(agyPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(a.Home, "herdr-home"), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Initial Install preserves fresh-install wording.
+	out, err := testutil.CaptureStdout(t, func() error {
+		return Install(a, "", false)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"runtime materialized in: " + a.Path("runtime"),
+		"codex   installed in: " + codexPath,
+		"devin   installed in: " + devinPath,
+		"agy     installed in: " + agyPath,
+		"herdr   installed in: " + HerdrModDir(a) + " (" + herdrManualEnableHint + ")",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("first Install missing %q:\n%s", want, out)
+		}
+	}
+
+	// Also opt in Claude hook under default native=respect to test ordinary Install re-run wording.
+	if _, err := testutil.CaptureStdout(t, func() error {
+		return Install(a, "claude", false)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Clear backups created during initial Install so we can assert no-op runs create none.
+	if err := os.RemoveAll(a.Path("backups")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Backdate mtimes so any rewrite is reliably detectable even on coarse-grained filesystems.
+	past := time.Now().Add(-2 * time.Minute).Truncate(time.Second)
+	rtSample := filepath.Join(a.Path("runtime"), "paseo-plugin", "paseo-plugin.json")
+	rtManifest := filepath.Join(a.Path("runtime"), runtimeManifestName)
+	herdrSample := filepath.Join(HerdrModDir(a), "main.js")
+	herdrManifest := filepath.Join(HerdrModDir(a), herdrModManifestName)
+	tracked := []string{codexPath, devinPath, agyPath, claudePath, rtSample, rtManifest, herdrSample, herdrManifest}
+	beforeBytes := make(map[string][]byte, len(tracked))
+	beforeInfos := make(map[string]os.FileInfo, len(tracked))
+	for _, p := range tracked {
+		if err := os.Chtimes(p, past, past); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		beforeBytes[p] = raw
+		beforeInfos[p] = info
+	}
+
+	// 2. Two consecutive Refresh runs with the same exe must report up to date, preserve mtime/content, and create no backups.
+	for i := 1; i <= 2; i++ {
+		out, err = testutil.CaptureStdout(t, func() error {
+			return Refresh(a, "")
+		})
+		if err != nil {
+			t.Fatalf("refresh #%d failed: %v", i, err)
+		}
+		for _, want := range []string{
+			"runtime up to date: " + a.Path("runtime") + "\n",
+			"codex   up to date: " + codexPath + "\n",
+			"devin   up to date: " + devinPath + "\n",
+			"agy     up to date: " + agyPath + "\n",
+			"claude  up to date: " + claudePath + "\n",
+			"lody    up to date\n",
+			"herdr   up to date: " + HerdrModDir(a) + " (" + herdrManualEnableHint + ")\n",
+		} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("refresh #%d missing %q:\n%s", i, want, out)
+			}
+		}
+		for _, forbidden := range []string{"refreshed", "reload Paseo", "restart T3", "backups:"} {
+			if strings.Contains(out, forbidden) {
+				t.Fatalf("refresh #%d unexpectedly contained %q:\n%s", i, forbidden, out)
+			}
+		}
+		if entries, err := os.ReadDir(a.Path("backups")); err == nil && len(entries) != 0 {
+			t.Fatalf("refresh #%d created unexpected backup entries: %v", i, entries)
+		}
+		for _, p := range tracked {
+			afterRaw, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			afterInfo, err := os.Stat(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(beforeBytes[p], afterRaw) {
+				t.Fatalf("refresh #%d modified bytes of %s", i, p)
+			}
+			if !afterInfo.ModTime().Equal(beforeInfos[p].ModTime()) {
+				t.Fatalf("refresh #%d changed mtime of %s: got %v, want %v", i, p, afterInfo.ModTime(), beforeInfos[p].ModTime())
+			}
+			if !os.SameFile(beforeInfos[p], afterInfo) {
+				t.Fatalf("refresh #%d replaced inode of %s", i, p)
+			}
+		}
+	}
+
+	// 3. Ordinary repeat Install with same exe also reports up to date (without breaking native=respect note).
+	out, err = testutil.CaptureStdout(t, func() error {
+		return Install(a, "", false)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"runtime up to date: " + a.Path("runtime") + "\n",
+		"codex   up to date: " + codexPath + "\n",
+		"devin   up to date: " + devinPath + "\n",
+		"agy     up to date: " + agyPath + "\n",
+		"claude  up to date: " + claudePath + " (native=respect: skipped for Claude turns; still active for Grok/compat harnesses)\n",
+		"herdr   up to date: " + HerdrModDir(a) + " (" + herdrManualEnableHint + ")\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("repeat Install missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "refreshed") {
+		t.Fatalf("repeat unchanged Install should not say refreshed:\n%s", out)
+	}
+
+	// 4. Version-only bump (same exe, unchanged assets) still reports runtime & herdr as up to date.
+	prevVersion := BuildVersion
+	BuildVersion = "9.9.9-test"
+	t.Cleanup(func() { BuildVersion = prevVersion })
+	out, err = testutil.CaptureStdout(t, func() error {
+		return Refresh(a, "runtime,herdr")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "runtime up to date: "+a.Path("runtime")+"\n") ||
+		!strings.Contains(out, "herdr   up to date: "+HerdrModDir(a)+" ("+herdrManualEnableHint+")\n") ||
+		strings.Contains(out, "refreshed") || strings.Contains(out, "reload Paseo") {
+		t.Fatalf("version-only Refresh should stay up to date:\n%s", out)
+	}
+	BuildVersion = prevVersion
+
+	// 5. Changing exe triggers refreshed for runtime and all hooks, while unchanged herdr stays up to date.
+	t.Setenv("NEXT_PROMPT_BIN", exe2)
+	out, err = testutil.CaptureStdout(t, func() error {
+		return Refresh(a, "")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"runtime refreshed in: " + a.Path("runtime") + " (reload Paseo / restart T3 if active)\n",
+		"codex   refreshed: " + codexPath + "\n",
+		"devin   refreshed: " + devinPath + "\n",
+		"agy     refreshed: " + agyPath + "\n",
+		"claude  refreshed: " + claudePath + "\n",
+		"herdr   up to date: " + HerdrModDir(a) + " (" + herdrManualEnableHint + ")\n",
+		"backups: ",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("exe-changed Refresh missing %q:\n%s", want, out)
+		}
+	}
+
+	// 6. Outdated herdr mod asset triggers refreshed on Refresh, then up to date on next Refresh.
+	_, hManifest, _, err := readHerdrManifestWithState(a)
+	if err != nil || hManifest == nil {
+		t.Fatalf("readHerdrManifestWithState = (%v, %v)", hManifest, err)
+	}
+	staleHerdr := []byte("// stale herdr main\n")
+	if err := os.WriteFile(herdrSample, staleHerdr, 0644); err != nil {
+		t.Fatal(err)
+	}
+	hManifest.Files["main.js"] = store.SHA256Hex(staleHerdr)
+	writeManifestFile(t, herdrManifest, hManifest)
+
+	out, err = testutil.CaptureStdout(t, func() error {
+		return Refresh(a, "herdr")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "herdr   refreshed: "+HerdrModDir(a)+" ("+herdrManualEnableHint+")\n") {
+		t.Fatalf("outdated herdr Refresh should say refreshed:\n%s", out)
+	}
+	out, err = testutil.CaptureStdout(t, func() error {
+		return Refresh(a, "herdr")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "herdr   up to date: "+HerdrModDir(a)+" ("+herdrManualEnableHint+")\n") {
+		t.Fatalf("second herdr Refresh should say up to date:\n%s", out)
+	}
 }

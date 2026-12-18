@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -194,11 +195,12 @@ func materializeRuntime(a store.App, exe string) error {
 		return err
 	}
 	defer lock.Close()
-	return materializeRuntimeLocked(a, exe)
+	_, err = materializeRuntimeLocked(a, exe)
+	return err
 }
 
-func materializeRuntimeLocked(a store.App, exe string) error {
-	return materializeRuntimeFor(a, exe, runtime.GOOS)
+func materializeRuntimeLocked(a store.App, exe string) (bool, error) {
+	return materializeRuntimeForWithStatus(a, exe, runtime.GOOS)
 }
 
 type runtimeAssetState struct {
@@ -636,9 +638,9 @@ func indexPlannedByLower(planned map[string]struct{}) map[string][]string {
 	return idx
 }
 
-func pruneObsoleteRuntimeFiles(a store.App, existing *runtimeManifest, planned map[string]struct{}) (map[string]string, error) {
+func pruneObsoleteRuntimeFiles(a store.App, existing *runtimeManifest, planned map[string]struct{}) (map[string]string, bool, error) {
 	if !isManagedManifest(existing) {
-		return nil, nil
+		return nil, false, nil
 	}
 	// Caller has already bound a.Data before reading existing, so do not re-resolve symlinks here.
 	anchor := a.Data
@@ -646,6 +648,7 @@ func pruneObsoleteRuntimeFiles(a store.App, existing *runtimeManifest, planned m
 	plannedByLower := indexPlannedByLower(planned)
 	kept := make(map[string]string)
 	dirs := map[string]struct{}{}
+	pruned := false
 	var errs []error
 	for name, expectedHash := range existing.Files {
 		clean := path.Clean(name)
@@ -675,6 +678,7 @@ func pruneObsoleteRuntimeFiles(a store.App, existing *runtimeManifest, planned m
 			continue
 		}
 		if removed {
+			pruned = true
 			for dir := path.Dir(clean); dir != "." && dir != "/"; dir = path.Dir(dir) {
 				dirs[dir] = struct{}{}
 			}
@@ -695,26 +699,31 @@ func pruneObsoleteRuntimeFiles(a store.App, existing *runtimeManifest, planned m
 			errs = append(errs, fmt.Errorf("prune empty runtime directory %s: %w", d, err))
 		}
 	}
-	return kept, errors.Join(errs...)
+	return kept, pruned, errors.Join(errs...)
 }
 
 func materializeRuntimeFor(a store.App, exe, goos string) error {
+	_, err := materializeRuntimeForWithStatus(a, exe, goos)
+	return err
+}
+
+func materializeRuntimeForWithStatus(a store.App, exe, goos string) (bool, error) {
 	if err := os.MkdirAll(a.Data, 0700); err != nil {
-		return err
+		return false, err
 	}
 	a = bindRuntimeApp(a)
 	existing, manifestState, err := readRuntimeManifestWithState(a)
 	if err != nil {
-		return err
+		return false, err
 	}
 	planned, err := planRuntimeAssetsFor(exe, goos)
 	if err != nil {
-		return err
+		return false, err
 	}
 	for i := range planned {
 		state, err := checkRuntimeAssetWritable(a, planned[i].name, planned[i].data, existing)
 		if err != nil {
-			return err
+			return false, err
 		}
 		planned[i].state = state
 	}
@@ -724,29 +733,43 @@ func materializeRuntimeFor(a store.App, exe, goos string) error {
 		Files:   make(map[string]string, len(planned)),
 	}
 	plannedNames := make(map[string]struct{}, len(planned))
+	changed := false
 	for _, asset := range planned {
 		if beforeRuntimeFileWrite != nil {
 			beforeRuntimeFileWrite(asset.name, a.Path(filepath.FromSlash("runtime/"+asset.name)))
 		}
-		if err := writeRuntimeFile(a, asset.name, asset.data, asset.mode, asset.state); err != nil {
-			return err
+		wrote, err := writeRuntimeFile(a, asset.name, asset.data, asset.mode, asset.state)
+		if err != nil {
+			return false, err
+		}
+		if wrote {
+			changed = true
 		}
 		manifest.Files[asset.name] = store.SHA256Hex(asset.data)
 		plannedNames[path.Clean(asset.name)] = struct{}{}
 	}
-	keptObsolete, pruneErr := pruneObsoleteRuntimeFiles(a, existing, plannedNames)
+	keptObsolete, pruned, pruneErr := pruneObsoleteRuntimeFiles(a, existing, plannedNames)
+	if pruned {
+		changed = true
+	}
 	for name, hash := range keptObsolete {
 		manifest.Files[name] = hash
 	}
+	if existing == nil || !maps.Equal(existing.Files, manifest.Files) {
+		changed = true
+	}
 	encoded, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
-		return errors.Join(err, pruneErr)
+		return false, errors.Join(err, pruneErr)
 	}
 	if beforeRuntimeFileWrite != nil {
 		beforeRuntimeFileWrite(runtimeManifestName, a.Path(filepath.FromSlash("runtime/"+runtimeManifestName)))
 	}
-	writeErr := writeRuntimeFile(a, runtimeManifestName, append(encoded, '\n'), 0600, manifestState)
-	return errors.Join(writeErr, pruneErr)
+	_, writeErr := writeRuntimeFile(a, runtimeManifestName, append(encoded, '\n'), 0600, manifestState)
+	if err := errors.Join(writeErr, pruneErr); err != nil {
+		return false, err
+	}
+	return changed, nil
 }
 
 // removeRuntimeLocked removes only files recorded in runtime/.manifest.json whose current SHA-256
@@ -860,15 +883,15 @@ func verifyRuntimeFileState(target string, expected runtimeAssetState) (os.FileI
 	return info, current, nil
 }
 
-func writeRuntimeFile(a store.App, name string, data []byte, mode os.FileMode, expected runtimeAssetState) error {
+func writeRuntimeFile(a store.App, name string, data []byte, mode os.FileMode, expected runtimeAssetState) (bool, error) {
 	relative := "runtime/" + name
 	if _, err := verifyRuntimeAncestors(a, relative, true, nil); err != nil {
-		return err
+		return false, err
 	}
 	target := a.Path(filepath.FromSlash(relative))
 	info, current, err := verifyRuntimeFileState(target, expected)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if expected.existed {
 		sameMode := info.Mode() == mode
@@ -877,29 +900,32 @@ func writeRuntimeFile(a store.App, name string, data []byte, mode os.FileMode, e
 			sameMode = info.Mode().Perm()&0200 == mode&0200
 		}
 		if sameMode && bytes.Equal(current, data) {
-			return nil
+			return false, nil
 		}
 	}
 	staged, err := platform.StagedFile(target, data, mode)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer os.Remove(staged)
 	if !expected.existed {
 		// Atomic link fails if a file appeared concurrently, so an unexpected file is never replaced.
 		if err := os.Link(staged, target); err != nil {
 			if errors.Is(err, os.ErrExist) {
-				return fmt.Errorf("runtime asset %s appeared concurrently; move or remove it before reinstalling", target)
+				return false, fmt.Errorf("runtime asset %s appeared concurrently; move or remove it before reinstalling", target)
 			}
-			return err
+			return false, err
 		}
-		return nil
+		return true, nil
 	}
 	if _, err := verifyRuntimeAncestors(a, relative, false, nil); err != nil {
-		return err
+		return false, err
 	}
 	if _, _, err := verifyRuntimeFileState(target, expected); err != nil {
-		return err
+		return false, err
 	}
-	return platform.ReplaceFile(staged, target)
+	if err := platform.ReplaceFile(staged, target); err != nil {
+		return false, err
+	}
+	return true, nil
 }

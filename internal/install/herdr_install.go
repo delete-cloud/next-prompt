@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path"
@@ -479,14 +480,14 @@ func verifyHerdrFileState(target string, expected runtimeAssetState) (os.FileInf
 	return info, current, nil
 }
 
-func writeHerdrModFile(a store.App, name string, data []byte, mode os.FileMode, expected runtimeAssetState) error {
+func writeHerdrModFile(a store.App, name string, data []byte, mode os.FileMode, expected runtimeAssetState) (bool, error) {
 	if _, err := verifyHerdrAncestors(a, name, true, nil); err != nil {
-		return err
+		return false, err
 	}
 	target := filepath.Join(HerdrModDir(a), filepath.FromSlash(name))
 	info, current, err := verifyHerdrFileState(target, expected)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if expected.existed {
 		sameMode := info.Mode() == mode
@@ -494,30 +495,33 @@ func writeHerdrModFile(a store.App, name string, data []byte, mode os.FileMode, 
 			sameMode = info.Mode().Perm()&0200 == mode&0200
 		}
 		if sameMode && bytes.Equal(current, data) {
-			return nil
+			return false, nil
 		}
 	}
 	staged, err := platform.StagedFile(target, data, mode)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer os.Remove(staged)
 	if !expected.existed {
 		if err := os.Link(staged, target); err != nil {
 			if errors.Is(err, os.ErrExist) {
-				return fmt.Errorf("herdr mod file %s appeared concurrently; move or remove it before reinstalling", target)
+				return false, fmt.Errorf("herdr mod file %s appeared concurrently; move or remove it before reinstalling", target)
 			}
-			return err
+			return false, err
 		}
-		return nil
+		return true, nil
 	}
 	if _, err := verifyHerdrAncestors(a, name, false, nil); err != nil {
-		return err
+		return false, err
 	}
 	if _, _, err := verifyHerdrFileState(target, expected); err != nil {
-		return err
+		return false, err
 	}
-	return platform.ReplaceFile(staged, target)
+	if err := platform.ReplaceFile(staged, target); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // Test hook invoked right before acquiring herdrInstallLockName during Refresh.
@@ -583,19 +587,30 @@ func installOrRefreshHerdrMod(a store.App, explicit, refreshOnly bool) (string, 
 		Files:   make(map[string]string, len(planned)),
 	}
 	plannedNames := make(map[string]struct{}, len(planned))
+	changed := false
 	for _, asset := range planned {
 		if beforeHerdrFileWrite != nil {
 			beforeHerdrFileWrite(asset.name, filepath.Join(modDir, filepath.FromSlash(asset.name)))
 		}
-		if err := writeHerdrModFile(a, asset.name, asset.data, asset.mode, asset.state); err != nil {
+		wrote, err := writeHerdrModFile(a, asset.name, asset.data, asset.mode, asset.state)
+		if err != nil {
 			return "", false, err
+		}
+		if wrote {
+			changed = true
 		}
 		manifest.Files[asset.name] = store.SHA256Hex(asset.data)
 		plannedNames[path.Clean(asset.name)] = struct{}{}
 	}
-	keptObsolete, pruneErr := pruneObsoleteHerdrFiles(a, modDir, existing, plannedNames)
+	keptObsolete, pruned, pruneErr := pruneObsoleteHerdrFiles(a, modDir, existing, plannedNames)
+	if pruned {
+		changed = true
+	}
 	for name, hash := range keptObsolete {
 		manifest.Files[name] = hash
+	}
+	if existing == nil || !maps.Equal(existing.Files, manifest.Files) {
+		changed = true
 	}
 	encoded, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
@@ -604,31 +619,42 @@ func installOrRefreshHerdrMod(a store.App, explicit, refreshOnly bool) (string, 
 	if beforeHerdrFileWrite != nil {
 		beforeHerdrFileWrite(herdrModManifestName, filepath.Join(modDir, herdrModManifestName))
 	}
-	writeErr := writeHerdrModFile(a, herdrModManifestName, append(encoded, '\n'), 0600, manifestState)
+	_, writeErr := writeHerdrModFile(a, herdrModManifestName, append(encoded, '\n'), 0600, manifestState)
 	if err := errors.Join(writeErr, pruneErr); err != nil {
 		return "", false, err
 	}
 	_ = lock.Close()
 	lock = nil
 
+	verb := "up to date"
+	if changed {
+		if refreshOnly {
+			verb = "refreshed"
+		} else {
+			verb = "installed in"
+		}
+	}
+	var note string
 	switch ensureHerdrFloatingCardOpen(HerdrAppHome(a)) {
 	case herdrCardOpened:
-		return "installed in: " + modDir + " (floating card opened in running Herdr)", true, nil
+		note = "floating card opened in running Herdr"
 	case herdrCardAlreadyOpen:
-		return "installed in: " + modDir + " (floating card already open in running Herdr)", true, nil
+		note = "floating card already open in running Herdr"
 	default:
-		return "installed in: " + modDir + " (" + herdrManualEnableHint + ")", true, nil
+		note = herdrManualEnableHint
 	}
+	return verb + ": " + modDir + " (" + note + ")", true, nil
 }
 
-func pruneObsoleteHerdrFiles(a store.App, modDir string, existing *runtimeManifest, planned map[string]struct{}) (map[string]string, error) {
+func pruneObsoleteHerdrFiles(a store.App, modDir string, existing *runtimeManifest, planned map[string]struct{}) (map[string]string, bool, error) {
 	if !isManagedManifest(existing) {
-		return nil, nil
+		return nil, false, nil
 	}
 	anchor := HerdrAppHome(a)
 	plannedByLower := indexPlannedByLower(planned)
 	kept := make(map[string]string)
 	dirs := map[string]struct{}{}
+	pruned := false
 	var errs []error
 	for name, expectedHash := range existing.Files {
 		clean := path.Clean(name)
@@ -658,6 +684,7 @@ func pruneObsoleteHerdrFiles(a store.App, modDir string, existing *runtimeManife
 			continue
 		}
 		if removed {
+			pruned = true
 			for dir := path.Dir(clean); dir != "." && dir != "/"; dir = path.Dir(dir) {
 				dirs[dir] = struct{}{}
 			}
@@ -678,7 +705,7 @@ func pruneObsoleteHerdrFiles(a store.App, modDir string, existing *runtimeManife
 			errs = append(errs, fmt.Errorf("prune empty herdr directory %s: %w", d, err))
 		}
 	}
-	return kept, errors.Join(errs...)
+	return kept, pruned, errors.Join(errs...)
 }
 
 // herdrGeneratedFiles are editor-support files Herdr itself writes inside a mod directory.
