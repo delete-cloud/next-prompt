@@ -1298,6 +1298,46 @@ try {
 						"settings_logic excludes redacted model IDs from selectable choices",
 					);
 
+					// 5b. Model dropdown state: splits :nothink, includes current model before fetch, switches to custom for fallback chains
+					const parsedNothink = settingsLogic.splitNothink("deepseek/deepseek-flash:nothink");
+					const parsedChain = settingsLogic.splitNothink("deepseek/deepseek-flash:nothink, magpie:auto/gpt-6-luna:nothink");
+					check(
+						parsedNothink.base === "deepseek/deepseek-flash" &&
+							parsedNothink.nothink === true &&
+							parsedNothink.isMulti === false &&
+							parsedChain.isMulti === true &&
+							settingsLogic.composeModelValue("deepseek/deepseek-flash", true) === "deepseek/deepseek-flash:nothink" &&
+							settingsLogic.composeModelValue("deepseek/deepseek-flash:nothink", false) === "deepseek/deepseek-flash",
+						"settings_logic splits and composes :nothink and detects comma fallback chains",
+					);
+					const ddSingle = settingsLogic.buildModelDropdownState(
+						"deepseek/deepseek-flash:nothink",
+						[{ id: "deepseek/deepseek-flash", display_id: "magpie:deepseek/deepseek-flash", display_name: "DeepSeek Flash" }],
+						false,
+					);
+					const ddPrefetch = settingsLogic.buildModelDropdownState("deepseek/deepseek-flash:nothink", [], false);
+					const ddChain = settingsLogic.buildModelDropdownState(
+						"deepseek/deepseek-flash:nothink, magpie:auto/gpt-6-luna:nothink",
+						[{ id: "deepseek/deepseek-flash", display_id: "magpie:deepseek/deepseek-flash", display_name: "" }],
+						false,
+					);
+					check(
+						ddSingle.selectedValue === "deepseek/deepseek-flash" &&
+							ddSingle.options.length === 2 &&
+							ddSingle.options[1].value === settingsLogic.CUSTOM_MODEL_SENTINEL &&
+							ddPrefetch.selectedValue === "deepseek/deepseek-flash" &&
+							ddPrefetch.options[0].value === "deepseek/deepseek-flash" &&
+							ddChain.selectedValue === settingsLogic.CUSTOM_MODEL_SENTINEL,
+						"settings_logic builds unified Model dropdown with current model and Custom / fallback option",
+					);
+					check(
+						settingsLogic.canAutoFetchModels("magpie", customStatus) === true &&
+							settingsLogic.canAutoFetchModels("custom", customStatus) === true &&
+							settingsLogic.canAutoFetchModels("openai", customStatus) === true &&
+							settingsLogic.canAutoFetchModels("deepseek", customStatus) === false,
+						"settings_logic auto-fetches models only when provider credentials or local gateway are ready",
+					);
+
 					// 5. Delayed async RPC completion is rejected after host generation increments
 					let currentHostGen = 1;
 					let appliedHost = "host-b";

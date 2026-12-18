@@ -30,8 +30,12 @@ import {
   settingsToggle,
 } from "../shared/settings";
 import {
+  buildModelDropdownState,
   buildSaveRequest,
+  canAutoFetchModels,
   CLAUDE_POLICY_OPTIONS,
+  composeModelValue,
+  CUSTOM_MODEL_SENTINEL,
   describeKeyHint,
   describeStatusHint,
   hasOriginChange,
@@ -46,6 +50,7 @@ import {
   reconcileClearApiKey,
   reconcileClearApiKeyOnRefresh,
   selectableModelChoices,
+  splitNothink,
 } from "./settings_logic";
 
 const HOMEBREW_INSTALL_CMD = "brew install --cask delete-cloud/tap/next-prompt";
@@ -78,9 +83,11 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
   const [clearApiKey, setClearApiKey] = useState(false);
   const [dualAuth, setDualAuth] = useState(false);
   const [model, setModel] = useState("deepseek-chat");
+  const [customModelMode, setCustomModelMode] = useState(false);
   const [fetchedModels, setFetchedModels] = useState<ModelChoice[]>([]);
   const [modelsError, setModelsError] = useState<string | null>(null);
   const [fetchingModels, setFetchingModels] = useState(false);
+  const [showSaveWithoutTest, setShowSaveWithoutTest] = useState(false);
 
   const apiKeyInputRef = useRef<SettingsInputHandle | null>(null);
   const baseUrlInputRef = useRef<SettingsInputHandle | null>(null);
@@ -92,10 +99,59 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
   // providerGenRef increments on every host or provider change so slow model listings cannot leak across providers.
   const providerGenRef = useRef(0);
 
+  const fetchModelsForProvider = useCallback(
+    async (targetProvider: ProviderId, opts: { silent: boolean }) => {
+      const hostGen = hostGenRef.current;
+      const providerGen = providerGenRef.current;
+      setFetchingModels(true);
+      setModelsError(null);
+      try {
+        const res = await runListModels({ provider: targetProvider });
+        if (isStaleGeneration(hostGenRef.current, hostGen) || isStaleGeneration(providerGenRef.current, providerGen)) {
+          return;
+        }
+        if (!res.ok) {
+          setFetchedModels([]);
+          if (!opts.silent) {
+            setModelsError(res.error);
+            toast.error(res.error);
+          }
+          return;
+        }
+        const selectable = selectableModelChoices(res.models);
+        setFetchedModels(selectable);
+        if (selectable.length === 0 && !opts.silent) {
+          setModelsError(
+            res.models.length > 0
+              ? "Returned model IDs were excluded because they contained credential text; enter a model ID manually."
+              : "Provider returned no models.",
+          );
+        } else if (selectable.length > 0 && !opts.silent) {
+          toast.show(`Loaded ${selectable.length} model(s)`, { variant: "info" });
+        }
+      } catch (error) {
+        if (isStaleGeneration(hostGenRef.current, hostGen) || isStaleGeneration(providerGenRef.current, providerGen)) {
+          return;
+        }
+        if (!opts.silent) {
+          const msg = error instanceof Error ? error.message : String(error);
+          setModelsError(msg);
+          toast.error(msg);
+        }
+      } finally {
+        if (!isStaleGeneration(hostGenRef.current, hostGen) && !isStaleGeneration(providerGenRef.current, providerGen)) {
+          setFetchingModels(false);
+        }
+      }
+    },
+    [runListModels, toast],
+  );
+
   const syncFormForProvider = useCallback(
     (nextProvider: ProviderId, nextStatus: CoreStatus | null) => {
       providerGenRef.current += 1;
       const form = initialFormForProvider(nextProvider, nextStatus);
+      const parsed = splitNothink(form.model);
       setProvider(form.provider);
       setProtocol(form.protocol);
       setBaseUrl(form.baseUrl);
@@ -105,15 +161,21 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
       setClearApiKey(false);
       setDualAuth(form.dualAuth);
       setModel(form.model);
+      setCustomModelMode(parsed.isMulti);
       setFetchedModels([]);
       setModelsError(null);
       setFetchingModels(false);
+      setShowSaveWithoutTest(false);
 
       baseUrlInputRef.current?.replaceText(form.baseUrl);
       apiKeyInputRef.current?.replaceText("");
       modelInputRef.current?.replaceText(form.model);
+
+      if (canAutoFetchModels(nextProvider, nextStatus)) {
+        void fetchModelsForProvider(nextProvider, { silent: true });
+      }
     },
-    [],
+    [fetchModelsForProvider],
   );
 
   const loadSnapshot = useCallback(async () => {
@@ -156,6 +218,8 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
     setProbeError(null);
     setSaveMessage(null);
     setSaveError(null);
+    setShowSaveWithoutTest(false);
+    setCustomModelMode(false);
     apiKeyInputRef.current?.replaceText("");
     void loadSnapshot();
   }, [host.id, loadSnapshot]);
@@ -169,14 +233,12 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
     () => PROVIDER_PRESETS.map((preset) => ({ label: preset.label, value: preset.id })),
     [],
   );
-  const modelSelectOptions = useMemo(
-    () =>
-      selectableModelChoices(fetchedModels).map((item) => ({
-        label: item.display_name && item.display_name !== item.id ? `${item.id} (${item.display_name})` : item.id,
-        value: item.id,
-      })),
-    [fetchedModels],
+  const parsedModel = useMemo(() => splitNothink(model), [model]);
+  const modelDropdown = useMemo(
+    () => buildModelDropdownState(model, fetchedModels, customModelMode),
+    [model, fetchedModels, customModelMode],
   );
+  const showCustomModelInput = customModelMode || parsedModel.isMulti || !parsedModel.base;
 
   const handleCopy = useCallback(
     async (text: string, label: string) => {
@@ -292,49 +354,12 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
   );
 
   const handleFetchModels = useCallback(async () => {
-    const hostGen = hostGenRef.current;
-    const providerGen = providerGenRef.current;
-    setFetchingModels(true);
-    setModelsError(null);
-    try {
-      const res = await runListModels({ provider });
-      if (isStaleGeneration(hostGenRef.current, hostGen) || isStaleGeneration(providerGenRef.current, providerGen)) {
-        return;
-      }
-      if (!res.ok) {
-        setFetchedModels([]);
-        setModelsError(res.error);
-        toast.error(res.error);
-        return;
-      }
-      const selectable = selectableModelChoices(res.models);
-      setFetchedModels(selectable);
-      if (selectable.length === 0) {
-        setModelsError(
-          res.models.length > 0
-            ? "Returned model IDs were excluded because they contained credential text; enter a model ID manually."
-            : "Provider returned no models.",
-        );
-      } else {
-        toast.show(`Loaded ${selectable.length} model(s)`, { variant: "info" });
-      }
-    } catch (error) {
-      if (isStaleGeneration(hostGenRef.current, hostGen) || isStaleGeneration(providerGenRef.current, providerGen)) {
-        return;
-      }
-      const msg = error instanceof Error ? error.message : String(error);
-      setModelsError(msg);
-      toast.error(msg);
-    } finally {
-      if (!isStaleGeneration(hostGenRef.current, hostGen) && !isStaleGeneration(providerGenRef.current, providerGen)) {
-        setFetchingModels(false);
-      }
-    }
-  }, [provider, runListModels, toast]);
+    await fetchModelsForProvider(provider, { silent: false });
+  }, [fetchModelsForProvider, provider]);
 
   const handleSave = useCallback(
     async (skipProbe: boolean) => {
-      const currentModel = modelInputRef.current?.getText() ?? model;
+      const currentModel = showCustomModelInput ? (modelInputRef.current?.getText() ?? model) : model;
       const currentBaseUrl = baseUrlInputRef.current?.getText() ?? baseUrl;
       const currentApiKey = apiKeyInputRef.current?.getText() ?? apiKey;
 
@@ -366,6 +391,7 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
         if (res.ok) {
           setSnapshot(res.settings);
           setSaveMessage(res.message);
+          setShowSaveWithoutTest(false);
           setApiKey("");
           setClearApiKey(false);
           apiKeyInputRef.current?.replaceText("");
@@ -376,18 +402,35 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
         } else {
           applyRefreshedSnapshot(res.settings);
           setSaveError(res.message);
+          if (!skipProbe) setShowSaveWithoutTest(true);
           toast.error(res.message);
         }
       } catch (error) {
         if (isStaleGeneration(hostGenRef.current, hostGen)) return;
         const msg = error instanceof Error ? error.message : String(error);
         setSaveError(msg);
+        if (!skipProbe) setShowSaveWithoutTest(true);
         toast.error(msg);
       } finally {
         if (!isStaleGeneration(hostGenRef.current, hostGen)) setBusy(false);
       }
     },
-    [apiKey, applyRefreshedSnapshot, baseUrl, clearApiKey, dualAuth, model, pinnedBaseUrl, protocol, provider, runSave, status, syncFormForProvider, toast],
+    [
+      apiKey,
+      applyRefreshedSnapshot,
+      baseUrl,
+      clearApiKey,
+      dualAuth,
+      model,
+      pinnedBaseUrl,
+      protocol,
+      provider,
+      runSave,
+      showCustomModelInput,
+      status,
+      syncFormForProvider,
+      toast,
+    ],
   );
 
   const handleClaudePolicyChange = useCallback(
@@ -603,46 +646,69 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
               }}
             />
           ) : null}
-          <SettingsInput
-            ref={modelInputRef}
+          <SettingsSelect
             label="Model"
             hint={
               status.models_env
                 ? `Note: ${status.models_env} is set on ${host.label} and overrides the saved model until unset.`
-                : "Model ID (append :nothink to skip reasoning, or separate fallback models with commas)."
+                : fetchingModels
+                  ? "Loading models from provider..."
+                  : "Choose a fast model, or select Custom / fallback chain."
             }
-            initialValue={model}
-            placeholder={preset.suggestedModel}
+            error={modelsError}
+            value={modelDropdown.selectedValue}
+            options={modelDropdown.options}
             disabled={busy}
-            onChangeText={(text) => {
-              setModel(text);
+            onValueChange={(picked) => {
               setSaveError(null);
+              setShowSaveWithoutTest(false);
+              if (picked === CUSTOM_MODEL_SENTINEL) {
+                setCustomModelMode(true);
+                modelInputRef.current?.replaceText(model);
+                return;
+              }
+              const nextModel = composeModelValue(picked, parsedModel.nothink);
+              setCustomModelMode(false);
+              setModel(nextModel);
+              modelInputRef.current?.replaceText(nextModel);
             }}
           />
-          <SettingsAction
-            label="Fetch models from provider"
-            hint="Query available model IDs using the saved or environment credentials on this host."
-            error={modelsError}
-            actionLabel={fetchingModels ? "Loading..." : "Fetch"}
-            disabled={busy || fetchingModels}
-            onPress={() => void handleFetchModels()}
-          />
-          {modelSelectOptions.length > 0 ? (
-            <SettingsSelect
-              label="Choose fetched model"
-              hint="Selecting a model fills the Model field above."
-              value={modelSelectOptions.some((o) => o.value === model) ? model : ""}
-              options={
-                modelSelectOptions.some((o) => o.value === model)
-                  ? modelSelectOptions
-                  : [{ label: "Select a model...", value: "" }, ...modelSelectOptions]
-              }
+          {!showCustomModelInput && parsedModel.base ? (
+            <SettingsSwitch
+              label="Disable reasoning (:nothink)"
+              hint="Skip reasoning tokens for lower latency when supported by the model."
+              value={parsedModel.nothink}
               disabled={busy}
-              onValueChange={(picked) => {
-                if (!picked) return;
-                setModel(picked);
-                modelInputRef.current?.replaceText(picked);
+              onValueChange={(next) => {
+                const nextModel = composeModelValue(parsedModel.base, next);
+                setModel(nextModel);
+                setSaveError(null);
+                setShowSaveWithoutTest(false);
               }}
+            />
+          ) : null}
+          {showCustomModelInput ? (
+            <SettingsInput
+              ref={modelInputRef}
+              label="Custom model"
+              hint="Model ID (append :nothink to skip reasoning, or separate fallback models with commas)."
+              initialValue={model}
+              placeholder={preset.suggestedModel}
+              disabled={busy}
+              onChangeText={(text) => {
+                setModel(text);
+                setSaveError(null);
+                setShowSaveWithoutTest(false);
+              }}
+            />
+          ) : null}
+          {fetchedModels.length === 0 && !fetchingModels ? (
+            <SettingsAction
+              label="Fetch models"
+              hint="Load available model IDs from the provider using saved or environment credentials."
+              actionLabel="Fetch"
+              disabled={busy}
+              onPress={() => void handleFetchModels()}
             />
           ) : null}
           <SettingsInput
@@ -707,20 +773,22 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
             />
           ) : null}
           <SettingsAction
-            label="Save & test connection"
-            hint={saveMessage ?? "Probes the model first and saves to owner-only config.json (0600) only if it succeeds."}
+            label="Save"
+            hint={saveMessage ?? "Tests the model first and saves to owner-only config.json (0600)."}
             error={saveError}
-            actionLabel={busy ? "Saving..." : "Save & test"}
+            actionLabel={busy ? "Saving..." : "Save"}
             disabled={busy}
             onPress={() => void handleSave(false)}
           />
-          <SettingsAction
-            label="Save without testing"
-            hint="Write settings immediately without running a live probe."
-            actionLabel="Save"
-            disabled={busy}
-            onPress={() => void handleSave(true)}
-          />
+          {showSaveWithoutTest ? (
+            <SettingsAction
+              label="Save without testing"
+              hint="Write settings even though the live probe failed."
+              actionLabel="Save anyway"
+              disabled={busy}
+              onPress={() => void handleSave(true)}
+            />
+          ) : null}
         </SettingsCard>
       </SettingsSection>
 

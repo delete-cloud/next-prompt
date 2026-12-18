@@ -9,6 +9,72 @@ import {
 } from "../shared/settings";
 
 export const INVALID_URL_SENTINEL = "<invalid-url>";
+export const CUSTOM_MODEL_SENTINEL = "__custom__";
+
+export interface ParsedModelValue {
+  base: string;
+  nothink: boolean;
+  isMulti: boolean;
+}
+
+export function splitNothink(rawModel: string): ParsedModelValue {
+  const trimmed = rawModel.trim();
+  if (!trimmed) {
+    return { base: "", nothink: false, isMulti: false };
+  }
+  if (trimmed.includes(",")) {
+    return { base: trimmed, nothink: false, isMulti: true };
+  }
+  if (trimmed.endsWith(":nothink")) {
+    return { base: trimmed.slice(0, -":nothink".length).trim(), nothink: true, isMulti: false };
+  }
+  return { base: trimmed, nothink: false, isMulti: false };
+}
+
+export function composeModelValue(base: string, nothink: boolean): string {
+  const trimmed = base.trim();
+  if (!trimmed) return "";
+  if (trimmed.includes(",")) return trimmed;
+  if (nothink) {
+    return trimmed.endsWith(":nothink") ? trimmed : `${trimmed}:nothink`;
+  }
+  return trimmed.endsWith(":nothink") ? trimmed.slice(0, -":nothink".length).trim() : trimmed;
+}
+
+export function canAutoFetchModels(provider: ProviderId, status: CoreStatus | null): boolean {
+  const preset = presetFor(provider);
+  const info = status?.providers.find((p) => p.id === provider);
+  if (provider === "custom") {
+    return Boolean(info?.saved_base_url && info.saved_base_url !== INVALID_URL_SENTINEL);
+  }
+  return !preset.needsApiKey || Boolean(info?.key_source && info.key_source !== "none");
+}
+
+export interface ModelDropdownState {
+  options: { label: string; value: string }[];
+  selectedValue: string;
+}
+
+export function buildModelDropdownState(
+  model: string,
+  fetched: readonly ModelChoice[],
+  customMode: boolean,
+): ModelDropdownState {
+  const parsed = splitNothink(model);
+  const selectable = selectableModelChoices(fetched);
+  const options: { label: string; value: string }[] = selectable.map((item) => ({
+    label: item.display_name && item.display_name !== item.id ? `${item.id} (${item.display_name})` : item.id,
+    value: item.id,
+  }));
+  const hasBase = Boolean(parsed.base) && !parsed.isMulti;
+  if (hasBase && !options.some((opt) => opt.value === parsed.base)) {
+    options.unshift({ label: parsed.base, value: parsed.base });
+  }
+  options.push({ label: "Custom / fallback chain...", value: CUSTOM_MODEL_SENTINEL });
+  const selectedValue =
+    customMode || parsed.isMulti || !hasBase ? CUSTOM_MODEL_SENTINEL : parsed.base;
+  return { options, selectedValue };
+}
 
 export const PROTOCOL_OPTIONS: readonly { label: string; value: ProtocolId }[] = [
   { label: "OpenAI Chat Completions (chat)", value: "chat" },
