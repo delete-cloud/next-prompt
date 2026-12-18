@@ -70,10 +70,10 @@ See the [Paseo plugin overview](../paseo-plugin/OVERVIEW.md) for binary lookup o
 **Tier 1 · macOS, Linux and Windows** · Single floating suggestion card powered by the bundled `herdr-mod/`. Appears near the bottom of the terminal area only when a suggestion is ready, and stays completely hidden when idle or paused. Inserts via `terminal.paste` and never presses Enter.
 
 1. Run `next-prompt install` (auto-installs the mod when `~/.config/herdr-app`, `herdr-app` on `PATH`, or `Herdr.app` is detected) or install it explicitly with `next-prompt install --only herdr`. Set `HERDR_APP_HOME` to override `~/.config/herdr-app`.
-2. Ensure CLI hooks are installed for the coding agents you run inside Herdr panes (for example `next-prompt install --only codex,devin,herdr`). Hooks capture Herdr's `HC_TERMINAL_ID` (or `HERDR_PANE_ID`) and write per-pane snapshots to `$NEXT_PROMPT_HOME/herdr/state.json`, so each Herdr terminal shows only its own suggestion.
-3. **Enable the floating card once in Herdr** (built-in layouts like `main` are read-only, so `next-prompt` uses `"place": "none"` and never modifies your layout):
-   - Open the Herdr command palette (`Cmd+Shift+P` / `Ctrl+Shift+P`) and run **Next Prompt: Toggle floating card**, or run `herdr-app do mod.open --name next-prompt` in a terminal.
+   - When `herdr-app` is available and Herdr is running for that `HERDR_APP_HOME`, `install`, `install --only herdr`, and `install --refresh` automatically open the floating card if it is not already open (without toggling an already-open card closed; Herdr hot-reloads updated mod files in place).
    - Because `mod.json` sets `keep: true` and `key: "next-prompt-card"`, Herdr keeps the card enabled across restarts and remembers its position if you drag it. While no suggestion is ready (or `next-prompt` is paused), the card renders nothing and stays invisible.
+2. Ensure CLI hooks are installed for the coding agents you run inside Herdr panes (for example `next-prompt install --only codex,devin,herdr`). Hooks capture Herdr's `HC_TERMINAL_ID` (or `HERDR_PANE_ID`) and write per-pane snapshots to `$NEXT_PROMPT_HOME/herdr/state.json`, so each Herdr terminal shows only its own suggestion.
+3. **Manual fallback (only if Herdr was not running during install)**: Built-in layouts like `main` are read-only, so `next-prompt` uses `"place": "none"` and never modifies your layout. If the card was not opened automatically (for example Herdr was closed or `herdr-app` was unavailable during install), open the Herdr command palette (`Cmd+Shift+P` / `Ctrl+Shift+P`) and run **Next Prompt: Toggle floating card**, or run `herdr-app do mod.open --name next-prompt` once.
    - **Optional (personal layout floating block)**: If you already use a cloned personal layout (`herdr-app do layout.clone '{"name":"main","as":"my-main"}'`), you can instead add `{"id": "next-prompt", "content": {"mod": "next-prompt"}, "edge": "bottom", "align": "center"}` to the `"main"` node's `"floating"` array. The mod detects `placement()` automatically, reuses Herdr's native floating frame, and stays centered over the terminal area across window resizes without needing `mod.open`.
 4. Bind a keyboard shortcut in `~/.config/herdr-app/keys.json` if you want one-key insertion without clicking **Insert** (note: Herdr delivers `<mod>.<command>` shortcuts only while the mod is enabled):
 
@@ -87,7 +87,7 @@ See the [Paseo plugin overview](../paseo-plugin/OVERVIEW.md) for binary lookup o
 
 5. **Remote spaces**: When focusing a terminal on a remote Herdr machine, install `next-prompt` and its CLI hooks on that remote host as well. The mod automatically reads `.local/share/next-prompt/herdr/state.json` on the focused remote machine via `{ on: machine }` and pastes into the focused terminal.
 
-Uninstall with `next-prompt uninstall --only herdr`. Uninstall checks the SHA-256 `.manifest.json` inside `mods/next-prompt`, removes unmodified managed files and Herdr's generated `gpui-kit.d.ts` / `jsconfig.json`, and preserves any user-edited or extra files.
+Uninstall with `next-prompt uninstall --only herdr`. If Herdr is running with the floating card open, uninstall closes the card first, then checks the SHA-256 `.manifest.json` inside `mods/next-prompt`, removes unmodified managed files and Herdr's generated `gpui-kit.d.ts` / `jsconfig.json`, and preserves any user-edited or extra files.
 
 See the [Herdr mod overview](../herdr-mod/OVERVIEW.md) for palette commands, state file path and clipboard behavior.
 

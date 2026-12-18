@@ -6,9 +6,10 @@ Shows the latest `next-prompt` suggestion for the focused Herdr terminal in a si
 
 ### Built-in `main` layout (default, no layout changes)
 
-Herdr's built-in layouts (`main`, `terminals`, `win98`) are read-only, so mods with `"place": "none"` do not dock into panes. Enable the floating card once via the command palette:
+Herdr's built-in layouts (`main`, `terminals`, `win98`) are read-only, so mods with `"place": "none"` do not dock into panes.
 
-- Open the Herdr command palette (`Cmd+Shift+P` / `Ctrl+Shift+P`) and run **Next Prompt: Toggle floating card** (or run `herdr-app do mod.open --name next-prompt`).
+- **Automatic on install**: When Herdr is running for the target `HERDR_APP_HOME` and `herdr-app` is available, `next-prompt install`, `next-prompt install --only herdr`, and `next-prompt install --refresh` automatically open the floating card if it is not already open (and leave an already-open card open while Herdr hot-reloads updated files). `next-prompt uninstall --only herdr` closes the card before removing managed files.
+- **Manual fallback**: If Herdr was not running during install (or `herdr-app` was unavailable), open the Herdr command palette (`Cmd+Shift+P` / `Ctrl+Shift+P`) and run **Next Prompt: Toggle floating card** (or run `herdr-app do mod.open --name next-prompt`) once.
 - Because `mod.json` sets `keep: true` and `key: "next-prompt-card"`, Herdr remembers the enabled state and restores the card automatically across restarts. You can drag the card anywhere; Herdr remembers its spot.
 
 ### Optional: Personal layout floating block

@@ -56,6 +56,10 @@ func TestMain(m *testing.M) {
 			os.Exit(runE2EFakeClaudeAgent())
 		}
 	}
+	// Never invoke the real herdr-app binary from unit tests or CI.
+	install.HerdrRunCLI = func(string, []string, time.Duration) install.HerdrCLIResult {
+		return install.HerdrCLIResult{Code: -1, Err: exec.ErrNotFound}
+	}
 	code := m.Run()
 	if e2eBuiltDir != "" {
 		_ = os.RemoveAll(e2eBuiltDir)
