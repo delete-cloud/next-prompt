@@ -219,6 +219,47 @@ func stripHookGroups(groups []any) []any {
 	return out
 }
 
+// upsertHookGroup updates an existing standalone next-prompt hook group in place
+// (preserving array indices for hosts like Codex that key trusted_hash by group index),
+// strips duplicate or mixed owned entries, and appends a new group if none existed.
+func upsertHookGroup(groups []any, hook store.Record) []any {
+	replacement := store.Record{"hooks": []store.Record{hook}}
+	var out []any
+	placed := false
+	for _, entry := range groups {
+		group := store.Object(entry)
+		if hooks, ok := group["hooks"].([]any); ok {
+			var kept []any
+			for _, h := range hooks {
+				if !OwnedHook(store.Object(h)["command"]) {
+					kept = append(kept, h)
+				}
+			}
+			if len(kept) == 0 && len(hooks) != 0 {
+				if !placed {
+					out = append(out, replacement)
+					placed = true
+				}
+				continue
+			}
+			if len(kept) != len(hooks) {
+				group["hooks"] = kept
+			}
+		} else if OwnedHook(group["command"]) {
+			if !placed {
+				out = append(out, replacement)
+				placed = true
+			}
+			continue
+		}
+		out = append(out, entry)
+	}
+	if !placed {
+		out = append(out, replacement)
+	}
+	return out
+}
+
 func stripAGYHookSection(cfg store.Record, key string) error {
 	raw, exists := cfg[key]
 	if !exists || raw == nil {
@@ -315,9 +356,11 @@ func rewriteHooks(cfg store.Record, host, exe string, remove bool) error {
 		if hooks[name] != nil && store.List(hooks[name]) == nil {
 			return fmt.Errorf("hooks.%s must be an array", name)
 		}
-		groups := stripHookGroups(store.List(hooks[name]))
-		if !remove {
-			groups = append(groups, store.Record{"hooks": []store.Record{hook}})
+		var groups []any
+		if remove {
+			groups = stripHookGroups(store.List(hooks[name]))
+		} else {
+			groups = upsertHookGroup(store.List(hooks[name]), hook)
 		}
 		if len(groups) > 0 {
 			hooks[name] = groups
@@ -481,36 +524,36 @@ func replaceInstallConfig(path, real, backup string, before, after []byte, mode 
 var beforeHookRefreshLock func(path string)
 
 func editHostHook(a store.App, target hostHook, exe, backup string, remove bool) (string, error) {
-	msg, _, err := editHostHookMode(a, target, exe, backup, remove, false)
+	msg, _, _, err := editHostHookMode(a, target, exe, backup, remove, false)
 	return msg, err
 }
 
-func editHostHookMode(a store.App, target hostHook, exe, backup string, remove, refreshOnly bool) (string, bool, error) {
+func editHostHookMode(a store.App, target hostHook, exe, backup string, remove, refreshOnly bool) (string, bool, bool, error) {
 	path := target.Path
 	if refreshOnly && !platform.Exists(path) {
-		return "", false, nil
+		return "", false, false, nil
 	}
 	if !platform.Exists(path) && target.Source != "agy" {
-		return "skipped: " + path + " not found", false, nil
+		return "skipped: " + path + " not found", false, false, nil
 	}
 	if target.Source == "agy" && !platform.Exists(filepath.Dir(path)) {
-		return "skipped: " + filepath.Dir(path) + " not found", false, nil
+		return "skipped: " + filepath.Dir(path) + " not found", false, false, nil
 	}
 	if refreshOnly && beforeHookRefreshLock != nil {
 		beforeHookRefreshLock(path)
 	}
 	lock, err := lockInstallConfig(a, path)
 	if err != nil {
-		return "", false, err
+		return "", false, false, err
 	}
 	defer lock.Close()
 	before, err := os.ReadFile(path)
 	created := errors.Is(err, os.ErrNotExist)
 	if err != nil && !created {
-		return "", false, err
+		return "", false, false, err
 	}
 	if refreshOnly && created {
-		return "", false, nil
+		return "", false, false, nil
 	}
 	cfg := store.Record{}
 	mode := os.FileMode(0600)
@@ -518,45 +561,46 @@ func editHostHookMode(a store.App, target hostHook, exe, backup string, remove, 
 	if !created {
 		cfg, err = decodeInstallConfig(path, before)
 		if err != nil {
-			return "", false, err
+			return "", false, false, err
 		}
 		if refreshOnly && !hasOwnedHookInRecord(cfg) {
-			return "", false, nil
+			return "", false, false, nil
 		}
 		real, err = filepath.EvalSymlinks(path)
 		if err != nil {
-			return "", false, err
+			return "", false, false, err
 		}
 		info, err := os.Stat(real)
 		if err != nil {
-			return "", false, err
+			return "", false, false, err
 		}
 		mode = info.Mode().Perm()
 	} else if remove {
-		return "removed from: " + path, false, nil
+		return "removed from: " + path, false, false, nil
 	} else {
 		before = []byte("{}\n")
 	}
 	original, err := encodeHookConfig(cfg, before)
 	if err != nil {
-		return "", false, err
+		return "", false, false, err
 	}
 	if err := rewriteHooks(cfg, target.Source, exe, remove); err != nil {
-		return "", false, err
+		return "", false, false, err
 	}
 	after, err := encodeHookConfig(cfg, before)
 	if err != nil {
-		return "", false, err
+		return "", false, false, err
 	}
-	if !bytes.Equal(original, after) {
+	changed := !bytes.Equal(original, after)
+	if changed {
 		if err := replaceInstallConfig(path, real, backup, before, after, mode, created); err != nil {
-			return "", false, err
+			return "", false, false, err
 		}
 	}
 	if remove {
-		return "removed from: " + path, true, nil
+		return "removed from: " + path, true, changed, nil
 	}
-	return "installed in: " + path, true, nil
+	return "installed in: " + path, true, changed, nil
 }
 
 func Install(a store.App, only string, remove bool) error {
@@ -747,12 +791,17 @@ func Refresh(a store.App, only string) error {
 			if !HasOwnedHook(target.Path) {
 				continue
 			}
-			message, didRefresh, err := editHostHookMode(a, target, exe, backup, false, true)
+			message, didRefresh, changed, err := editHostHookMode(a, target, exe, backup, false, true)
 			if err != nil {
 				return installErrWithBackup(target.Source, backup, err)
 			}
 			if didRefresh {
 				fmt.Printf("%-7s refreshed: %s\n", target.Source, strings.TrimPrefix(message, "installed in: "))
+				if target.Source == "codex" {
+					if note := codexTrustNote(a, changed); note != "" {
+						fmt.Println(note)
+					}
+				}
 				refreshed = true
 			}
 		}
@@ -869,12 +918,16 @@ func InstallHostHooks(a store.App, wanted []string, exe, backup string, remove b
 		}
 	}
 	installed := make(map[string]bool)
+	codexChanged := false
 	edit := func(target hostHook) (string, error) {
-		message, err := editHostHook(a, target, exe, backup, remove)
+		message, _, changed, err := editHostHookMode(a, target, exe, backup, remove, false)
 		if err != nil {
 			return "", installErrWithBackup(target.Source, backup, err)
 		}
 		installed[target.Source] = strings.HasPrefix(message, "installed in:")
+		if target.Source == "codex" && changed {
+			codexChanged = true
+		}
 		return message, nil
 	}
 	for _, target := range append(targets, claude...) {
@@ -887,6 +940,11 @@ func InstallHostHooks(a store.App, wanted []string, exe, backup string, remove b
 				return err
 			}
 			fmt.Printf("%-7s %s\n", target.Source, message)
+			if !remove && target.Source == "codex" && installed["codex"] {
+				if note := codexTrustNote(a, codexChanged); note != "" {
+					fmt.Println(note)
+				}
+			}
 			continue
 		}
 		switch {
@@ -899,6 +957,11 @@ func InstallHostHooks(a store.App, wanted []string, exe, backup string, remove b
 			if installed[target.Source] {
 				fmt.Printf("note: native policy for %[1]s is 'respect' (%[2]s turns are skipped; Grok compat still runs). Run 'next-prompt native %[1]s shadow' or 'override' to enable %[2]s hooks.\n",
 					target.Source, hookDisplayName(target.Source))
+				if target.Source == "codex" {
+					if note := codexTrustNote(a, codexChanged); note != "" {
+						fmt.Println(note)
+					}
+				}
 			}
 		case HasOwnedHook(target.Path):
 			if _, err := edit(target); err != nil {
@@ -906,6 +969,11 @@ func InstallHostHooks(a store.App, wanted []string, exe, backup string, remove b
 			}
 			fmt.Printf("%-7s refreshed existing hook (native=respect: skipped for %s turns; still active for Grok/compat harnesses)\n",
 				target.Source, hookDisplayName(target.Source))
+			if target.Source == "codex" {
+				if note := codexTrustNote(a, codexChanged); note != "" {
+					fmt.Println(note)
+				}
+			}
 		case target.Source == "claude" && !installed["codex"] && store.GrokDetected(a.Home):
 			if _, err := edit(target); err != nil {
 				return err
