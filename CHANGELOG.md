@@ -2,6 +2,12 @@
 
 All notable changes to `next-prompt` are documented in this file.
 
+## [v0.2.8] - 2026-12-18
+
+### Bug Fixes
+- **Keep Codex hooks trusted across upgrades (#21)**: Codex keys each hook's `trusted_hash` in `~/.codex/config.toml` by its group index in `hooks.json`. `install` / `install --refresh` used to remove the next-prompt group and append it again, which moved it (and any hook listed after it) to a new index, so Codex silently skipped hooks it had already trusted. The next-prompt group is now updated in place (`upsertHookGroup`), and a same-path upgrade leaves `hooks.json` byte-for-byte unchanged.
+- **Codex trust hint**: When `hooks.json` changes or `config.toml` has no `trusted_hash` for the next-prompt `UserPromptSubmit` / `Stop` hooks, `install` prints a note to run `/hooks` in Codex (read-only check in `internal/install/codex_trust.go`; trust is never bypassed). `docs/HOSTS.md` documents the trust flow.
+
 ## [v0.2.7] - 2026-12-18
 
 ### Herdr
