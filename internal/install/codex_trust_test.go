@@ -298,8 +298,8 @@ func TestInspectCodexHookTrustAndRefreshNotes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out, "missing trusted_hash for Stop, UserPromptSubmit") {
-		t.Fatalf("refresh with untrusted codex hook should warn, got:\n%s", out)
+	if !strings.Contains(out, "codex   up to date: "+codexHooks) || !strings.Contains(out, "missing trusted_hash for Stop, UserPromptSubmit") {
+		t.Fatalf("refresh with untrusted codex hook should report up to date and warn, got:\n%s", out)
 	}
 
 	// 3. Trust only Stop -> reports only UserPromptSubmit untrusted.
@@ -327,8 +327,8 @@ func TestInspectCodexHookTrustAndRefreshNotes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(out, "run /hooks") {
-		t.Fatalf("unchanged refresh of trusted codex hook should not print trust warning, got:\n%s", out)
+	if !strings.Contains(out, "codex   up to date: "+codexHooks) || strings.Contains(out, "run /hooks") {
+		t.Fatalf("unchanged refresh of trusted codex hook should report up to date without trust warning, got:\n%s", out)
 	}
 
 	// 5. Move binary -> hooks.json changes, so refresh warns again even though stale trusted_hash exists.
@@ -344,7 +344,7 @@ func TestInspectCodexHookTrustAndRefreshNotes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out, "Codex requires trusting new or changed hooks") {
-		t.Fatalf("refresh after binary move should warn about re-trusting hooks, got:\n%s", out)
+	if !strings.Contains(out, "codex   refreshed: "+codexHooks) || !strings.Contains(out, "Codex requires trusting new or changed hooks") {
+		t.Fatalf("refresh after binary move should report refreshed and warn about re-trusting hooks, got:\n%s", out)
 	}
 }

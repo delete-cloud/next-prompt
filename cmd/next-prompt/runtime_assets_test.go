@@ -85,6 +85,9 @@ func TestPaseoInstallAndUninstallCLI(t *testing.T) {
 		if code != 0 || !strings.Contains(output, "paseo   skipped: "+path+" not found") {
 			t.Fatalf("%s with absent config exited %d:\n%s", cmd, code, output)
 		}
+		if cmd == "install" && !strings.Contains(output, "runtime materialized in: "+a.Path("runtime")) {
+			t.Fatalf("first install --only paseo did not report runtime materialized:\n%s", output)
+		}
 		if _, err := os.Lstat(path); !os.IsNotExist(err) {
 			t.Fatalf("%s created a missing Paseo config: %v", cmd, err)
 		}
@@ -93,7 +96,7 @@ func TestPaseoInstallAndUninstallCLI(t *testing.T) {
 	testutil.PutInstallFixture(t, path, original, 0640)
 	code, output := runRuntimeCLI(t, "install", "--only", "paseo")
 	if code != 0 || !strings.Contains(output, "paseo   configured in: "+path) ||
-		!strings.Contains(output, "runtime materialized in: "+a.Path("runtime")) {
+		!strings.Contains(output, "runtime up to date: "+a.Path("runtime")) {
 		t.Fatalf("install --only paseo exited %d:\n%s", code, output)
 	}
 	installed := testutil.MustReadRuntimeFile(t, path)

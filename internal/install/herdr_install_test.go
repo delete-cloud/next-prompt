@@ -612,9 +612,9 @@ func TestHerdrInstallAutoOpenFloatingCard(t *testing.T) {
 
 		refreshMsg, didRefresh, err := refreshHerdrMod(a)
 		if err != nil || !didRefresh {
-			t.Fatalf("refreshHerdrMod = (%q, %v, %v), want refreshed", refreshMsg, didRefresh, err)
+			t.Fatalf("refreshHerdrMod = (%q, %v, %v), want up to date", refreshMsg, didRefresh, err)
 		}
-		if !strings.Contains(refreshMsg, "floating card already open in running Herdr") {
+		if !strings.HasPrefix(refreshMsg, "up to date: "+HerdrModDir(a)) || !strings.Contains(refreshMsg, "floating card already open in running Herdr") {
 			t.Fatalf("refresh message = %q", refreshMsg)
 		}
 
@@ -677,7 +677,7 @@ func TestHerdrInstallAutoOpenFloatingCard(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(out, "refreshed:") || !strings.Contains(out, "floating card opened in running Herdr") {
+		if !strings.Contains(out, "herdr   up to date: "+HerdrModDir(a)) || !strings.Contains(out, "floating card opened in running Herdr") {
 			t.Fatalf("unexpected Refresh output:\n%s", out)
 		}
 		if len(calls) != 2 {

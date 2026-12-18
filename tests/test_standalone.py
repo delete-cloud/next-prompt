@@ -93,9 +93,15 @@ hooks = list(commands(json.loads((home / ".claude" / "settings.json").read_text(
 check(r.returncode == 0 and hooks and all(str(np) in c for c in hooks) and "note: native policy for claude is 'respect'" in r.stdout,
       "install --only claude installs Claude Code hooks on the stable symlink with a respect note", r.stdout + r.stderr)
 r = run([np, "install"])
-check(r.returncode == 0 and "claude  refreshed existing hook (native=respect" in r.stdout
+check(r.returncode == 0 and f"claude  up to date: {home / '.claude' / 'settings.json'} (native=respect" in r.stdout
       and list(commands(json.loads((home / ".claude" / "settings.json").read_text()))) == hooks,
-      "a later default install refreshes the existing Claude hook", r.stdout + r.stderr)
+      "a later default install reports an unchanged existing Claude hook as up to date", r.stdout + r.stderr)
+r = run([np, "install", "--refresh"])
+check(r.returncode == 0 and f"runtime up to date: {data / 'runtime'}" in r.stdout
+      and f"codex   up to date: {home / '.codex' / 'hooks.json'}" in r.stdout
+      and f"claude  up to date: {home / '.claude' / 'settings.json'}" in r.stdout
+      and "refreshed" not in r.stdout and "backups:" not in r.stdout,
+      "install --refresh with the same binary reports up to date and creates no backups", r.stdout + r.stderr)
 
 # Grok reads Claude's hook file: with no ~/.codex/hooks.json, a fresh default install keeps that path working.
 for name, claude_file in (("grok-compat", True), ("grok-none", False)):

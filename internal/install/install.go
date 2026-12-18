@@ -600,7 +600,10 @@ func editHostHookMode(a store.App, target hostHook, exe, backup string, remove, 
 	if remove {
 		return "removed from: " + path, true, changed, nil
 	}
-	return "installed in: " + path, true, changed, nil
+	if !changed {
+		return "up to date: " + path, true, false, nil
+	}
+	return "installed in: " + path, true, true, nil
 }
 
 func Install(a store.App, only string, remove bool) error {
@@ -640,10 +643,15 @@ func Install(a store.App, only string, remove bool) error {
 		defer runtimeLock.Close()
 	}
 	if wantMaterialize {
-		if err := materializeRuntimeLocked(rtApp, exe); err != nil {
+		changed, err := materializeRuntimeLocked(rtApp, exe)
+		if err != nil {
 			return err
 		}
-		fmt.Printf("%-7s materialized in: %s\n", "runtime", a.Path("runtime"))
+		if changed {
+			fmt.Printf("%-7s materialized in: %s\n", "runtime", a.Path("runtime"))
+		} else {
+			fmt.Printf("%-7s up to date: %s\n", "runtime", a.Path("runtime"))
+		}
 	}
 	if wantHooks {
 		if err := InstallHostHooks(a, wanted, exe, backup, remove); err != nil {
@@ -768,16 +776,21 @@ func Refresh(a store.App, only string) error {
 			if lerr != nil {
 				return lerr
 			}
+			var runtimeChanged bool
 			manifest, err = readRuntimeManifest(rtApp)
 			if err == nil && isManagedManifest(manifest) {
-				err = materializeRuntimeLocked(rtApp, exe)
+				runtimeChanged, err = materializeRuntimeLocked(rtApp, exe)
 			}
 			_ = runtimeLock.Close()
 			if err != nil {
 				return err
 			}
 			if isManagedManifest(manifest) {
-				fmt.Printf("%-7s refreshed in: %s (reload Paseo / restart T3 if active)\n", "runtime", a.Path("runtime"))
+				if runtimeChanged {
+					fmt.Printf("%-7s refreshed in: %s (reload Paseo / restart T3 if active)\n", "runtime", a.Path("runtime"))
+				} else {
+					fmt.Printf("%-7s up to date: %s\n", "runtime", a.Path("runtime"))
+				}
 				refreshed = true
 			}
 		}
@@ -791,12 +804,16 @@ func Refresh(a store.App, only string) error {
 			if !HasOwnedHook(target.Path) {
 				continue
 			}
-			message, didRefresh, changed, err := editHostHookMode(a, target, exe, backup, false, true)
+			_, didRefresh, changed, err := editHostHookMode(a, target, exe, backup, false, true)
 			if err != nil {
 				return installErrWithBackup(target.Source, backup, err)
 			}
 			if didRefresh {
-				fmt.Printf("%-7s refreshed: %s\n", target.Source, strings.TrimPrefix(message, "installed in: "))
+				verb := "up to date"
+				if changed {
+					verb = "refreshed"
+				}
+				fmt.Printf("%-7s %s: %s\n", target.Source, verb, target.Path)
 				if target.Source == "codex" {
 					if note := codexTrustNote(a, changed); note != "" {
 						fmt.Println(note)
@@ -813,16 +830,7 @@ func Refresh(a store.App, only string) error {
 			return err
 		}
 		if LodyEnabled(cfg) {
-			cfgPath := a.Path("config.json")
-			rawCfg, rerr := os.ReadFile(cfgPath)
-			if rerr == nil {
-				if err := writeExactBackup(filepath.Join(backup, "next-prompt-config.json"), rawCfg); err != nil {
-					return err
-				}
-			} else if !errors.Is(rerr, os.ErrNotExist) {
-				return rerr
-			}
-			// Pass nil remove pointer so Refresh never enables lody_launchers if it was off.
+			// Pass nil remove pointer so Refresh never enables lody_launchers or writes config.json.
 			changes, err := SyncLody(a, exe, nil)
 			for _, line := range changes {
 				fmt.Println(line)
@@ -843,7 +851,7 @@ func Refresh(a store.App, only string) error {
 			return installErrWithBackup("herdr", backup, err)
 		}
 		if didRefresh {
-			fmt.Printf("%-7s refreshed: %s\n", "herdr", strings.TrimPrefix(message, "installed in: "))
+			fmt.Printf("%-7s %s\n", "herdr", message)
 			refreshed = true
 		}
 	}
@@ -919,23 +927,23 @@ func InstallHostHooks(a store.App, wanted []string, exe, backup string, remove b
 	}
 	installed := make(map[string]bool)
 	codexChanged := false
-	edit := func(target hostHook) (string, error) {
-		message, _, changed, err := editHostHookMode(a, target, exe, backup, remove, false)
+	edit := func(target hostHook) (string, bool, error) {
+		message, didEdit, changed, err := editHostHookMode(a, target, exe, backup, remove, false)
 		if err != nil {
-			return "", installErrWithBackup(target.Source, backup, err)
+			return "", false, installErrWithBackup(target.Source, backup, err)
 		}
-		installed[target.Source] = strings.HasPrefix(message, "installed in:")
+		installed[target.Source] = !remove && didEdit
 		if target.Source == "codex" && changed {
 			codexChanged = true
 		}
-		return message, nil
+		return message, changed, nil
 	}
 	for _, target := range append(targets, claude...) {
 		policy, _ := store.ResolveNativePolicy(cfg, store.EntryInstall, target.Source, nil)
 		// A missing file is reported by editHostHook as skipped (agy, whose file install may create,
 		// is handled below like any other respected source).
 		if remove || policy != store.NativeRespect || !platform.Exists(target.Path) && target.Source != "agy" {
-			message, err := edit(target)
+			message, _, err := edit(target)
 			if err != nil {
 				return err
 			}
@@ -949,7 +957,7 @@ func InstallHostHooks(a store.App, wanted []string, exe, backup string, remove b
 		}
 		switch {
 		case len(wanted) != 0:
-			message, err := edit(target)
+			message, _, err := edit(target)
 			if err != nil {
 				return err
 			}
@@ -964,18 +972,24 @@ func InstallHostHooks(a store.App, wanted []string, exe, backup string, remove b
 				}
 			}
 		case HasOwnedHook(target.Path):
-			if _, err := edit(target); err != nil {
+			_, changed, err := edit(target)
+			if err != nil {
 				return err
 			}
-			fmt.Printf("%-7s refreshed existing hook (native=respect: skipped for %s turns; still active for Grok/compat harnesses)\n",
-				target.Source, hookDisplayName(target.Source))
+			if changed {
+				fmt.Printf("%-7s refreshed existing hook (native=respect: skipped for %s turns; still active for Grok/compat harnesses)\n",
+					target.Source, hookDisplayName(target.Source))
+			} else {
+				fmt.Printf("%-7s up to date: %s (native=respect: skipped for %s turns; still active for Grok/compat harnesses)\n",
+					target.Source, target.Path, hookDisplayName(target.Source))
+			}
 			if target.Source == "codex" {
 				if note := codexTrustNote(a, codexChanged); note != "" {
 					fmt.Println(note)
 				}
 			}
 		case target.Source == "claude" && !installed["codex"] && store.GrokDetected(a.Home):
-			if _, err := edit(target); err != nil {
+			if _, _, err := edit(target); err != nil {
 				return err
 			}
 			fmt.Printf("%-7s installed for Grok compat (~/.codex/hooks.json absent; idle for Claude under native=respect)\n", target.Source)
