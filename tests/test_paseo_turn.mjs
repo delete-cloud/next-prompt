@@ -4,7 +4,7 @@
 // SIGKILL on Unix.
 // Imports the .ts source directly, which needs Node's built-in type stripping (Node 22.18+ / 23.6+).
 // Runs on macOS, Linux and Windows; the core stub is a Node script, so no shell is needed.
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve as resolvePath, win32 } from "node:path";
@@ -21,13 +21,16 @@ const check = (ok, label) => {
 };
 const skip = (label) => console.log(`SKIP [paseo] ${label}`);
 
-// The core stub. Handlers are in place before the pid is written, so a test that sees the pid can rely on them.
+// The core stub. Fire-and-forget subcommands (turn-start, accepted) never read the shared `mode` file or touch
+// `pid`, and every recorded invocation writes to its own unique file under `records/` so concurrent stubs cannot
+// overwrite each other or collide on Windows renameSync. Handlers are in place before `pid` is written, so a test
+// that sees `pid` can rely on them.
 const stubJs = `"use strict";
 const fs = require("node:fs");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
 const dir = process.env.NP_STUB_DIR;
-const mode = fs.readFileSync(path.join(dir, "mode"), "utf8").trim();
+const recordsDir = path.join(dir, "records");
 const args = process.platform === "win32"
 	? [path.basename(process.argv[1]), ...process.argv.slice(2)]
 	: process.argv.slice(2);
@@ -37,179 +40,190 @@ const writeAtomic = (name, value) => {
 	fs.writeFileSync(tmp, value);
 	fs.renameSync(tmp, path.join(dir, name));
 };
+const writeRecord = (cmd, payload) => {
+	const name = cmd + "-" + String(process.hrtime.bigint()).padStart(20, "0") + "-" + process.pid + ".json";
+	const tmp = path.join(recordsDir, name + ".tmp");
+	fs.writeFileSync(tmp, JSON.stringify(payload));
+	fs.renameSync(tmp, path.join(recordsDir, name));
+};
 const writePid = () => writeAtomic("pid", String(process.pid));
-if (mode === "answer" || mode === "suggestion" || mode === "record") {
-	if (args[0] === "accepted") {
-		writeAtomic("recorded.json", JSON.stringify({ args, stdin: "", shimKeys }));
-		writePid();
-	} else {
+if (args[0] === "turn-start") {
+	let stdin = "";
+	process.stdin.setEncoding("utf8");
+	process.stdin.on("data", (c) => { stdin += c; });
+	process.stdin.on("end", () => {
+		writeRecord("turn-start", { args, stdin, shimKeys });
+	});
+} else if (args[0] === "accepted") {
+	writeRecord("accepted", { args, stdin: "", shimKeys });
+} else {
+	const mode = fs.readFileSync(path.join(dir, "mode"), "utf8").trim();
+	if (mode === "answer" || mode === "suggestion") {
 		let stdin = "";
 		process.stdin.setEncoding("utf8");
 		process.stdin.on("data", (c) => { stdin += c; });
 		process.stdin.on("end", () => {
-			writeAtomic("recorded.json", JSON.stringify({ args, stdin, shimKeys }));
+			writeRecord("turn", { args, stdin, shimKeys });
 			if (mode === "answer") process.stdout.write('{"type":"clear","session":"s1"}\\n');
 			else if (mode === "suggestion") process.stdout.write('{"type":"suggestion","session":"s1","text":"run tests","id":"stop-9","ms":42,"model_id":"m1"}\\n');
 		});
 		writePid();
-	}
-} else if (mode === "malformed") {
-	process.stdout.write("not-valid-json\\n");
-	writePid();
-} else if (mode === "unknown-type") {
-	process.stdout.write('{"type":"other","session":"s1"}\\n');
-	writePid();
-} else if (mode === "empty-exit") {
-	writePid();
-} else if (mode === "hang") {
-	setTimeout(() => {}, 30000);
-	writePid();
-} else if (mode === "ignore") {
-	process.on("SIGTERM", () => {});
-	setTimeout(() => {}, 30000);
-	writePid();
-} else if (mode === "hang-group" || mode === "ignore-group" || mode === "mixed-group") {
-	if (mode === "ignore-group") process.on("SIGTERM", () => {});
-	const childCode = (mode === "ignore-group" || mode === "mixed-group" ? 'process.on("SIGTERM", () => {});' : "") +
-		'const fs = require("node:fs"); const p = require("node:path");' +
-		'const tmp = p.join(process.env.NP_STUB_DIR, "gpid.tmp");' +
-		'fs.writeFileSync(tmp, String(process.pid));' +
-		'fs.renameSync(tmp, p.join(process.env.NP_STUB_DIR, "grandchild_pid"));' +
-		'setTimeout(() => {}, 30000);';
-	const gc = spawn(process.execPath, ["-e", childCode], { stdio: "ignore", env: process.env });
-	const waitGc = () => {
-		if (fs.existsSync(path.join(dir, "grandchild_pid"))) {
-			writePid();
-		} else {
-			setTimeout(waitGc, 10);
-		}
-	};
-	waitGc();
-	setTimeout(() => {}, 30000);
-} else if (mode === "settings-ready") {
-	let stdin = "";
-	process.stdin.setEncoding("utf8");
-	process.stdin.on("data", (c) => { stdin += c; });
-	process.stdin.on("end", () => {
-		const cmd = args[0];
-		writeAtomic("recorded-" + cmd + ".json", JSON.stringify({ args, stdin, shimKeys }));
-		if (cmd === "status" && args.includes("--json")) {
-			process.stdout.write(JSON.stringify({
-				version: "0.2.3-dev+test",
-				data_dir: "/tmp/np",
-				enabled: true,
-				paused: false,
-				pause_via_file: false,
-				pause_env: "",
-				configured: true,
-				config_error: "",
-				models: ["deepseek:deepseek-chat"],
-				active_provider: "deepseek",
-				providers: [{
-					id: "deepseek",
-					protocol: "chat",
-					default_protocol: "chat",
-					saved_protocol: "",
-					default_base_url: "https://api.deepseek.com",
-					saved_base_url: "https://api.deepseek.com",
-					effective_base_url: "https://api.deepseek.com",
-					key_source: "config",
-					has_saved_key: true,
-					dual_auth: false,
-					api_key_envs: ["DEEPSEEK_API_KEY"],
-				}],
-				native_claude: "override",
-				native_claude_origin: "default",
-				cache_24h: { hit_rate: 66.5, summary: "66.5% hit (100/150 tok across 2 preds, avg 25 uncached/pred)" },
-			}) + "\\n");
-		} else if (cmd === "setup") {
-			process.stdout.write("Probing deepseek:deepseek-chat...\\nProbe OK (320ms, 5 out-tok)\\nSaved configuration\\n");
-		} else if (cmd === "off") {
-			process.stdout.write("paused\\n");
-		} else if (cmd === "on") {
-			process.stdout.write("enabled\\n");
-		} else if (cmd === "probe") {
-			process.stdout.write("deepseek:deepseek-chat  310ms  run tests\\n");
-		} else if (cmd === "native") {
-			process.stdout.write("claude: respect\\n");
-		} else if (cmd === "models") {
-			process.stdout.write(JSON.stringify({
-				provider: "deepseek",
-				total: 2,
-				models: [
-					{ id: "deepseek-chat", display_id: "deepseek:deepseek-chat", display_name: "DeepSeek Chat", role: "primary" },
-					{ id: "deepseek-reasoner", display_id: "deepseek:deepseek-reasoner", display_name: "" },
-				],
-			}) + "\\n");
-		} else if (cmd === "version") {
-			process.stdout.write("next-prompt 0.2.3-dev+test\\n");
-		} else if (cmd === "update" && args.includes("--check") && args.includes("--json")) {
-			process.stdout.write(JSON.stringify({
-				current: "v0.2.3",
-				current_raw: "0.2.3",
-				latest: "v0.2.4",
-				status: "update_available",
-				install_origin: "standalone",
-				can_self_update: true,
-				upgrade_command: "download v0.2.4 from https://github.com/delete-cloud/next-prompt/releases/tag/v0.2.4",
-				release_url: "https://github.com/delete-cloud/next-prompt/releases/tag/v0.2.4",
-				runtime_status: "outdated",
-			}) + "\\n");
-		} else if (cmd === "update" && args.includes("--apply") && args.includes("--json")) {
-			process.stdout.write(JSON.stringify({
-				updated: true,
-				previous: "v0.2.3",
-				current: "v0.2.4",
-				install_origin: "standalone",
-				executable_path: "/usr/local/bin/next-prompt",
-				refresh_output: "Refreshed 2 integration(s).",
-				restart_note: "Restart Paseo daemon to pick up the new binary.",
-			}) + "\\n");
-		} else if (cmd === "install" && args.includes("--refresh")) {
-			process.stdout.write("Refreshed managed integrations.\\n");
-		}
+	} else if (mode === "malformed") {
 		writePid();
-	});
-} else if (mode === "settings-outdated") {
-	if (args[0] === "status" && args.includes("--json")) {
-		process.stderr.write("next-prompt status: error: flag provided but not defined: -json\\n");
+		process.stdout.write("not-valid-json\\n");
+	} else if (mode === "unknown-type") {
+		writePid();
+		process.stdout.write('{"type":"other","session":"s1"}\\n');
+	} else if (mode === "empty-exit") {
+		writePid();
+	} else if (mode === "hang") {
+		setTimeout(() => {}, 30000);
+		writePid();
+	} else if (mode === "ignore") {
+		process.on("SIGTERM", () => {});
+		setTimeout(() => {}, 30000);
+		writePid();
+	} else if (mode === "hang-group" || mode === "ignore-group" || mode === "mixed-group") {
+		if (mode === "ignore-group") process.on("SIGTERM", () => {});
+		const childCode = (mode === "ignore-group" || mode === "mixed-group" ? 'process.on("SIGTERM", () => {});' : "") +
+			'const fs = require("node:fs"); const p = require("node:path");' +
+			'const tmp = p.join(process.env.NP_STUB_DIR, "gpid." + process.pid + ".tmp");' +
+			'fs.writeFileSync(tmp, String(process.pid));' +
+			'fs.renameSync(tmp, p.join(process.env.NP_STUB_DIR, "grandchild_pid"));' +
+			'setTimeout(() => {}, 30000);';
+		const gc = spawn(process.execPath, ["-e", childCode], { stdio: "ignore", env: process.env });
+		const waitGc = () => {
+			if (fs.existsSync(path.join(dir, "grandchild_pid"))) {
+				writePid();
+			} else {
+				setTimeout(waitGc, 10);
+			}
+		};
+		waitGc();
+		setTimeout(() => {}, 30000);
+	} else if (mode === "settings-ready") {
+		let stdin = "";
+		process.stdin.setEncoding("utf8");
+		process.stdin.on("data", (c) => { stdin += c; });
+		process.stdin.on("end", () => {
+			const cmd = args[0];
+			writeRecord(cmd, { args, stdin, shimKeys });
+			if (cmd === "status" && args.includes("--json")) {
+				process.stdout.write(JSON.stringify({
+					version: "0.2.3-dev+test",
+					data_dir: "/tmp/np",
+					enabled: true,
+					paused: false,
+					pause_via_file: false,
+					pause_env: "",
+					configured: true,
+					config_error: "",
+					models: ["deepseek:deepseek-chat"],
+					active_provider: "deepseek",
+					providers: [{
+						id: "deepseek",
+						protocol: "chat",
+						default_protocol: "chat",
+						saved_protocol: "",
+						default_base_url: "https://api.deepseek.com",
+						saved_base_url: "https://api.deepseek.com",
+						effective_base_url: "https://api.deepseek.com",
+						key_source: "config",
+						has_saved_key: true,
+						dual_auth: false,
+						api_key_envs: ["DEEPSEEK_API_KEY"],
+					}],
+					native_claude: "override",
+					native_claude_origin: "default",
+					cache_24h: { hit_rate: 66.5, summary: "66.5% hit (100/150 tok across 2 preds, avg 25 uncached/pred)" },
+				}) + "\\n");
+			} else if (cmd === "setup") {
+				process.stdout.write("Probing deepseek:deepseek-chat...\\nProbe OK (320ms, 5 out-tok)\\nSaved configuration\\n");
+			} else if (cmd === "off") {
+				process.stdout.write("paused\\n");
+			} else if (cmd === "on") {
+				process.stdout.write("enabled\\n");
+			} else if (cmd === "probe") {
+				process.stdout.write("deepseek:deepseek-chat  310ms  run tests\\n");
+			} else if (cmd === "native") {
+				process.stdout.write("claude: respect\\n");
+			} else if (cmd === "models") {
+				process.stdout.write(JSON.stringify({
+					provider: "deepseek",
+					total: 2,
+					models: [
+						{ id: "deepseek-chat", display_id: "deepseek:deepseek-chat", display_name: "DeepSeek Chat", role: "primary" },
+						{ id: "deepseek-reasoner", display_id: "deepseek:deepseek-reasoner", display_name: "" },
+					],
+				}) + "\\n");
+			} else if (cmd === "version") {
+				process.stdout.write("next-prompt 0.2.3-dev+test\\n");
+			} else if (cmd === "update" && args.includes("--check") && args.includes("--json")) {
+				process.stdout.write(JSON.stringify({
+					current: "v0.2.3",
+					current_raw: "0.2.3",
+					latest: "v0.2.4",
+					status: "update_available",
+					install_origin: "standalone",
+					can_self_update: true,
+					upgrade_command: "download v0.2.4 from https://github.com/delete-cloud/next-prompt/releases/tag/v0.2.4",
+					release_url: "https://github.com/delete-cloud/next-prompt/releases/tag/v0.2.4",
+					runtime_status: "outdated",
+				}) + "\\n");
+			} else if (cmd === "update" && args.includes("--apply") && args.includes("--json")) {
+				process.stdout.write(JSON.stringify({
+					updated: true,
+					previous: "v0.2.3",
+					current: "v0.2.4",
+					install_origin: "standalone",
+					executable_path: "/usr/local/bin/next-prompt",
+					refresh_output: "Refreshed 2 integration(s).",
+					restart_note: "Restart Paseo daemon to pick up the new binary.",
+				}) + "\\n");
+			} else if (cmd === "install" && args.includes("--refresh")) {
+				process.stdout.write("Refreshed managed integrations.\\n");
+			}
+		});
+	} else if (mode === "settings-outdated") {
+		if (args[0] === "status" && args.includes("--json")) {
+			process.stderr.write("next-prompt status: error: flag provided but not defined: -json\\n");
+			process.exitCode = 2;
+		} else if (args[0] === "version") {
+			process.stdout.write("next-prompt 0.2.2\\n");
+		}
+	} else if (mode === "settings-setup-fail-echo") {
+		let stdin = "";
+		process.stdin.setEncoding("utf8");
+		process.stdin.on("data", (c) => { stdin += c; });
+		process.stdin.on("end", () => {
+			if (args[0] === "setup") {
+				process.stderr.write("probe failed: upstream rejected " + stdin.trim() + "\\n");
+				process.exitCode = 1;
+			} else if (args[0] === "status") {
+				process.stdout.write(JSON.stringify({
+					version: "0.2.3-dev+test",
+					data_dir: "/tmp/np",
+					enabled: true,
+					paused: false,
+					pause_via_file: false,
+					pause_env: "",
+					configured: false,
+					config_error: "",
+					models: [],
+					active_provider: "",
+					providers: [],
+					native_claude: "override",
+					native_claude_origin: "default",
+				}) + "\\n");
+			}
+		});
+	} else {
 		process.exitCode = 2;
-	} else if (args[0] === "version") {
-		process.stdout.write("next-prompt 0.2.2\\n");
 	}
-	writePid();
-} else if (mode === "settings-setup-fail-echo") {
-	let stdin = "";
-	process.stdin.setEncoding("utf8");
-	process.stdin.on("data", (c) => { stdin += c; });
-	process.stdin.on("end", () => {
-		if (args[0] === "setup") {
-			process.stderr.write("probe failed: upstream rejected " + stdin.trim() + "\\n");
-			process.exitCode = 1;
-		} else if (args[0] === "status") {
-			process.stdout.write(JSON.stringify({
-				version: "0.2.3-dev+test",
-				data_dir: "/tmp/np",
-				enabled: true,
-				paused: false,
-				pause_via_file: false,
-				pause_env: "",
-				configured: false,
-				config_error: "",
-				models: [],
-				active_provider: "",
-				providers: [],
-				native_claude: "override",
-				native_claude_origin: "default",
-			}) + "\\n");
-		}
-		writePid();
-	});
-} else {
-	process.exitCode = 2;
-	writePid();
 }
 `;
+const recordsDir = join(dir, "records");
+mkdirSync(recordsDir);
 if (WIN) {
 	// Windows cannot spawn a .cmd/.bat without a shell (Node >= 20.12 rejects it with EINVAL), and turn.ts
 	// spawns without one. So the core is node.exe itself: turnEnded runs `<core> turn`, turnStarted runs
@@ -316,12 +330,50 @@ async function waitFor(ready, ms) {
 	}
 	return true;
 }
+let modeSeq = 0;
+const setMode = (mode) => {
+	const tmp = join(dir, `mode.${process.pid}.${++modeSeq}.tmp`);
+	writeFileSync(tmp, mode);
+	renameSync(tmp, join(dir, "mode"));
+};
+// The digit keeps "turn" from also matching "turn-start" records.
+const isRecordOf = (cmd, file) => file.startsWith(`${cmd}-`) && /^\d/.test(file.slice(cmd.length + 1));
+const readRecords = (cmd) => {
+	const files = readdirSync(recordsDir)
+		.filter((f) => isRecordOf(cmd, f) && f.endsWith(".json"))
+		.sort();
+	const out = [];
+	for (const f of files) {
+		try {
+			out.push(JSON.parse(readFileSync(join(recordsDir, f), "utf8")));
+		} catch {}
+	}
+	return out;
+};
+const clearRecords = (cmd) => {
+	for (const f of readdirSync(recordsDir)) {
+		if (isRecordOf(cmd, f)) rmSync(join(recordsDir, f), { force: true });
+	}
+};
+const latestRecord = (cmd) => readRecords(cmd).at(-1) ?? null;
+async function waitForRecord(cmd, predicate, ms = 3000) {
+	let matched = null;
+	await waitFor(() => {
+		const hit = readRecords(cmd).find(predicate);
+		if (hit) {
+			matched = hit;
+			return true;
+		}
+		return false;
+	}, ms);
+	return matched;
+}
 const turn = { source: "paseo", sid: "s1", outcome: "completed", assistant: "done" };
 async function run(mode, timeoutMs, abortAfterStart) {
-	writeFileSync(join(dir, "mode"), mode);
+	setMode(mode);
 	rmSync(join(dir, "pid"), { force: true });
 	rmSync(join(dir, "grandchild_pid"), { force: true });
-	rmSync(join(dir, "recorded.json"), { force: true });
+	clearRecords("turn");
 	const controller = new AbortController();
 	const started = Date.now();
 	const pending = turnEnded(turn, timeoutMs, controller.signal).then(
@@ -593,32 +645,35 @@ try {
 				r.value?.type === "suggestion" && r.value.text === "run tests" && r.value.id === "stop-9" && r.value.ms === 42 && r.value.model_id === "m1",
 				`turnEnded parses suggestion CoreMessage (${JSON.stringify(r.value)})`,
 			);
-			const rec = JSON.parse(readFileSync(join(dir, "recorded.json"), "utf8"));
+			const rec = latestRecord("turn");
 			check(
-				rec.args[0] === "turn" && rec.shimKeys.length === 0,
-				`turnEnded child does not inherit NEXT_PROMPT_SHIM / NP_SHADOW_SHIM (saw ${JSON.stringify(rec.shimKeys)})`,
+				rec?.args?.[0] === "turn" && rec.shimKeys.length === 0,
+				`turnEnded child does not inherit NEXT_PROMPT_SHIM / NP_SHADOW_SHIM (saw ${JSON.stringify(rec?.shimKeys)})`,
 			);
 
 			// turnStarted()
-			writeFileSync(join(dir, "mode"), "record");
-			rmSync(join(dir, "recorded.json"), { force: true });
 			turnStarted({ source: "codex", sid: "agent-ts", cwd: "/tmp/proj", ts: 123.5, host: { host: "paseo" } });
-			const tsDone = await waitFor(() => existsSync(join(dir, "recorded.json")), 3000);
-			const tsRec = tsDone ? JSON.parse(readFileSync(join(dir, "recorded.json"), "utf8")) : null;
+			const tsRec = await waitForRecord("turn-start", (entry) => {
+				try {
+					return entry.args?.[0] === "turn-start" && JSON.parse(entry.stdin)?.sid === "agent-ts";
+				} catch {
+					return false;
+				}
+			});
 			const tsPayload = tsRec?.stdin ? JSON.parse(tsRec.stdin) : null;
 			check(
-				tsDone && tsRec.args[0] === "turn-start" && tsPayload?.sid === "agent-ts" && tsPayload?.source === "codex" && tsRec.shimKeys.length === 0,
+				Boolean(tsRec) && tsRec.args[0] === "turn-start" && tsPayload?.sid === "agent-ts" && tsPayload?.source === "codex" && tsRec.shimKeys.length === 0,
 				`turnStarted sends JSON payload to turn-start without shim env (${JSON.stringify(tsRec)})`,
 			);
 
 			// accepted()
-			writeFileSync(join(dir, "mode"), "record");
-			rmSync(join(dir, "recorded.json"), { force: true });
 			accepted("sug-42");
-			const accDone = await waitFor(() => existsSync(join(dir, "recorded.json")), 3000);
-			const accRec = accDone ? JSON.parse(readFileSync(join(dir, "recorded.json"), "utf8")) : null;
+			const accRec = await waitForRecord(
+				"accepted",
+				(entry) => JSON.stringify(entry.args) === JSON.stringify(["accepted", "sug-42", "--via", "paseo"]),
+			);
 			check(
-				accDone && JSON.stringify(accRec.args) === JSON.stringify(["accepted", "sug-42", "--via", "paseo"]) && accRec.shimKeys.length === 0,
+				Boolean(accRec) && accRec.shimKeys.length === 0,
 				`accepted invokes core with accepted <id> --via paseo without shim env (${JSON.stringify(accRec)})`,
 			);
 		} finally {
@@ -779,25 +834,42 @@ try {
 
 			// Full turn.before -> turn.after -> suggestion -> show
 			const agentA = { id: "a1", workspaceId: "w1", cwd: "/tmp/a1", provider: "codex/gpt-5", background: false };
-			const mkPaseo = (entries, delayMs = 0) => ({
+			const mkPaseo = (entries) => ({
 				agents: {
 					ref: () => ({
 						timeline: {
-							refetch: async () => {
-								if (delayMs > 0) await sleep(delayMs);
-								return { entries };
-							},
+							refetch: async () => ({ entries }),
 						},
 					}),
 				},
 			});
+			const mkDeferredPaseo = (entries) => {
+				let resolveRefetch = null;
+				const paseo = {
+					agents: {
+						ref: () => ({
+							timeline: {
+								refetch: () =>
+									new Promise((resolve) => {
+										resolveRefetch = () => resolve({ entries });
+									}),
+							},
+						}),
+					},
+				};
+				return {
+					paseo,
+					waitStarted: () => waitFor(() => typeof resolveRefetch === "function", 1000),
+					resolve: () => resolveRefetch?.(),
+				};
+			};
 			const turnEntries = [
 				{ turnId: "turn-1", item: { type: "user_message", text: "build it" } },
 				{ turnId: "turn-1", item: { type: "assistant_message", text: "built" } },
 			];
 
-			writeFileSync(join(dir, "mode"), "suggestion");
-			rmSync(join(dir, "recorded.json"), { force: true });
+			setMode("suggestion");
+			clearRecords("turn");
 			await hooks.get("agent.turn.before")({ agent: agentA, turnId: "turn-1" });
 			await hooks.get("agent.turn.after")(
 				{ agent: agentA, turnId: "turn-1", outcome: { kind: "completed" } },
@@ -809,17 +881,20 @@ try {
 
 			// agent.close.after aborts in-flight prediction, clears current suggestion, and cleans generation/startedAt
 			if (hooks.has("agent.close.after")) {
-				writeFileSync(join(dir, "mode"), "hang");
+				setMode("hang");
 				rmSync(join(dir, "pid"), { force: true });
 				const hangingAfter = hooks.get("agent.turn.after")(
 					{ agent: agentA, turnId: "turn-1", outcome: { kind: "completed" } },
 					{ paseo: mkPaseo(turnEntries) },
 				);
-				await waitFor(() => existsSync(join(dir, "pid")), 3000);
-				const hangPid = Number(readFileSync(join(dir, "pid"), "utf8"));
+				const hangStarted = await waitFor(
+					() => existsSync(join(dir, "pid")) && readFileSync(join(dir, "pid"), "utf8").trim() !== "",
+					3000,
+				);
+				const hangPid = hangStarted ? Number(readFileSync(join(dir, "pid"), "utf8")) : NaN;
 				await hooks.get("agent.close.after")({ agent: agentA });
 				await hangingAfter;
-				const closedKilled = await waitFor(() => !alive(hangPid), 2000);
+				const closedKilled = hangStarted && (await waitFor(() => !alive(hangPid), 2000));
 				killBestEffort(hangPid);
 				const clearAfterClose = liveEvents.some((e) => e.type === "clear" && e.agentId === "a1");
 				const snapEvents = [];
@@ -832,40 +907,45 @@ try {
 				);
 
 				// Verify startedAt was deleted on close: next turn.after without turn.before sends no stale started_at
-				writeFileSync(join(dir, "mode"), "suggestion");
-				rmSync(join(dir, "recorded.json"), { force: true });
+				setMode("suggestion");
+				clearRecords("turn");
 				await hooks.get("agent.turn.after")(
 					{ agent: agentA, turnId: "turn-1", outcome: { kind: "completed" } },
 					{ paseo: mkPaseo(turnEntries) },
 				);
-				const recAfterClose = JSON.parse(readFileSync(join(dir, "recorded.json"), "utf8"));
-				const payloadAfterClose = JSON.parse(recAfterClose.stdin);
-				check(payloadAfterClose.started_at === undefined, `agent.close.after clears startedAt (got ${payloadAfterClose.started_at})`);
+				const recAfterClose = latestRecord("turn");
+				const payloadAfterClose = recAfterClose ? JSON.parse(recAfterClose.stdin) : null;
+				check(
+					Boolean(payloadAfterClose) && payloadAfterClose.started_at === undefined,
+					`agent.close.after clears startedAt (got ${payloadAfterClose?.started_at})`,
+				);
 			}
 
 			// agent.archive.after aborts in-flight refetch/prediction and clears suggestion
 			if (hooks.has("agent.archive.after")) {
 				const agentB = { id: "a2", workspaceId: "w1", cwd: "/tmp/a2", provider: "claude/sonnet", background: false };
-				writeFileSync(join(dir, "mode"), "suggestion");
+				setMode("suggestion");
 				await hooks.get("agent.turn.before")({ agent: agentB, turnId: "t1" });
 				await hooks.get("agent.turn.after")(
 					{ agent: agentB, turnId: "t1", outcome: { kind: "completed" } },
 					{ paseo: mkPaseo(turnEntries) },
 				);
-				// Start a slow refetch and archive mid-refetch
+				// Start a deferred refetch and archive deterministically mid-refetch
+				const archiveRefetch = mkDeferredPaseo(turnEntries);
 				const slowRefetchAfter = hooks.get("agent.turn.after")(
 					{ agent: agentB, turnId: "t1", outcome: { kind: "completed" } },
-					{ paseo: mkPaseo(turnEntries, 80) },
+					{ paseo: archiveRefetch.paseo },
 				);
-				await sleep(20);
+				const archiveRefetchStarted = await archiveRefetch.waitStarted();
 				await hooks.get("agent.archive.after")({ agent: agentB, archivedAt: "2026-12-14T00:00:00Z" });
+				archiveRefetch.resolve();
 				await slowRefetchAfter;
 				const snapAfterArchive = [];
 				const snapCtrl2 = new AbortController();
 				feedHandler({}, { push: async (ev) => { snapAfterArchive.push(ev); }, signal: snapCtrl2.signal });
 				snapCtrl2.abort();
 				check(
-					!snapAfterArchive[0]?.items?.some((it) => it.agentId === "a2"),
+					archiveRefetchStarted && !snapAfterArchive[0]?.items?.some((it) => it.agentId === "a2"),
 					"agent.archive.after clears suggestion and cancels in-flight refetch without re-showing",
 				);
 			}
@@ -873,21 +953,23 @@ try {
 			// Generation staleness: turn.before during refetch prevents stale turn.after from showing
 			{
 				const agentC = { id: "a3", workspaceId: "w1", cwd: "/tmp/a3", provider: "codex/gpt-5", background: false };
-				writeFileSync(join(dir, "mode"), "suggestion");
+				setMode("suggestion");
 				await hooks.get("agent.turn.before")({ agent: agentC, turnId: "t1" });
+				const staleRefetch = mkDeferredPaseo(turnEntries);
 				const staleAfter = hooks.get("agent.turn.after")(
 					{ agent: agentC, turnId: "t1", outcome: { kind: "completed" } },
-					{ paseo: mkPaseo(turnEntries, 80) },
+					{ paseo: staleRefetch.paseo },
 				);
-				await sleep(20);
+				const staleRefetchStarted = await staleRefetch.waitStarted();
 				await hooks.get("agent.turn.before")({ agent: agentC, turnId: "t2" });
+				staleRefetch.resolve();
 				await staleAfter;
 				const snapStale = [];
 				const snapCtrl3 = new AbortController();
 				feedHandler({}, { push: async (ev) => { snapStale.push(ev); }, signal: snapCtrl3.signal });
 				snapCtrl3.abort();
 				check(
-					!snapStale[0]?.items?.some((it) => it.agentId === "a3"),
+					staleRefetchStarted && !snapStale[0]?.items?.some((it) => it.agentId === "a3"),
 					"generation bump from newer agent.turn.before drops stale turn.after result",
 				);
 			}
@@ -895,64 +977,40 @@ try {
 			// Generation staleness across close -> reopen of the SAME agent ID (delayed first-gen refetch must not collide with new gen 1)
 			{
 				const agentD = { id: "reopen-same-id", workspaceId: "w1", cwd: "/tmp/reopen", provider: "codex/gpt-5", background: false };
-				writeFileSync(join(dir, "mode"), "suggestion");
-				let resolveDelayedRefetch;
-				const delayedPaseo = {
-					agents: {
-						ref: () => ({
-							timeline: {
-								refetch: () =>
-									new Promise((resolve) => {
-										resolveDelayedRefetch = () => resolve({ entries: turnEntries });
-									}),
-							},
-						}),
-					},
-				};
+				setMode("suggestion");
+				const delayedRefetch = mkDeferredPaseo(turnEntries);
 				await hooks.get("agent.turn.before")({ agent: agentD, turnId: "turn-1" });
 				const oldAfter = hooks.get("agent.turn.after")(
 					{ agent: agentD, turnId: "turn-1", outcome: { kind: "completed" } },
-					{ paseo: delayedPaseo },
+					{ paseo: delayedRefetch.paseo },
 				);
-				await waitFor(() => typeof resolveDelayedRefetch === "function", 1000);
+				const delayedRefetchStarted = await delayedRefetch.waitStarted();
 				// Close agent (deletes generation map entry), then reopen same agent ID and start a new turn.
 				await hooks.get("agent.close.after")({ agent: agentD });
-				rmSync(join(dir, "recorded.json"), { force: true });
 				await hooks.get("agent.turn.before")({ agent: agentD, turnId: "turn-1" });
-				await waitFor(() => existsSync(join(dir, "recorded.json")), 3000);
 				// Old refetch resolves while the reopened agent's new turn is active (before its turn.after):
 				// must NOT show the stale suggestion!
-				resolveDelayedRefetch();
+				delayedRefetch.resolve();
 				await oldAfter;
 				const snapAfterReopen = [];
 				const snapCtrlReopen = new AbortController();
 				feedHandler({}, { push: async (ev) => { snapAfterReopen.push(ev); }, signal: snapCtrlReopen.signal });
 				snapCtrlReopen.abort();
 				check(
-					!snapAfterReopen[0]?.items?.some((it) => it.agentId === "reopen-same-id"),
+					delayedRefetchStarted && !snapAfterReopen[0]?.items?.some((it) => it.agentId === "reopen-same-id"),
 					"delayed refetch from closed agent does not collide with reopened same-id generation and show stale suggestion",
 				);
 			}
 
 			// suggestionAccepted RPC delegates to accepted()
 			{
-				writeFileSync(join(dir, "mode"), "record");
-				rmSync(join(dir, "recorded.json"), { force: true });
 				const rpcOut = await handlers.get("next-prompt.accepted")({ id: "rpc-sug-7" });
-				let rec = null;
-				const got = await waitFor(() => {
-					if (!existsSync(join(dir, "recorded.json"))) return false;
-					try {
-						const parsed = JSON.parse(readFileSync(join(dir, "recorded.json"), "utf8"));
-						if (parsed?.args?.[0] === "accepted") {
-							rec = parsed;
-							return true;
-						}
-					} catch {}
-					return false;
-				}, 3000);
+				const rec = await waitForRecord(
+					"accepted",
+					(entry) => JSON.stringify(entry.args) === JSON.stringify(["accepted", "rpc-sug-7", "--via", "paseo"]),
+				);
 				check(
-					rpcOut?.ok === true && got && JSON.stringify(rec.args) === JSON.stringify(["accepted", "rpc-sug-7", "--via", "paseo"]),
+					rpcOut?.ok === true && Boolean(rec),
 					"suggestionAccepted RPC calls core accepted and returns { ok: true }",
 				);
 			}
@@ -973,7 +1031,7 @@ try {
 					check(handlers.has(rpcName), `index.server.ts registers ${rpcName} RPC`);
 				}
 
-				writeFileSync(join(dir, "mode"), "settings-ready");
+				setMode("settings-ready");
 				const ready = await handlers.get("next-prompt.settings.get")({});
 				check(
 					ready.cliState === "ready" && ready.version === "0.2.3-dev+test" && ready.status?.active_provider === "deepseek" && ready.status?.providers?.length === 1,
@@ -981,7 +1039,7 @@ try {
 				);
 
 				// settings.save passes API key via --api-key-stdin and NEVER in argv
-				rmSync(join(dir, "recorded-setup.json"), { force: true });
+				clearRecords("setup");
 				const testSecret = "sk-paseo-secret-never-in-argv";
 				const saveRes = await handlers.get("next-prompt.settings.save")({
 					provider: "deepseek",
@@ -989,9 +1047,10 @@ try {
 					baseUrl: "https://api.deepseek.com",
 					apiKey: testSecret,
 				});
-				const setupRec = JSON.parse(readFileSync(join(dir, "recorded-setup.json"), "utf8"));
+				const setupRec = latestRecord("setup");
 				check(
 					saveRes.ok === true &&
+						Boolean(setupRec) &&
 						setupRec.args.includes("--api-key-stdin") &&
 						!setupRec.args.some((a) => String(a).includes(testSecret)) &&
 						setupRec.stdin.trim() === testSecret &&
@@ -1014,21 +1073,21 @@ try {
 				check(!nlRes.ok && !bothRes.ok, "settings.save rejects multi-line API keys and conflicting apiKey + clearApiKey");
 
 				// clearApiKey + skipProbe flags
-				rmSync(join(dir, "recorded-setup.json"), { force: true });
+				clearRecords("setup");
 				const clearRes = await handlers.get("next-prompt.settings.save")({
 					provider: "deepseek",
 					model: "deepseek-chat",
 					clearApiKey: true,
 					skipProbe: true,
 				});
-				const clearRec = JSON.parse(readFileSync(join(dir, "recorded-setup.json"), "utf8"));
+				const clearRec = latestRecord("setup");
 				check(
-					clearRes.ok === true && clearRec.args.includes("--clear-api-key") && clearRec.args.includes("--no-probe"),
+					clearRes.ok === true && Boolean(clearRec) && clearRec.args.includes("--clear-api-key") && clearRec.args.includes("--no-probe"),
 					"settings.save forwards --clear-api-key and --no-probe",
 				);
 
 				// Redacts secret if CLI stderr echoes it on failure
-				writeFileSync(join(dir, "mode"), "settings-setup-fail-echo");
+				setMode("settings-setup-fail-echo");
 				const failRes = await handlers.get("next-prompt.settings.save")({
 					provider: "deepseek",
 					model: "deepseek-chat",
@@ -1040,34 +1099,36 @@ try {
 				);
 
 				// toggle, probe, nativeClaude, listModels
-				writeFileSync(join(dir, "mode"), "settings-ready");
-				rmSync(join(dir, "recorded-off.json"), { force: true });
+				setMode("settings-ready");
+				clearRecords("off");
 				const toggleRes = await handlers.get("next-prompt.settings.toggle")({ enabled: false });
-				const offRec = JSON.parse(readFileSync(join(dir, "recorded-off.json"), "utf8"));
-				check(toggleRes.ok === true && offRec.args[0] === "off", "settings.toggle invokes next-prompt off/on");
+				const offRec = latestRecord("off");
+				check(toggleRes.ok === true && offRec?.args?.[0] === "off", "settings.toggle invokes next-prompt off/on");
 
-				rmSync(join(dir, "recorded-probe.json"), { force: true });
+				clearRecords("probe");
 				const probeRes = await handlers.get("next-prompt.settings.probe")({ model: "deepseek:deepseek-chat" });
-				const probeRec = JSON.parse(readFileSync(join(dir, "recorded-probe.json"), "utf8"));
+				const probeRec = latestRecord("probe");
 				check(
 					probeRes.ok === true &&
+						Boolean(probeRec) &&
 						JSON.stringify(probeRec.args) === JSON.stringify(["probe", "--runs", "1", "--", "deepseek:deepseek-chat"]),
 					"settings.probe passes -- before positional model to prevent flag override",
 				);
 
-				rmSync(join(dir, "recorded-probe.json"), { force: true });
+				clearRecords("probe");
 				await handlers.get("next-prompt.settings.probe")({ model: "--runs=100" });
-				const probeFlagRec = JSON.parse(readFileSync(join(dir, "recorded-probe.json"), "utf8"));
+				const probeFlagRec = latestRecord("probe");
 				check(
+					Boolean(probeFlagRec) &&
 					JSON.stringify(probeFlagRec.args) === JSON.stringify(["probe", "--runs", "1", "--", "--runs=100"]),
 					"settings.probe isolates flag-like model strings after --",
 				);
 
-				rmSync(join(dir, "recorded-native.json"), { force: true });
+				clearRecords("native");
 				const nativeRes = await handlers.get("next-prompt.settings.native_claude")({ policy: "respect" });
-				const nativeRec = JSON.parse(readFileSync(join(dir, "recorded-native.json"), "utf8"));
+				const nativeRec = latestRecord("native");
 				check(
-					nativeRes.ok === true && JSON.stringify(nativeRec.args) === JSON.stringify(["native", "claude", "respect"]),
+					nativeRes.ok === true && Boolean(nativeRec) && JSON.stringify(nativeRec.args) === JSON.stringify(["native", "claude", "respect"]),
 					"settings.native_claude invokes next-prompt native claude <policy>",
 				);
 
@@ -1078,45 +1139,45 @@ try {
 				);
 
 				// check_update, apply_update, refresh_integrations
-				rmSync(join(dir, "recorded-update.json"), { force: true });
+				clearRecords("update");
 				const checkUpdateRes = await handlers.get("next-prompt.settings.check_update")({});
-				const checkUpdateRec = JSON.parse(readFileSync(join(dir, "recorded-update.json"), "utf8"));
+				const checkUpdateRec = latestRecord("update");
 				check(
 					checkUpdateRes.ok === true &&
 						checkUpdateRes.update?.status === "update_available" &&
 						checkUpdateRes.update?.latest === "v0.2.4" &&
 						checkUpdateRes.update?.can_self_update === true &&
-						JSON.stringify(checkUpdateRec.args) === JSON.stringify(["update", "--check", "--json"]) &&
-						checkUpdateRec.shimKeys.length === 0,
+						JSON.stringify(checkUpdateRec?.args) === JSON.stringify(["update", "--check", "--json"]) &&
+						checkUpdateRec?.shimKeys.length === 0,
 					"settings.check_update invokes update --check --json and validates UpdateCheckInfo",
 				);
 
-				rmSync(join(dir, "recorded-update.json"), { force: true });
+				clearRecords("update");
 				const applyUpdateRes = await handlers.get("next-prompt.settings.apply_update")({});
-				const applyUpdateRec = JSON.parse(readFileSync(join(dir, "recorded-update.json"), "utf8"));
+				const applyUpdateRec = latestRecord("update");
 				check(
 					applyUpdateRes.ok === true &&
 						applyUpdateRes.result?.updated === true &&
 						applyUpdateRes.result?.current === "v0.2.4" &&
 						applyUpdateRes.message.includes("Restart Paseo daemon") &&
 						applyUpdateRes.settings?.cliState === "ready" &&
-						JSON.stringify(applyUpdateRec.args) === JSON.stringify(["update", "--apply", "--json"]),
+						JSON.stringify(applyUpdateRec?.args) === JSON.stringify(["update", "--apply", "--json"]),
 					"settings.apply_update invokes update --apply --json, surfaces restart_note, and refreshes settings snapshot",
 				);
 
-				rmSync(join(dir, "recorded-install.json"), { force: true });
+				clearRecords("install");
 				const refreshRes = await handlers.get("next-prompt.settings.refresh_integrations")({});
-				const refreshRec = JSON.parse(readFileSync(join(dir, "recorded-install.json"), "utf8"));
+				const refreshRec = latestRecord("install");
 				check(
 					refreshRes.ok === true &&
 						refreshRes.message.includes("Refreshed managed integrations") &&
 						refreshRes.settings?.cliState === "ready" &&
-						JSON.stringify(refreshRec.args) === JSON.stringify(["install", "--refresh"]),
+						JSON.stringify(refreshRec?.args) === JSON.stringify(["install", "--refresh"]),
 					"settings.refresh_integrations invokes install --refresh and refreshes settings snapshot",
 				);
 
 				// Outdated CLI (<= 0.2.2 without status --json)
-				writeFileSync(join(dir, "mode"), "settings-outdated");
+				setMode("settings-outdated");
 				const outdated = await handlers.get("next-prompt.settings.get")({});
 				check(
 					outdated.cliState === "outdated" && outdated.version === "0.2.2",
@@ -1878,6 +1939,6 @@ try {
 	check(false, `unexpected error: ${error?.stack ?? error}`);
 } finally {
 	process.chdir(startCwd);
-	rmSync(dir, { recursive: true, force: true });
+	rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 }
 process.exit(failed ? 1 : 0);
