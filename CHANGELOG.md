@@ -2,6 +2,18 @@
 
 All notable changes to `next-prompt` are documented in this file.
 
+## [v0.2.7] - 2026-12-18
+
+### Herdr
+- **Single auto-hiding floating card (#18)**: Replaced the docked bar plus floating window with one compact card that follows the Herdr theme and shows the suggestion (single line, full text on hover), a faint source tag, **Insert** and **×**. It renders nothing while idle, after Insert or Dismiss, or while paused, so the "waiting for turn" / "paused" placeholders are gone. The built-in `main` layout is read-only, so the card is a `keep: true` overlay window (`key: "next-prompt-card"`) instead of a `place: "bottom"` dock; a personal layout can mount it as a native `floating` block instead.
+- **`install` opens the card, `uninstall` closes it (#18)**: When Herdr is running, `install`, `install --only herdr` and `install --refresh` open the card once (checking `herdr-app status` first, because `mod.open` toggles), and `uninstall` closes it before removing the mod files so Herdr keeps no stale overlay. Without a running Herdr or `herdr-app` the install still succeeds and prints the one-time manual step.
+
+### Paseo
+- **Leaner Settings model picker and save actions (#19)**: Ready providers fetch their model list automatically into one **Model** dropdown that includes the configured model; a **Custom / fallback chain…** entry reveals the free-form field, and a **Disable reasoning (:nothink)** switch replaces typing the suffix. Saving is one **Save** action that probes first; **Save without testing** appears only after a failed probe.
+
+### Docs
+- **Quick Start lists `next-prompt ui` next to `setup` (#17)**, and `docs/HOSTS.md` now describes the Herdr card accurately.
+
 ## [v0.2.6] - 2026-12-18
 
 ### Bug Fixes
