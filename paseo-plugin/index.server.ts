@@ -1,6 +1,9 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   getSettings,
+  handleSettingsApplyUpdate,
+  handleSettingsCheckUpdate,
+  handleSettingsRefreshIntegrations,
   listProviderModels,
   probeCurrentModel,
   saveSettings,
@@ -9,10 +12,13 @@ import {
 } from "./server/settings";
 import { accepted, readTurns, turnEnded, turnStarted } from "./server/turn";
 import {
+  settingsApplyUpdate,
+  settingsCheckUpdate,
   settingsGet,
   settingsListModels,
   settingsNativeClaude,
   settingsProbe,
+  settingsRefreshIntegrations,
   settingsSave,
   settingsToggle,
 } from "./shared/settings";
@@ -68,6 +74,9 @@ export default function contribute(server: PluginServerContext) {
   server.handle(settingsProbe, async (input) => probeCurrentModel(input));
   server.handle(settingsNativeClaude, async (input) => setNativeClaudePolicy(input));
   server.handle(settingsListModels, async (input) => listProviderModels(input));
+  server.handle(settingsCheckUpdate, async () => handleSettingsCheckUpdate());
+  server.handle(settingsApplyUpdate, async () => handleSettingsApplyUpdate());
+  server.handle(settingsRefreshIntegrations, async () => handleSettingsRefreshIntegrations());
 
   // Agents Paseo starts would also run next-prompt's own CLI hooks; this plugin reports their turns.
   server.addHook("agent.open.before", async ({ request }) => ({

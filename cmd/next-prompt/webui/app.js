@@ -4,10 +4,14 @@ import {
   PROTOCOL_OPTIONS,
   PROVIDER_PRESETS,
   buildSaveRequest,
+  describeIntegrationDrift,
   describeKeyHint,
   describeKeySource,
   describeStatusHint,
+  describeUpdateApplyResult,
+  describeUpdateCheck,
   hasOriginChange,
+  hasRefreshableDrift,
   initialFormForProvider,
   presetFor,
   providerInfo,
@@ -42,6 +46,9 @@ const state = {
   busy: false,
   providerGen: 0,
   stopped: false,
+  updateCheck: null,
+  updateMessage: "",
+  updateTone: "info",
 };
 
 class ServerGone extends Error {}
@@ -93,7 +100,9 @@ function handleError(error) {
 
 function setBusy(busy) {
   state.busy = busy;
-  for (const el of document.querySelectorAll("#form input, #form select, #form button, #claude-policy, #provider-list button")) {
+  for (const el of document.querySelectorAll(
+    "#form input, #form select, #form button, #claude-policy, #provider-list button, .update-controls button",
+  )) {
     el.disabled = busy || state.stopped;
   }
   if (!busy && !state.stopped) syncVisibility();
@@ -189,7 +198,52 @@ function renderStatus() {
       ? `Paused by ${status.pause_env}`
       : "Paused";
   $("claude-policy").value = status.native_claude || "default";
+  renderUpdates();
   renderProviders();
+}
+
+function setUpdateMessage(message, tone = "info") {
+  state.updateMessage = message;
+  state.updateTone = tone;
+  renderUpdates();
+}
+
+function renderUpdates() {
+  const status = state.status;
+  const drift = hasRefreshableDrift(status) || hasRefreshableDrift(state.updateCheck);
+  $("refresh-integrations").hidden = !drift;
+
+  let message = state.updateMessage;
+  let tone = state.updateTone;
+  let canSelfUpdate = false;
+  let showCopyCommand = false;
+  let showCommandText = false;
+  let upgradeCommand = "";
+
+  if (state.updateCheck) {
+    const view = describeUpdateCheck(state.updateCheck);
+    if (!message) {
+      message = view.message;
+      tone = view.tone;
+    }
+    canSelfUpdate = view.canSelfUpdate;
+    showCopyCommand = view.showCopyCommand;
+    showCommandText = view.showCommandText;
+    upgradeCommand = view.upgradeCommand;
+  } else if (!message && drift) {
+    message = describeIntegrationDrift(status);
+    tone = "info";
+  }
+
+  $("apply-update").hidden = !canSelfUpdate;
+  $("copy-upgrade-cmd").hidden = !showCopyCommand;
+  $("upgrade-cmd").textContent = upgradeCommand;
+  $("upgrade-cmd-wrap").hidden = !showCommandText;
+
+  const el = $("update-status");
+  el.textContent = message;
+  el.className = tone === "ok" ? "small update-status-ok" : tone === "err" ? "small update-status-err" : "small muted";
+  el.hidden = !message;
 }
 
 function loadForm(provider) {
@@ -356,6 +410,101 @@ async function mutate(path, body) {
   }
 }
 
+async function checkUpdates() {
+  if (state.busy || state.stopped) return;
+  setBusy(true);
+  state.updateCheck = null;
+  setUpdateMessage("Checking for updates…", "info");
+  try {
+    const res = await api("update/check", {});
+    if (!res.ok) {
+      setUpdateMessage(res.error || "Update check failed.", "err");
+      return;
+    }
+    state.updateCheck = res.update;
+    const view = describeUpdateCheck(res.update);
+    setUpdateMessage(view.message, view.tone);
+  } catch (error) {
+    if (error instanceof ServerGone) {
+      handleError(error);
+    } else {
+      setUpdateMessage(error instanceof Error ? error.message : String(error), "err");
+    }
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function applyUpdate() {
+  if (state.busy || state.stopped) return;
+  setBusy(true);
+  setUpdateMessage("Downloading and applying update…", "info");
+  try {
+    const res = await api("update/apply", {});
+    if (res.settings) applySnapshot(res.settings);
+    if (!res.ok) {
+      setUpdateMessage(res.error || "Update failed.", "err");
+      return;
+    }
+    state.updateCheck = null;
+    setUpdateMessage(describeUpdateApplyResult(res.result), "ok");
+    if (res.result?.refresh_output) {
+      output(res.result.refresh_output, true);
+    }
+  } catch (error) {
+    if (error instanceof ServerGone) {
+      handleError(error);
+    } else {
+      setUpdateMessage(error instanceof Error ? error.message : String(error), "err");
+    }
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function refreshIntegrations() {
+  if (state.busy || state.stopped) return;
+  setBusy(true);
+  setUpdateMessage("Refreshing integrations…", "info");
+  try {
+    const res = await api("refresh", {});
+    if (res.ok && state.updateCheck) {
+      state.updateCheck = { ...state.updateCheck, runtime_status: "", herdr_status: "" };
+    }
+    if (res.settings) applySnapshot(res.settings);
+    if (!res.ok) {
+      setUpdateMessage(res.error || "Failed to refresh integrations.", "err");
+      return;
+    }
+    setUpdateMessage(res.output || "Integrations refreshed.", "ok");
+  } catch (error) {
+    if (error instanceof ServerGone) {
+      handleError(error);
+    } else {
+      setUpdateMessage(error instanceof Error ? error.message : String(error), "err");
+    }
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function copyUpgradeCommand() {
+  const cmd = state.updateCheck?.upgrade_command?.trim() ?? "";
+  if (!cmd) return;
+  const btn = $("copy-upgrade-cmd");
+  try {
+    await navigator.clipboard.writeText(cmd);
+    btn.textContent = "Copied";
+    setTimeout(() => {
+      btn.textContent = "Copy command";
+    }, 1800);
+  } catch {
+    $("upgrade-cmd").textContent = cmd;
+    $("upgrade-cmd-wrap").hidden = false;
+    setUpdateMessage("Clipboard unavailable; copy the command shown below.", "info");
+  }
+}
+
 function wire() {
   fillSelect($("protocol"), PROTOCOL_OPTIONS, "chat");
   fillSelect($("claude-policy"), CLAUDE_POLICY_OPTIONS, "default");
@@ -386,6 +535,10 @@ function wire() {
   });
   $("enabled").addEventListener("change", (event) => mutate("toggle", { enabled: event.target.checked }));
   $("claude-policy").addEventListener("change", (event) => mutate("native-claude", { policy: event.target.value }));
+  $("check-updates").addEventListener("click", checkUpdates);
+  $("apply-update").addEventListener("click", applyUpdate);
+  $("refresh-integrations").addEventListener("click", refreshIntegrations);
+  $("copy-upgrade-cmd").addEventListener("click", copyUpgradeCommand);
 
   setInterval(() => {
     if (!state.stopped) api("heartbeat").catch(handleError);

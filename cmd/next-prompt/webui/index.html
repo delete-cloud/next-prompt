@@ -31,6 +31,19 @@
         <label for="claude-policy">Claude Code suggestions</label>
         <select id="claude-policy"></select>
       </div>
+      <div class="row updates-row">
+        <span class="row-label">Updates</span>
+        <div class="update-controls">
+          <button id="check-updates" type="button" class="secondary">Check for updates</button>
+          <button id="refresh-integrations" type="button" class="secondary" hidden>Refresh integrations</button>
+          <button id="apply-update" type="button" hidden>Update now</button>
+          <button id="copy-upgrade-cmd" type="button" class="secondary" hidden>Copy command</button>
+        </div>
+      </div>
+      <div id="update-status" class="small" hidden></div>
+      <div id="upgrade-cmd-wrap" class="upgrade-cmd" hidden>
+        <code id="upgrade-cmd"></code>
+      </div>
       <div id="data-dir" class="muted small"></div>
     </section>
 

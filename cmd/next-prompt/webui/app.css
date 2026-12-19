@@ -49,6 +49,12 @@ main { max-width: 1080px; margin: 0 auto; padding: 16px 24px 40px; }
 @media (max-width: 760px) { .columns { grid-template-columns: 1fr; } }
 
 .row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.row-label { font-weight: 500; }
+.update-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.update-status-ok { color: var(--ok); }
+.update-status-err { color: var(--err); }
+.upgrade-cmd { padding: 8px 10px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); overflow-x: auto; }
+.upgrade-cmd code { white-space: pre-wrap; word-break: break-all; }
 
 .providers ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
 .providers button { width: 100%; text-align: left; background: none; color: var(--text); border: 1px solid transparent; padding: 8px 10px; border-radius: 8px; cursor: pointer; display: grid; gap: 2px; font: inherit; }

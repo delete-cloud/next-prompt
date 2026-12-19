@@ -22,10 +22,14 @@ import {
   type ProtocolId,
   type ProviderId,
   type SettingsSnapshot,
+  type UpdateCheckInfo,
+  settingsApplyUpdate,
+  settingsCheckUpdate,
   settingsGet,
   settingsListModels,
   settingsNativeClaude,
   settingsProbe,
+  settingsRefreshIntegrations,
   settingsSave,
   settingsToggle,
 } from "../shared/settings";
@@ -36,9 +40,12 @@ import {
   CLAUDE_POLICY_OPTIONS,
   composeModelValue,
   CUSTOM_MODEL_SENTINEL,
+  describeDriftHint,
   describeKeyHint,
   describeStatusHint,
+  describeUpdateHint,
   hasOriginChange,
+  hasRefreshableDrift,
   initialFormForProvider,
   INVALID_URL_SENTINEL,
   isClaudePolicy,
@@ -64,6 +71,9 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
   const runProbe = useRpc(settingsProbe);
   const runNativeClaude = useRpc(settingsNativeClaude);
   const runListModels = useRpc(settingsListModels);
+  const runCheckUpdate = useRpc(settingsCheckUpdate);
+  const runApplyUpdate = useRpc(settingsApplyUpdate);
+  const runRefreshIntegrations = useRpc(settingsRefreshIntegrations);
 
   const [snapshot, setSnapshot] = useState<SettingsSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
@@ -73,6 +83,14 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
   const [probeError, setProbeError] = useState<string | null>(null);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckInfo | null>(null);
+  const [updateMessage, setUpdateMessage] = useState<string | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [applyingUpdate, setApplyingUpdate] = useState(false);
+  const [refreshingIntegrations, setRefreshingIntegrations] = useState(false);
+  const [refreshMessage, setRefreshMessage] = useState<string | null>(null);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
 
   const [provider, setProvider] = useState<ProviderId>("deepseek");
   const [protocol, setProtocol] = useState<ProtocolId>("chat");
@@ -218,6 +236,14 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
     setProbeError(null);
     setSaveMessage(null);
     setSaveError(null);
+    setUpdateInfo(null);
+    setUpdateMessage(null);
+    setUpdateError(null);
+    setCheckingUpdate(false);
+    setApplyingUpdate(false);
+    setRefreshingIntegrations(false);
+    setRefreshMessage(null);
+    setRefreshError(null);
     setShowSaveWithoutTest(false);
     setCustomModelMode(false);
     apiKeyInputRef.current?.replaceText("");
@@ -456,6 +482,108 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
     [applyRefreshedSnapshot, runNativeClaude, toast],
   );
 
+  const handleCheckUpdate = useCallback(async () => {
+    const hostGen = hostGenRef.current;
+    setCheckingUpdate(true);
+    setUpdateError(null);
+    setUpdateMessage(null);
+    try {
+      const res = await runCheckUpdate({});
+      if (isStaleGeneration(hostGenRef.current, hostGen)) return;
+      if (res.ok && res.update) {
+        setUpdateInfo(res.update);
+        if (res.update.status === "update_available") {
+          toast.show(`Update available: ${res.update.latest}`, { variant: "info" });
+        } else if (res.update.status === "up_to_date") {
+          toast.show(`Up to date (${res.update.current})`, { variant: "success" });
+        }
+      } else {
+        const msg = res.error || "Update check failed.";
+        setUpdateError(msg);
+        toast.error(msg);
+      }
+    } catch (error) {
+      if (isStaleGeneration(hostGenRef.current, hostGen)) return;
+      const msg = error instanceof Error ? error.message : String(error);
+      setUpdateError(msg);
+      toast.error(msg);
+    } finally {
+      if (!isStaleGeneration(hostGenRef.current, hostGen)) setCheckingUpdate(false);
+    }
+  }, [runCheckUpdate, toast]);
+
+  const handleApplyUpdate = useCallback(async () => {
+    const hostGen = hostGenRef.current;
+    setApplyingUpdate(true);
+    setBusy(true);
+    setUpdateError(null);
+    setUpdateMessage(null);
+    try {
+      const res = await runApplyUpdate({});
+      if (isStaleGeneration(hostGenRef.current, hostGen)) return;
+      applyRefreshedSnapshot(res.settings);
+      if (res.ok && res.result) {
+        setUpdateMessage(res.message);
+        const appliedVersion = res.result.current;
+        setUpdateInfo((prev) =>
+          prev
+            ? {
+                ...prev,
+                current: appliedVersion,
+                current_raw: appliedVersion,
+                status: "up_to_date",
+                can_self_update: false,
+              }
+            : null,
+        );
+        toast.show(res.message, { variant: "success" });
+      } else {
+        setUpdateError(res.message);
+        toast.error(res.message);
+      }
+    } catch (error) {
+      if (isStaleGeneration(hostGenRef.current, hostGen)) return;
+      const msg = error instanceof Error ? error.message : String(error);
+      setUpdateError(msg);
+      toast.error(msg);
+    } finally {
+      if (!isStaleGeneration(hostGenRef.current, hostGen)) {
+        setApplyingUpdate(false);
+        setBusy(false);
+      }
+    }
+  }, [applyRefreshedSnapshot, runApplyUpdate, toast]);
+
+  const handleRefreshIntegrations = useCallback(async () => {
+    const hostGen = hostGenRef.current;
+    setRefreshingIntegrations(true);
+    setBusy(true);
+    setRefreshMessage(null);
+    setRefreshError(null);
+    try {
+      const res = await runRefreshIntegrations({});
+      if (isStaleGeneration(hostGenRef.current, hostGen)) return;
+      applyRefreshedSnapshot(res.settings);
+      if (res.ok) {
+        setRefreshMessage(res.message);
+        toast.show("Integrations refreshed", { variant: "success" });
+      } else {
+        setRefreshError(res.message);
+        toast.error(res.message);
+      }
+    } catch (error) {
+      if (isStaleGeneration(hostGenRef.current, hostGen)) return;
+      const msg = error instanceof Error ? error.message : String(error);
+      setRefreshError(msg);
+      toast.error(msg);
+    } finally {
+      if (!isStaleGeneration(hostGenRef.current, hostGen)) {
+        setRefreshingIntegrations(false);
+        setBusy(false);
+      }
+    }
+  }, [applyRefreshedSnapshot, runRefreshIntegrations, toast]);
+
   if (loading && !snapshot) {
     return <Loading />;
   }
@@ -601,6 +729,43 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
             disabled={busy || !status.configured}
             onPress={() => void handleProbe()}
           />
+          {hasRefreshableDrift(status) ? (
+            <SettingsAction
+              label="Refresh integrations"
+              hint={refreshMessage ?? describeDriftHint(status)}
+              error={refreshError}
+              actionLabel={refreshingIntegrations ? "Refreshing..." : "Refresh"}
+              disabled={busy || refreshingIntegrations}
+              onPress={() => void handleRefreshIntegrations()}
+            />
+          ) : null}
+          <SettingsAction
+            label="Updates"
+            hint={updateMessage ?? describeUpdateHint(updateInfo, status.version)}
+            error={updateError}
+            actionLabel={checkingUpdate ? "Checking..." : "Check"}
+            disabled={busy || checkingUpdate || applyingUpdate}
+            onPress={() => void handleCheckUpdate()}
+          />
+          {updateInfo?.status === "update_available" ? (
+            updateInfo.can_self_update ? (
+              <SettingsAction
+                label={`Install ${updateInfo.latest}`}
+                hint="Download verified release binary, replace in place, and refresh installed integrations."
+                actionLabel={applyingUpdate ? "Updating..." : "Update"}
+                disabled={busy || applyingUpdate || checkingUpdate}
+                onPress={() => void handleApplyUpdate()}
+              />
+            ) : (
+              <SettingsAction
+                label="Upgrade command"
+                hint={updateInfo.upgrade_command}
+                actionLabel="Copy"
+                disabled={busy}
+                onPress={() => void handleCopy(updateInfo.upgrade_command, "upgrade command")}
+              />
+            )
+          ) : null}
         </SettingsCard>
       </SettingsSection>
 

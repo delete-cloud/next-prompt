@@ -4,6 +4,8 @@ import { coreEnv, resolveCoreCommand } from "./turn";
 import {
   CoreStatusSchema,
   ModelChoiceSchema,
+  UpdateApplyInfoSchema,
+  UpdateCheckInfoSchema,
   type SettingsSnapshot,
   type settingsListModels,
   type settingsNativeClaude,
@@ -414,4 +416,128 @@ export async function listProviderModels({ provider }: RpcInput<typeof settingsL
     if (checked.success) models.push(checked.data);
   }
   return { ok: true, error: "", models };
+}
+
+export async function handleSettingsCheckUpdate() {
+  const res = await runCore(["update", "--check", "--json"], { timeoutMs: 15000 });
+  if (res.missing) {
+    return {
+      ok: false,
+      error: res.spawnError || "next-prompt CLI was not found on this host.",
+      update: null,
+    };
+  }
+  if (res.timedOut) {
+    return { ok: false, error: "Timed out checking for updates.", update: null };
+  }
+  if (res.code !== 0) {
+    return {
+      ok: false,
+      error: firstNonEmpty(res.stderr, res.stdout, res.spawnError || `Update check failed (exit ${res.code}).`),
+      update: null,
+    };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(res.stdout);
+  } catch (error) {
+    return {
+      ok: false,
+      error: `Could not parse update check JSON: ${error instanceof Error ? error.message : String(error)}`,
+      update: null,
+    };
+  }
+  const checked = UpdateCheckInfoSchema.safeParse(parsed);
+  if (!checked.success) {
+    return {
+      ok: false,
+      error: "next-prompt update check JSON did not match expected schema.",
+      update: null,
+    };
+  }
+  return { ok: true, error: "", update: checked.data };
+}
+
+export async function handleSettingsApplyUpdate() {
+  const res = await runCore(["update", "--apply", "--json"], { timeoutMs: 90000 });
+  const settings = await getSettings();
+  if (res.missing) {
+    return {
+      ok: false,
+      message: res.spawnError || "next-prompt CLI was not found on this host.",
+      result: null,
+      settings,
+    };
+  }
+  if (res.timedOut) {
+    return {
+      ok: false,
+      message: "Timed out applying update.",
+      result: null,
+      settings,
+    };
+  }
+  if (res.code !== 0) {
+    return {
+      ok: false,
+      message: firstNonEmpty(res.stderr, res.stdout, res.spawnError || `Update failed (exit ${res.code}).`),
+      result: null,
+      settings,
+    };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(res.stdout);
+  } catch (error) {
+    return {
+      ok: false,
+      message: `Could not parse update result JSON: ${error instanceof Error ? error.message : String(error)}`,
+      result: null,
+      settings,
+    };
+  }
+  const checked = UpdateApplyInfoSchema.safeParse(parsed);
+  if (!checked.success) {
+    return {
+      ok: false,
+      message: "next-prompt update result JSON did not match expected schema.",
+      result: null,
+      settings,
+    };
+  }
+  const baseMessage = checked.data.updated
+    ? `Updated ${checked.data.previous} -> ${checked.data.current}.`
+    : `Already up to date (${checked.data.current}).`;
+  const message = checked.data.restart_note
+    ? `${baseMessage} ${checked.data.restart_note}`
+    : baseMessage;
+  return {
+    ok: true,
+    message,
+    result: checked.data,
+    settings,
+  };
+}
+
+export async function handleSettingsRefreshIntegrations() {
+  const res = await runCore(["install", "--refresh"], { timeoutMs: 30000 });
+  const settings = await getSettings();
+  if (res.missing || res.timedOut || res.code !== 0) {
+    return {
+      ok: false,
+      message: firstNonEmpty(
+        res.stderr,
+        res.stdout,
+        res.timedOut
+          ? "Timed out refreshing integrations."
+          : res.spawnError || `Command exited with code ${res.code}`,
+      ),
+      settings,
+    };
+  }
+  return {
+    ok: true,
+    message: firstNonEmpty(res.stdout, res.stderr, "Integrations refreshed."),
+    settings,
+  };
 }

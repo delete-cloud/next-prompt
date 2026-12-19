@@ -53,7 +53,7 @@ var groups = []commandGroup{
 		{"ignore", "[options] <session-id>...", "Exclude sessions from style samples and evaluation.", "ignore --reason demo 3f4b2a", ignoreCommand},
 		{"prune", "[options]", "Compact old events while preserving ignore records.", "prune --days 90 --dry-run", pruneCommand},
 		{"version", "[--check]", "Print the binary version (optionally check for updates).", "version --check", versionCommand},
-		{"update", "[--check]", "Check for a newer release and show upgrade steps for this installation.", "update --check", updateCommand},
+		{"update", "[--check | --apply] [--json]", "Check for a newer release, or verify and apply a standalone update.", "update --check", updateCommand},
 	}},
 	{"Host Adapters & Internal", []command{
 		{"hook", "--source <name> [options]", "Read a host hook event from stdin.", "hook --source codex < event.json", hookCommand},

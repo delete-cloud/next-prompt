@@ -229,3 +229,98 @@ export function readSessionToken(hash, stored) {
   if (/^[0-9a-f]{64}$/.test(fromHash)) return fromHash;
   return /^[0-9a-f]{64}$/.test(stored ?? "") ? stored : "";
 }
+
+export const REFRESHABLE_DRIFT_STATUSES = Object.freeze(["outdated", "exe_mismatch", "incomplete"]);
+
+export function hasRefreshableDrift(status) {
+  if (!status || typeof status !== "object") return false;
+  return (
+    REFRESHABLE_DRIFT_STATUSES.includes(status.runtime_status) ||
+    REFRESHABLE_DRIFT_STATUSES.includes(status.herdr_status)
+  );
+}
+
+export function describeIntegrationDrift(status) {
+  if (!status || typeof status !== "object") return "";
+  const parts = [];
+  if (REFRESHABLE_DRIFT_STATUSES.includes(status.runtime_status)) {
+    parts.push(`runtime: ${status.runtime_status}`);
+  }
+  if (REFRESHABLE_DRIFT_STATUSES.includes(status.herdr_status)) {
+    parts.push(`herdr: ${status.herdr_status}`);
+  }
+  if (parts.length === 0) return "";
+  return `Integrations need refresh (${parts.join(", ")}).`;
+}
+
+export function describeUpdateCheck(update) {
+  if (!update || typeof update !== "object" || !update.status) {
+    throw new Error("Update check response is missing status.");
+  }
+  const upgradeCommand = typeof update.upgrade_command === "string" ? update.upgrade_command.trim() : "";
+  switch (update.status) {
+    case "up_to_date":
+      return {
+        message: `Up to date (${update.current || update.latest})`,
+        canSelfUpdate: false,
+        showCopyCommand: false,
+        showCommandText: false,
+        upgradeCommand: "",
+        tone: "ok",
+      };
+    case "update_available": {
+      const canSelfUpdate = update.can_self_update === true;
+      return {
+        message: `Update available: ${update.current} -> ${update.latest}`,
+        canSelfUpdate,
+        showCopyCommand: Boolean(upgradeCommand),
+        showCommandText: !canSelfUpdate && Boolean(upgradeCommand),
+        upgradeCommand,
+        tone: "info",
+      };
+    }
+    case "dev_build":
+      return {
+        message: `Development build (${update.current_raw || update.current}); latest release is ${update.latest}`,
+        canSelfUpdate: false,
+        showCopyCommand: false,
+        showCommandText: false,
+        upgradeCommand: "",
+        tone: "info",
+      };
+    case "ahead":
+      return {
+        message: `Ahead of latest release (${update.current} > ${update.latest})`,
+        canSelfUpdate: false,
+        showCopyCommand: false,
+        showCommandText: false,
+        upgradeCommand: "",
+        tone: "info",
+      };
+    default:
+      return {
+        message: `Update status: ${update.status}`,
+        canSelfUpdate: false,
+        showCopyCommand: false,
+        showCommandText: false,
+        upgradeCommand: "",
+        tone: "info",
+      };
+  }
+}
+
+export function describeUpdateApplyResult(result) {
+  if (!result || typeof result !== "object") {
+    throw new Error("Update apply response is missing result.");
+  }
+  const parts = [];
+  if (result.updated) {
+    parts.push(`Updated ${result.previous} -> ${result.current}.`);
+  } else {
+    parts.push(`Already up to date (${result.current || result.previous}).`);
+  }
+  if (result.restart_note) {
+    parts.push(result.restart_note);
+  }
+  return parts.join(" ");
+}

@@ -1,8 +1,13 @@
 package main
 
 import (
+	"archive/tar"
+	"archive/zip"
 	"bytes"
+	"compress/gzip"
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -361,5 +366,199 @@ func TestDoctorAndStatusReportRuntimeAndHerdrOutdatedAsWarnings(t *testing.T) {
 	}
 	if snap.RuntimeStatus != "outdated" || snap.HerdrStatus != "outdated" {
 		t.Fatalf("status --json drift = (runtime=%q, herdr=%q), want (outdated, outdated)", snap.RuntimeStatus, snap.HerdrStatus)
+	}
+}
+
+func makeTestTarGz(t *testing.T, name string, data []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0755, Size: int64(len(data))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func makeTestZip(t *testing.T, name string, data []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, err := zw.Create(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestUpdateCheckJSONAndSelfUpdateApply(t *testing.T) {
+	newBinBytes := []byte("#!/bin/sh\necho updated-v0.2.9\n")
+	winPEBytes := append([]byte("MZ"), []byte("fake-pe-v0.2.9")...)
+	unixAsset := "next-prompt_0.2.9_darwin_arm64.tar.gz"
+	winAsset := "next-prompt_0.2.9_windows_amd64.zip"
+	unixTar := makeTestTarGz(t, "next-prompt", newBinBytes)
+	winZip := makeTestZip(t, "next-prompt.exe", winPEBytes)
+	unixSum := store.SHA256Hex(unixTar)
+	winSum := store.SHA256Hex(winZip)
+
+	var badChecksum bool
+	var badRedirect bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/delete-cloud/next-prompt/releases/latest":
+			w.Header().Set("Location", "/delete-cloud/next-prompt/releases/tag/v0.2.9")
+			w.WriteHeader(http.StatusFound)
+		case "/delete-cloud/next-prompt/releases/download/v0.2.9/checksums.txt":
+			sum := unixSum
+			if badChecksum {
+				sum = strings.Repeat("0", 64)
+			}
+			fmt.Fprintf(w, "%s  %s\n%s  %s\n", sum, unixAsset, winSum, winAsset)
+		case "/delete-cloud/next-prompt/releases/download/v0.2.9/" + unixAsset:
+			if badRedirect {
+				w.Header().Set("Location", "http://evil.example/evil.tar.gz")
+				w.WriteHeader(http.StatusFound)
+				return
+			}
+			_, _ = w.Write(unixTar)
+		case "/delete-cloud/next-prompt/releases/download/v0.2.9/" + winAsset:
+			_, _ = w.Write(winZip)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	prevLatest, prevDL := latestReleaseURL, releaseDownloadBaseURL
+	prevClient, prevDLClient := updateHTTPClient, updateDownloadClient
+	prevVer, prevExe := version, updateExecutablePath
+	prevGOOS, prevGOARCH := updateGOOS, updateGOARCH
+	prevRefresh := updateRefreshExec
+	t.Cleanup(func() {
+		latestReleaseURL, releaseDownloadBaseURL = prevLatest, prevDL
+		updateHTTPClient, updateDownloadClient = prevClient, prevDLClient
+		version, updateExecutablePath = prevVer, prevExe
+		updateGOOS, updateGOARCH = prevGOOS, prevGOARCH
+		updateRefreshExec = prevRefresh
+	})
+
+	latestReleaseURL = srv.URL + "/delete-cloud/next-prompt/releases/latest"
+	releaseDownloadBaseURL = srv.URL + "/delete-cloud/next-prompt/releases/download/"
+	updateHTTPClient = &http.Client{
+		Transport:     srv.Client().Transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	updateDownloadClient = srv.Client()
+
+	// 1. update --check --json reports structured update_available + can_self_update for standalone
+	exeDir := t.TempDir()
+	fakeExe := filepath.Join(exeDir, "next-prompt")
+	if err := os.WriteFile(fakeExe, []byte("#!/bin/sh\necho old-v0.2.8\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	version = "0.2.8"
+	updateExecutablePath = func() (string, error) { return fakeExe, nil }
+	updateGOOS, updateGOARCH = "darwin", "arm64"
+
+	var buf bytes.Buffer
+	if err := runUpdateCheckWithFormat(&buf, false, true); err != nil {
+		t.Fatal(err)
+	}
+	var chk updateCheckResult
+	if err := json.Unmarshal(buf.Bytes(), &chk); err != nil {
+		t.Fatalf("unmarshal update --check --json: %v (raw=%q)", err, buf.String())
+	}
+	if chk.Status != "update_available" || chk.Current != "v0.2.8" || chk.Latest != "v0.2.9" ||
+		chk.InstallOrigin != installOriginStandalone || !chk.CanSelfUpdate {
+		t.Fatalf("unexpected update --check --json: %+v", chk)
+	}
+
+	// 2. Rejects checksum mismatch without touching the binary
+	badChecksum = true
+	buf.Reset()
+	err := runUpdateApply(&buf, true)
+	badChecksum = false
+	if err == nil || !strings.Contains(err.Error(), "SHA-256 checksum mismatch") {
+		t.Fatalf("expected checksum mismatch error, got %v", err)
+	}
+	if got, _ := os.ReadFile(fakeExe); !strings.Contains(string(got), "old-v0.2.8") {
+		t.Fatalf("binary modified on checksum mismatch: %q", string(got))
+	}
+
+	// 3. Rejects untrusted download redirect host
+	badRedirect = true
+	buf.Reset()
+	err = runUpdateApply(&buf, true)
+	badRedirect = false
+	if err == nil || !strings.Contains(err.Error(), "untrusted host") {
+		t.Fatalf("expected untrusted host error, got %v", err)
+	}
+
+	// 4. Rejects non-standalone (Homebrew) install
+	caskExe := filepath.Join(t.TempDir(), "Caskroom", "next-prompt", "0.2.8", "next-prompt")
+	if err := os.MkdirAll(filepath.Dir(caskExe), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(caskExe, []byte("brew-bin"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	updateExecutablePath = func() (string, error) { return caskExe, nil }
+	buf.Reset()
+	if err := runUpdateApply(&buf, true); err == nil || !strings.Contains(err.Error(), "only supported for standalone") {
+		t.Fatalf("expected standalone-only error for Homebrew, got %v", err)
+	}
+
+	// 5. Rejects dev build
+	updateExecutablePath = func() (string, error) { return fakeExe, nil }
+	version = "0.2.9-dev+abc1234"
+	buf.Reset()
+	if err := runUpdateApply(&buf, true); err == nil || !strings.Contains(err.Error(), "development build") {
+		t.Fatalf("expected dev build rejection, got %v", err)
+	}
+
+	// 6. Successful standalone self-update replaces binary and runs install --refresh
+	version = "0.2.8"
+	refreshedExe := ""
+	updateRefreshExec = func(_ context.Context, exe string) (string, error) {
+		refreshedExe = exe
+		return "runtime refreshed", nil
+	}
+	buf.Reset()
+	if err := runUpdateApply(&buf, true); err != nil {
+		t.Fatalf("runUpdateApply failed: %v", err)
+	}
+	var applied updateApplyResult
+	if err := json.Unmarshal(buf.Bytes(), &applied); err != nil {
+		t.Fatalf("unmarshal update --apply --json: %v", err)
+	}
+	if !applied.Updated || applied.Previous != "v0.2.8" || applied.Current != "v0.2.9" || applied.RefreshOutput != "runtime refreshed" {
+		t.Fatalf("unexpected apply result: %+v", applied)
+	}
+	if refreshedExe == "" {
+		t.Fatal("expected install --refresh to be invoked with replaced executable")
+	}
+	if got, _ := os.ReadFile(fakeExe); !bytes.Equal(got, newBinBytes) {
+		t.Fatalf("binary not replaced: got %q, want %q", string(got), string(newBinBytes))
+	}
+
+	// 7. Windows zip extraction & PE validation
+	gotWin, err := extractBinaryFromZip(winZip, "next-prompt.exe")
+	if err != nil || !bytes.Equal(gotWin, winPEBytes) {
+		t.Fatalf("extractBinaryFromZip = (%q, %v), want %q", string(gotWin), err, string(winPEBytes))
 	}
 }

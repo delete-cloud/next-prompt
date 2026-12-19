@@ -6,6 +6,7 @@ import {
   type ProtocolId,
   type ProviderId,
   type ProviderStatus,
+  type UpdateCheckInfo,
 } from "../shared/settings";
 
 export const INVALID_URL_SENTINEL = "<invalid-url>";
@@ -338,4 +339,48 @@ export function describeStatusHint(status: CoreStatus): string {
 
 export function isStaleGeneration(currentGen: number, capturedGen: number): boolean {
   return currentGen !== capturedGen;
+}
+
+const REFRESHABLE_DRIFT_STATES = new Set(["outdated", "exe_mismatch", "incomplete"]);
+
+export function hasRefreshableDrift(status: CoreStatus | null): boolean {
+  if (!status) return false;
+  return (
+    Boolean(status.runtime_status && REFRESHABLE_DRIFT_STATES.has(status.runtime_status)) ||
+    Boolean(status.herdr_status && REFRESHABLE_DRIFT_STATES.has(status.herdr_status))
+  );
+}
+
+export function describeDriftHint(status: CoreStatus): string {
+  const parts: string[] = [];
+  if (status.runtime_status && REFRESHABLE_DRIFT_STATES.has(status.runtime_status)) {
+    parts.push(`CLI hooks/shims (${status.runtime_status})`);
+  }
+  if (status.herdr_status && REFRESHABLE_DRIFT_STATES.has(status.herdr_status)) {
+    parts.push(`Herdr mod (${status.herdr_status})`);
+  }
+  if (parts.length > 0) {
+    return `Installed integrations need refresh: ${parts.join(", ")}.`;
+  }
+  return "Refresh installed hooks and shims to match the current CLI.";
+}
+
+export function describeUpdateHint(info: UpdateCheckInfo | null, currentVersion: string): string {
+  if (!info) {
+    return currentVersion
+      ? `Current CLI: ${currentVersion}. Check GitHub releases for a newer version.`
+      : "Check GitHub releases for a newer version.";
+  }
+  switch (info.status) {
+    case "up_to_date":
+      return `Up to date (${info.current}, ${info.install_origin}).`;
+    case "update_available":
+      return info.can_self_update
+        ? `Update available: ${info.current} -> ${info.latest} (standalone binary).`
+        : `Update available: ${info.current} -> ${info.latest} (${info.install_origin}).`;
+    case "dev_build":
+      return `Development build (${info.current_raw}); latest release is ${info.latest}.`;
+    case "ahead":
+      return `Ahead of latest release (${info.current}; latest is ${info.latest}).`;
+  }
 }

@@ -1,13 +1,21 @@
 package main
 
 import (
+	"archive/tar"
+	"archive/zip"
+	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"runtime"
@@ -16,24 +24,41 @@ import (
 	"time"
 
 	"github.com/delete-cloud/next-prompt/internal/install"
+	"github.com/delete-cloud/next-prompt/internal/platform"
 	"github.com/delete-cloud/next-prompt/internal/store"
 )
 
 const (
-	defaultLatestReleaseURL = "https://github.com/delete-cloud/next-prompt/releases/latest"
-	releaseTagBaseURL       = "https://github.com/delete-cloud/next-prompt/releases/tag/"
-	homebrewUpgradeCmd      = "brew upgrade --cask delete-cloud/tap/next-prompt"
-	goInstallUpgradeCmd     = "go install github.com/delete-cloud/next-prompt/cmd/next-prompt@latest"
+	defaultLatestReleaseURL   = "https://github.com/delete-cloud/next-prompt/releases/latest"
+	defaultReleaseDownloadURL = "https://github.com/delete-cloud/next-prompt/releases/download/"
+	releaseTagBaseURL         = "https://github.com/delete-cloud/next-prompt/releases/tag/"
+	homebrewUpgradeCmd        = "brew upgrade --cask delete-cloud/tap/next-prompt"
+	goInstallUpgradeCmd       = "go install github.com/delete-cloud/next-prompt/cmd/next-prompt@latest"
+	maxChecksumsBytes         = 128 << 10
+	maxReleaseArchiveBytes    = 64 << 20
+	maxExtractedBinaryBytes   = 64 << 20
 )
 
 // Overridable in unit tests so version/update checks never hit GitHub in CI.
 var (
-	latestReleaseURL = defaultLatestReleaseURL
-	updateHTTPClient = &http.Client{
+	latestReleaseURL       = defaultLatestReleaseURL
+	releaseDownloadBaseURL = defaultReleaseDownloadURL
+	updateExecutablePath   = os.Executable
+	updateGOOS             = runtime.GOOS
+	updateGOARCH           = runtime.GOARCH
+	updateHTTPClient       = &http.Client{
 		Timeout: 8 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
+	}
+	updateDownloadClient = &http.Client{
+		Timeout: 60 * time.Second,
+	}
+	updateRefreshExec = func(ctx context.Context, exePath string) (string, error) {
+		cmd := exec.CommandContext(ctx, exePath, "install", "--refresh")
+		out, err := cmd.CombinedOutput()
+		return strings.TrimSpace(string(out)), err
 	}
 )
 
@@ -222,50 +247,447 @@ func upgradeGuidance(origin installOrigin, latestTag, exePath string) string {
 	}
 }
 
-func runUpdateCheck(out io.Writer, includeDrift bool) error {
+type updateCheckResult struct {
+	Current        string        `json:"current"`
+	CurrentRaw     string        `json:"current_raw"`
+	Latest         string        `json:"latest"`
+	Status         string        `json:"status"`
+	InstallOrigin  installOrigin `json:"install_origin"`
+	CanSelfUpdate  bool          `json:"can_self_update"`
+	UpgradeCommand string        `json:"upgrade_command"`
+	ReleaseURL     string        `json:"release_url"`
+	RuntimeStatus  string        `json:"runtime_status,omitempty"`
+	HerdrStatus    string        `json:"herdr_status,omitempty"`
+}
+
+type updateApplyResult struct {
+	Updated        bool          `json:"updated"`
+	Previous       string        `json:"previous"`
+	Current        string        `json:"current"`
+	InstallOrigin  installOrigin `json:"install_origin"`
+	ExecutablePath string        `json:"executable_path,omitempty"`
+	RefreshOutput  string        `json:"refresh_output,omitempty"`
+	RestartNote    string        `json:"restart_note,omitempty"`
+}
+
+func inspectUpdateStatus(ctx context.Context, includeDrift bool) (updateCheckResult, string, install.RuntimeInfo, install.HerdrModInfo, error) {
 	currentRaw := resolveVersion()
 	currentVer, isRelease := parseStableSemver(currentRaw)
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
 
 	latestTag, latestVer, err := fetchLatestRelease(ctx)
 	if err != nil {
-		return err
+		return updateCheckResult{}, "", install.RuntimeInfo{}, install.HerdrModInfo{}, err
 	}
 
 	// Always inspect the currently running binary (ignoring NEXT_PROMPT_BIN) so
 	// version comparison and upgrade guidance always refer to the same executable.
-	exePath, _ := os.Executable()
+	exePath, _ := updateExecutablePath()
 	home, _ := os.UserHomeDir()
 	origin := detectInstallOrigin(exePath, home, os.Getenv("GOBIN"), os.Getenv("GOPATH"))
 
+	res := updateCheckResult{
+		Current:        currentRaw,
+		CurrentRaw:     currentRaw,
+		Latest:         latestTag,
+		InstallOrigin:  origin,
+		UpgradeCommand: upgradeGuidance(origin, latestTag, exePath),
+		ReleaseURL:     releaseTagBaseURL + latestTag,
+	}
 	switch {
 	case !isRelease:
-		fmt.Fprintf(out, "current: %s (development build; automatic upgrade check skipped)\n", currentRaw)
-		fmt.Fprintf(out, "latest release: %s (%s%s)\n", latestTag, releaseTagBaseURL, latestTag)
+		res.Status = "dev_build"
 	case compareSemver(currentVer, latestVer) < 0:
-		fmt.Fprintf(out, "update available: %s -> %s (install method: %s)\n", formatSemverTag(currentVer), latestTag, origin)
-		fmt.Fprintf(out, "upgrade: %s\n", upgradeGuidance(origin, latestTag, exePath))
+		res.Current = formatSemverTag(currentVer)
+		res.Status = "update_available"
+		res.CanSelfUpdate = origin == installOriginStandalone
 	case compareSemver(currentVer, latestVer) == 0:
-		fmt.Fprintf(out, "up to date: %s (install method: %s)\n", formatSemverTag(currentVer), origin)
+		res.Current = formatSemverTag(currentVer)
+		res.Status = "up_to_date"
 	default:
-		fmt.Fprintf(out, "ahead of latest release: %s (latest release: %s)\n", formatSemverTag(currentVer), latestTag)
+		res.Current = formatSemverTag(currentVer)
+		res.Status = "ahead"
 	}
 
+	var rtInfo install.RuntimeInfo
+	var hInfo install.HerdrModInfo
 	if includeDrift {
 		if a, appErr := store.NewApp(); appErr == nil {
-			if rtInfo, rtErr := install.InspectRuntime(a); rtErr == nil {
-				if line := formatRuntimeDriftHint(rtInfo); line != "" {
-					fmt.Fprintln(out, line)
+			if info, rtErr := install.InspectRuntime(a); rtErr == nil {
+				rtInfo = info
+				if info.Status != install.RuntimeNotInstalled && info.Status != install.RuntimeCurrent {
+					res.RuntimeStatus = string(info.Status)
 				}
 			}
-			if hInfo, hErr := install.InspectHerdrMod(a); hErr == nil {
-				if line := formatHerdrDriftHint(hInfo); line != "" {
-					fmt.Fprintln(out, line)
+			if info, hErr := install.InspectHerdrMod(a); hErr == nil {
+				hInfo = info
+				if info.Status != install.HerdrModNotInstalled && info.Status != install.HerdrModInstalled {
+					res.HerdrStatus = string(info.Status)
 				}
 			}
 		}
 	}
+	return res, exePath, rtInfo, hInfo, nil
+}
+
+func runUpdateCheck(out io.Writer, includeDrift bool) error {
+	return runUpdateCheckWithFormat(out, includeDrift, false)
+}
+
+func runUpdateCheckWithFormat(out io.Writer, includeDrift, jsonOut bool) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+
+	res, _, rtInfo, hInfo, err := inspectUpdateStatus(ctx, includeDrift)
+	if err != nil {
+		return err
+	}
+	if jsonOut {
+		enc := json.NewEncoder(out)
+		enc.SetEscapeHTML(false)
+		return enc.Encode(res)
+	}
+
+	switch res.Status {
+	case "dev_build":
+		fmt.Fprintf(out, "current: %s (development build; automatic upgrade check skipped)\n", res.CurrentRaw)
+		fmt.Fprintf(out, "latest release: %s (%s)\n", res.Latest, res.ReleaseURL)
+	case "update_available":
+		fmt.Fprintf(out, "update available: %s -> %s (install method: %s)\n", res.Current, res.Latest, res.InstallOrigin)
+		if res.CanSelfUpdate {
+			fmt.Fprintf(out, "upgrade: next-prompt update --apply  (or: %s)\n", res.UpgradeCommand)
+		} else {
+			fmt.Fprintf(out, "upgrade: %s\n", res.UpgradeCommand)
+		}
+	case "up_to_date":
+		fmt.Fprintf(out, "up to date: %s (install method: %s)\n", res.Current, res.InstallOrigin)
+	default:
+		fmt.Fprintf(out, "ahead of latest release: %s (latest release: %s)\n", res.Current, res.Latest)
+	}
+
+	if includeDrift {
+		if line := formatRuntimeDriftHint(rtInfo); line != "" {
+			fmt.Fprintln(out, line)
+		}
+		if line := formatHerdrDriftHint(hInfo); line != "" {
+			fmt.Fprintln(out, line)
+		}
+	}
+	return nil
+}
+
+func releaseAssetName(tag, goos, goarch string) (string, string, error) {
+	ver, ok := parseStableSemver(tag)
+	if !ok {
+		return "", "", fmt.Errorf("invalid release tag %q", tag)
+	}
+	num := fmt.Sprintf("%d.%d.%d", ver.major, ver.minor, ver.patch)
+	switch goos {
+	case "darwin", "linux":
+		if goarch != "amd64" && goarch != "arm64" {
+			return "", "", fmt.Errorf("unsupported platform %s/%s for self-update", goos, goarch)
+		}
+		return fmt.Sprintf("next-prompt_%s_%s_%s.tar.gz", num, goos, goarch), "next-prompt", nil
+	case "windows":
+		if goarch != "amd64" && goarch != "arm64" {
+			return "", "", fmt.Errorf("unsupported platform %s/%s for self-update", goos, goarch)
+		}
+		return fmt.Sprintf("next-prompt_%s_windows_%s.zip", num, goarch), "next-prompt.exe", nil
+	default:
+		return "", "", fmt.Errorf("unsupported platform %s/%s for self-update", goos, goarch)
+	}
+}
+
+func allowedReleaseAssetHost(host, originHost string) bool {
+	if strings.EqualFold(host, originHost) {
+		return true
+	}
+	switch strings.ToLower(host) {
+	case "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com":
+		return true
+	default:
+		return false
+	}
+}
+
+func downloadReleaseAsset(ctx context.Context, rawURL string, maxBytes int64) ([]byte, error) {
+	originURL, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid download URL: %w", err)
+	}
+	client := *updateDownloadClient
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return errors.New("too many redirects downloading release asset")
+		}
+		if !strings.EqualFold(req.URL.Scheme, originURL.Scheme) {
+			return fmt.Errorf("refusing download redirect scheme change to %q", req.URL.Scheme)
+		}
+		if !allowedReleaseAssetHost(req.URL.Host, originURL.Host) {
+			return fmt.Errorf("refusing download redirect to untrusted host %s", req.URL.Host)
+		}
+		return nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "next-prompt/"+resolveVersion())
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("download failed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("download returned HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("reading download failed: %w", err)
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("release asset exceeds %d byte limit", maxBytes)
+	}
+	return data, nil
+}
+
+func parseChecksumForFile(checksumsText, assetName string) (string, error) {
+	var found string
+	for _, line := range strings.Split(checksumsText, "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) != 2 {
+			continue
+		}
+		sum := strings.ToLower(fields[0])
+		name := strings.TrimPrefix(fields[1], "*")
+		if name != assetName {
+			continue
+		}
+		if len(sum) != 64 {
+			return "", fmt.Errorf("invalid SHA-256 length in checksums.txt for %s", assetName)
+		}
+		if _, err := hex.DecodeString(sum); err != nil {
+			return "", fmt.Errorf("invalid SHA-256 hex in checksums.txt for %s", assetName)
+		}
+		if found != "" && found != sum {
+			return "", fmt.Errorf("conflicting SHA-256 entries in checksums.txt for %s", assetName)
+		}
+		found = sum
+	}
+	if found == "" {
+		return "", fmt.Errorf("checksums.txt does not contain an entry for %s", assetName)
+	}
+	return found, nil
+}
+
+func extractBinaryFromTarGz(archive []byte, binaryName string) ([]byte, error) {
+	gz, err := gzip.NewReader(bytes.NewReader(archive))
+	if err != nil {
+		return nil, fmt.Errorf("invalid gzip archive: %w", err)
+	}
+	defer gz.Close()
+	tr := tar.NewReader(gz)
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("invalid tar archive: %w", err)
+		}
+		if hdr.Typeflag != tar.TypeReg {
+			continue
+		}
+		clean := path.Clean(strings.TrimPrefix(hdr.Name, "./"))
+		if clean != binaryName {
+			continue
+		}
+		data, err := io.ReadAll(io.LimitReader(tr, maxExtractedBinaryBytes+1))
+		if err != nil {
+			return nil, fmt.Errorf("extracting %s failed: %w", binaryName, err)
+		}
+		if int64(len(data)) > maxExtractedBinaryBytes {
+			return nil, fmt.Errorf("extracted binary %s exceeds size limit", binaryName)
+		}
+		if len(data) == 0 {
+			return nil, fmt.Errorf("extracted binary %s is empty", binaryName)
+		}
+		return data, nil
+	}
+	return nil, fmt.Errorf("release archive does not contain %s", binaryName)
+}
+
+func extractBinaryFromZip(archive []byte, binaryName string) ([]byte, error) {
+	zr, err := zip.NewReader(bytes.NewReader(archive), int64(len(archive)))
+	if err != nil {
+		return nil, fmt.Errorf("invalid zip archive: %w", err)
+	}
+	for _, f := range zr.File {
+		if f.FileInfo().IsDir() || f.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		clean := path.Clean(strings.TrimPrefix(strings.ReplaceAll(f.Name, "\\", "/"), "./"))
+		if clean != binaryName {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return nil, fmt.Errorf("opening %s in zip failed: %w", binaryName, err)
+		}
+		data, rerr := io.ReadAll(io.LimitReader(rc, maxExtractedBinaryBytes+1))
+		_ = rc.Close()
+		if rerr != nil {
+			return nil, fmt.Errorf("extracting %s failed: %w", binaryName, rerr)
+		}
+		if int64(len(data)) > maxExtractedBinaryBytes {
+			return nil, fmt.Errorf("extracted binary %s exceeds size limit", binaryName)
+		}
+		if len(data) < 2 || data[0] != 'M' || data[1] != 'Z' {
+			return nil, fmt.Errorf("extracted %s is not a valid Windows PE executable", binaryName)
+		}
+		return data, nil
+	}
+	return nil, fmt.Errorf("release archive does not contain %s", binaryName)
+}
+
+func replaceExecutableBinary(exePath string, binaryBytes []byte, goos string) (string, error) {
+	if exePath == "" {
+		return "", errors.New("could not resolve current executable path")
+	}
+	realPath := exePath
+	if resolved, err := filepath.EvalSymlinks(exePath); err == nil && resolved != "" {
+		realPath = resolved
+	}
+	info, err := os.Lstat(realPath)
+	if err != nil {
+		return "", fmt.Errorf("cannot inspect executable %s: %w", realPath, err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("executable %s is not a regular file", realPath)
+	}
+	staged, err := platform.StagedFile(realPath, binaryBytes, 0755)
+	if err != nil {
+		return "", fmt.Errorf("cannot stage updated binary in %s: %w", filepath.Dir(realPath), err)
+	}
+	defer os.Remove(staged)
+
+	if goos == "windows" {
+		backupPath := realPath + ".old"
+		_ = os.Remove(backupPath)
+		if err := os.Rename(realPath, backupPath); err != nil {
+			return "", fmt.Errorf("cannot move running executable aside: %w", err)
+		}
+		if err := platform.ReplaceFile(staged, realPath); err != nil {
+			_ = os.Rename(backupPath, realPath)
+			return "", fmt.Errorf("cannot install updated executable: %w", err)
+		}
+		_ = os.Remove(backupPath)
+		return realPath, nil
+	}
+	if err := platform.ReplaceFile(staged, realPath); err != nil {
+		return "", fmt.Errorf("cannot replace executable %s: %w", realPath, err)
+	}
+	return realPath, nil
+}
+
+func runUpdateApply(out io.Writer, jsonOut bool) error {
+	checkCtx, checkCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer checkCancel()
+
+	status, exePath, _, _, err := inspectUpdateStatus(checkCtx, false)
+	if err != nil {
+		return err
+	}
+	switch status.Status {
+	case "up_to_date":
+		res := updateApplyResult{
+			Updated:        false,
+			Previous:       status.Current,
+			Current:        status.Current,
+			InstallOrigin:  status.InstallOrigin,
+			ExecutablePath: exePath,
+		}
+		if jsonOut {
+			enc := json.NewEncoder(out)
+			enc.SetEscapeHTML(false)
+			return enc.Encode(res)
+		}
+		fmt.Fprintf(out, "up to date: %s (install method: %s)\n", status.Current, status.InstallOrigin)
+		return nil
+	case "ahead":
+		return fmt.Errorf("current version %s is ahead of latest release %s; skipping self-update", status.Current, status.Latest)
+	case "dev_build":
+		return fmt.Errorf("refusing to overwrite development build (%s); install release %s manually from %s", status.CurrentRaw, status.Latest, status.ReleaseURL)
+	}
+	if status.InstallOrigin != installOriginStandalone {
+		return fmt.Errorf("self-update is only supported for standalone binaries (detected %s); run: %s", status.InstallOrigin, status.UpgradeCommand)
+	}
+
+	assetName, binaryName, err := releaseAssetName(status.Latest, updateGOOS, updateGOARCH)
+	if err != nil {
+		return err
+	}
+	dlBase := strings.TrimRight(releaseDownloadBaseURL, "/") + "/" + status.Latest + "/"
+
+	dlCtx, dlCancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer dlCancel()
+	checksumBytes, err := downloadReleaseAsset(dlCtx, dlBase+"checksums.txt", maxChecksumsBytes)
+	if err != nil {
+		return fmt.Errorf("fetch checksums.txt: %w", err)
+	}
+	expectedSum, err := parseChecksumForFile(string(checksumBytes), assetName)
+	if err != nil {
+		return err
+	}
+	archiveBytes, err := downloadReleaseAsset(dlCtx, dlBase+assetName, maxReleaseArchiveBytes)
+	if err != nil {
+		return fmt.Errorf("fetch %s: %w", assetName, err)
+	}
+	actualSum := store.SHA256Hex(archiveBytes)
+	if subtle.ConstantTimeCompare([]byte(actualSum), []byte(expectedSum)) != 1 {
+		return fmt.Errorf("SHA-256 checksum mismatch for %s (got %s, want %s)", assetName, actualSum, expectedSum)
+	}
+
+	var binaryBytes []byte
+	if strings.HasSuffix(assetName, ".zip") {
+		binaryBytes, err = extractBinaryFromZip(archiveBytes, binaryName)
+	} else {
+		binaryBytes, err = extractBinaryFromTarGz(archiveBytes, binaryName)
+	}
+	if err != nil {
+		return err
+	}
+
+	realPath, err := replaceExecutableBinary(exePath, binaryBytes, updateGOOS)
+	if err != nil {
+		return err
+	}
+
+	refreshCtx, refreshCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer refreshCancel()
+	refreshOut, refreshErr := updateRefreshExec(refreshCtx, realPath)
+	if refreshErr != nil {
+		return fmt.Errorf("updated binary to %s (%s), but 'next-prompt install --refresh' failed: %w (%s)", status.Latest, realPath, refreshErr, refreshOut)
+	}
+
+	res := updateApplyResult{
+		Updated:        true,
+		Previous:       status.Current,
+		Current:        status.Latest,
+		InstallOrigin:  status.InstallOrigin,
+		ExecutablePath: realPath,
+		RefreshOutput:  refreshOut,
+		RestartNote:    "Reload Paseo plugin or restart T3 / Herdr if active.",
+	}
+	if jsonOut {
+		enc := json.NewEncoder(out)
+		enc.SetEscapeHTML(false)
+		return enc.Encode(res)
+	}
+	fmt.Fprintf(out, "updated: %s -> %s (%s)\n", res.Previous, res.Current, res.ExecutablePath)
+	if res.RefreshOutput != "" {
+		fmt.Fprintln(out, res.RefreshOutput)
+	}
+	fmt.Fprintln(out, res.RestartNote)
 	return nil
 }
 

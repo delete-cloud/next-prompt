@@ -244,13 +244,29 @@ func versionCommand(f *flag.FlagSet) invocation {
 }
 
 func updateCommand(f *flag.FlagSet) invocation {
-	f.Bool("check", false, "check GitHub Releases for a newer version without modifying files (default)")
-	return invocation{run: func(store.App, []string) (int, error) {
-		if err := runUpdateCheck(os.Stdout, true); err != nil {
-			return 1, err
-		}
-		return 0, nil
-	}}
+	check := f.Bool("check", false, "check GitHub Releases for a newer version without modifying files (default)")
+	apply := f.Bool("apply", false, "download, verify SHA-256 checksum, replace standalone binary, and refresh integrations")
+	jsonOut := f.Bool("json", false, "print machine-readable JSON output")
+	return invocation{
+		validate: func([]string) error {
+			if *check && *apply {
+				return errors.New("cannot combine --check and --apply")
+			}
+			return nil
+		},
+		run: func(store.App, []string) (int, error) {
+			if *apply {
+				if err := runUpdateApply(os.Stdout, *jsonOut); err != nil {
+					return 1, err
+				}
+				return 0, nil
+			}
+			if err := runUpdateCheckWithFormat(os.Stdout, true, *jsonOut); err != nil {
+				return 1, err
+			}
+			return 0, nil
+		},
+	}
 }
 
 func hookCommand(f *flag.FlagSet) invocation {
