@@ -659,13 +659,11 @@ func TestUpdateSecurityAndEdgeCases(t *testing.T) {
 	// 4. Windows backup swap preserves user's pre-existing <exe>.old, cleans stale .np-old-* siblings, and reports rollback errors
 	t.Run("windows_swap_preserves_old_and_reports_rollback", func(t *testing.T) {
 		dir := t.TempDir()
+		otherDir := t.TempDir()
 		statePath := filepath.Join(dir, "windows-stale-backups.json")
 		target := filepath.Join(dir, "next-prompt.exe")
 		userOld := target + ".old"
-		recordedDisposable, err := uniqueWindowsBackupPath(target)
-		if err != nil {
-			t.Fatal(err)
-		}
+		unrelatedFile := filepath.Join(otherDir, "important.txt")
 		failedRollbackRecovery, err := uniqueWindowsBackupPath(target)
 		if err != nil {
 			t.Fatal(err)
@@ -676,50 +674,77 @@ func TestUpdateSecurityAndEdgeCases(t *testing.T) {
 		if err := os.WriteFile(userOld, []byte("user-backup"), 0644); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(recordedDisposable, []byte("MZ-disposable-backup"), 0644); err != nil {
+		if err := os.WriteFile(unrelatedFile, []byte("do-not-delete"), 0644); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(failedRollbackRecovery, []byte("MZ-recovery-backup"), 0644); err != nil {
 			t.Fatal(err)
 		}
-		// Seed only the previously succeeded swap's disposable backup in statePath.
-		reconcileRecordedWindowsBackups(statePath, &staleWindowsBackup{
-			Path:   recordedDisposable,
-			SHA256: store.SHA256Hex([]byte("MZ-disposable-backup")),
-		})
-		// Re-write the disposable file to simulate it having been locked during the prior swap.
-		if err := os.WriteFile(recordedDisposable, []byte("MZ-disposable-backup"), 0644); err != nil {
-			t.Fatal(err)
+
+		// Swap 1: simulate Windows locking the moved-aside backup so os.Remove fails and records it.
+		prevRemove := updateRemoveFileFn
+		t.Cleanup(func() { updateRemoveFileFn = prevRemove })
+		updateRemoveFileFn = func(path string) error {
+			return errors.New("file in use")
 		}
-		rawState, _ := json.Marshal([]staleWindowsBackup{{
-			Path:   recordedDisposable,
-			SHA256: store.SHA256Hex([]byte("MZ-disposable-backup")),
-		}})
-		if err := os.WriteFile(statePath, rawState, 0600); err != nil {
-			t.Fatal(err)
-		}
-		snap, err := snapshotExecutable(target)
+		snap1, err := snapshotExecutable(target)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := replaceExecutableBinary(ctx, snap, []byte("MZ-new-bin"), "windows", statePath); err != nil {
-			t.Fatalf("windows swap failed: %v", err)
+		if _, err := replaceExecutableBinary(ctx, snap1, []byte("MZ-v2-bin"), "windows", statePath); err != nil {
+			t.Fatalf("windows swap 1 failed: %v", err)
+		}
+		rawState, err := os.ReadFile(statePath)
+		if err != nil {
+			t.Fatalf("expected locked backup to be recorded in %s: %v", statePath, err)
+		}
+		var recorded []staleWindowsBackup
+		if err := json.Unmarshal(rawState, &recorded); err != nil || len(recorded) != 1 {
+			t.Fatalf("unexpected recorded backups: %v (raw=%q)", err, string(rawState))
+		}
+		swap1Backup := recorded[0].Path
+		if _, err := os.Stat(swap1Backup); err != nil {
+			t.Fatalf("expected locked swap 1 backup to still exist: %v", err)
+		}
+
+		// Tamper with state file by adding an unrelated file with its exact matching SHA-256.
+		recorded = append(recorded, staleWindowsBackup{
+			Path:   unrelatedFile,
+			SHA256: store.SHA256Hex([]byte("do-not-delete")),
+		})
+		tampered, _ := json.Marshal(recorded)
+		if err := os.WriteFile(statePath, tampered, 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Swap 2: restore normal os.Remove -> swap 1's recorded backup is cleaned up, while
+		// the tampered unrelated path, unrecorded PE recovery backup, and user .old remain untouched.
+		updateRemoveFileFn = os.Remove
+		snap2, err := snapshotExecutable(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := replaceExecutableBinary(ctx, snap2, []byte("MZ-v3-bin"), "windows", statePath); err != nil {
+			t.Fatalf("windows swap 2 failed: %v", err)
+		}
+		if _, err := os.Stat(swap1Backup); !os.IsNotExist(err) {
+			t.Fatalf("expected swap 1 recorded backup (%s) to be cleaned up, stat err=%v", swap1Backup, err)
+		}
+		if got, _ := os.ReadFile(unrelatedFile); string(got) != "do-not-delete" {
+			t.Fatalf("tampered unrelated path must NOT be deleted: %q", string(got))
 		}
 		if got, _ := os.ReadFile(userOld); string(got) != "user-backup" {
 			t.Fatalf("pre-existing .old was modified or deleted: %q", string(got))
 		}
-		if _, err := os.Stat(recordedDisposable); !os.IsNotExist(err) {
-			t.Fatalf("expected recorded disposable backup (%s) to be cleaned up, stat err=%v", recordedDisposable, err)
-		}
 		if got, _ := os.ReadFile(failedRollbackRecovery); string(got) != "MZ-recovery-backup" {
 			t.Fatalf("unrecorded failed-rollback recovery PE backup must NOT be deleted: %q", string(got))
 		}
-		if got, _ := os.ReadFile(target); string(got) != "MZ-new-bin" {
+		if got, _ := os.ReadFile(target); string(got) != "MZ-v3-bin" {
 			t.Fatalf("target not updated: %q", string(got))
 		}
 
 		// Simulate swap failure AND rollback failure via test seams
-		snap2, err := snapshotExecutable(target)
+		snap3, err := snapshotExecutable(target)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -738,7 +763,7 @@ func TestUpdateSecurityAndEdgeCases(t *testing.T) {
 		updateReplaceFileFn = func(oldPath, newPath string) error {
 			return errors.New("simulated swap-in error")
 		}
-		_, err = replaceExecutableBinary(ctx, snap2, []byte("MZ-v3"), "windows", statePath)
+		_, err = replaceExecutableBinary(ctx, snap3, []byte("MZ-v4"), "windows", statePath)
 		if err == nil || !strings.Contains(err.Error(), "rollback") || !strings.Contains(err.Error(), "ALSO failed") {
 			t.Fatalf("expected rollback failure report with backup path, got %v", err)
 		}

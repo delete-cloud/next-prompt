@@ -650,53 +650,84 @@ func uniqueWindowsBackupPath(realPath string) (string, error) {
 var (
 	updateReplaceFileFn = platform.ReplaceFile
 	updateRenameFn      = os.Rename
+	updateRemoveFileFn  = os.Remove
 	updateNewAppFn      = store.NewApp
 	updateAfterStageFn  func()
 )
+
+func isRecordedWindowsBackupSibling(candidatePath, exeRealPath string) bool {
+	if candidatePath == "" || exeRealPath == "" {
+		return false
+	}
+	cleanCandidate := filepath.Clean(candidatePath)
+	cleanExe := filepath.Clean(exeRealPath)
+	if !sameCleanPath(filepath.Dir(cleanCandidate), filepath.Dir(cleanExe)) {
+		return false
+	}
+	prefix := filepath.Base(cleanExe) + windowsBackupPrefix
+	base := filepath.Base(cleanCandidate)
+	if !strings.HasPrefix(base, prefix) {
+		return false
+	}
+	suffix := strings.TrimPrefix(base, prefix)
+	if len(suffix) != windowsBackupSuffixHexLen {
+		return false
+	}
+	_, err := hex.DecodeString(suffix)
+	return err == nil
+}
 
 type staleWindowsBackup struct {
 	Path   string `json:"path"`
 	SHA256 string `json:"sha256"`
 }
 
-func reconcileRecordedWindowsBackups(statePath string, pending *staleWindowsBackup) {
-	if statePath == "" {
+func reconcileRecordedWindowsBackups(statePath, exeRealPath string, pending *staleWindowsBackup) {
+	if statePath == "" || exeRealPath == "" {
 		return
 	}
 	var recorded []staleWindowsBackup
 	if raw, err := os.ReadFile(statePath); err == nil {
-		_ = json.Unmarshal(raw, &recorded)
+		if err := json.Unmarshal(raw, &recorded); err != nil {
+			// Reject malformed state without deleting any files.
+			recorded = nil
+		}
 	}
 	var remaining []staleWindowsBackup
 	seen := make(map[string]struct{}, len(recorded)+1)
 	for _, entry := range recorded {
-		if entry.Path == "" || len(entry.SHA256) != 64 {
+		if !isRecordedWindowsBackupSibling(entry.Path, exeRealPath) || len(entry.SHA256) != 64 {
 			continue
 		}
-		if _, dup := seen[entry.Path]; dup {
+		if _, err := hex.DecodeString(entry.SHA256); err != nil {
 			continue
 		}
-		seen[entry.Path] = struct{}{}
-		info, err := os.Lstat(entry.Path)
+		cleanPath := filepath.Clean(entry.Path)
+		if _, dup := seen[cleanPath]; dup {
+			continue
+		}
+		seen[cleanPath] = struct{}{}
+		info, err := os.Lstat(cleanPath)
 		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
-		raw, err := platform.ReadFileShareDelete(entry.Path)
+		raw, err := platform.ReadFileShareDelete(cleanPath)
 		if err != nil {
-			remaining = append(remaining, entry)
+			remaining = append(remaining, staleWindowsBackup{Path: cleanPath, SHA256: entry.SHA256})
 			continue
 		}
 		if store.SHA256Hex(raw) != entry.SHA256 {
 			// File contents changed; not our disposable backup, drop without deleting.
 			continue
 		}
-		if err := os.Remove(entry.Path); err != nil {
-			remaining = append(remaining, entry)
+		if err := updateRemoveFileFn(cleanPath); err != nil {
+			remaining = append(remaining, staleWindowsBackup{Path: cleanPath, SHA256: entry.SHA256})
 		}
 	}
-	if pending != nil && pending.Path != "" && len(pending.SHA256) == 64 {
-		if _, dup := seen[pending.Path]; !dup {
-			remaining = append(remaining, *pending)
+	if pending != nil && isRecordedWindowsBackupSibling(pending.Path, exeRealPath) && len(pending.SHA256) == 64 {
+		cleanPending := filepath.Clean(pending.Path)
+		if _, dup := seen[cleanPending]; !dup {
+			remaining = append(remaining, staleWindowsBackup{Path: cleanPending, SHA256: pending.SHA256})
 		}
 	}
 	if len(remaining) == 0 {
@@ -766,10 +797,10 @@ func replaceExecutableBinary(ctx context.Context, snap executableSnapshot, binar
 		// Only mark and clean up positively identified disposable backups AFTER the new swap succeeds.
 		// Failed-rollback recovery backups are never recorded and therefore never deleted.
 		var pending *staleWindowsBackup
-		if rmErr := os.Remove(backupPath); rmErr != nil {
+		if rmErr := updateRemoveFileFn(backupPath); rmErr != nil {
 			pending = &staleWindowsBackup{Path: backupPath, SHA256: snap.sha256}
 		}
-		reconcileRecordedWindowsBackups(windowsBackupStatePath, pending)
+		reconcileRecordedWindowsBackups(windowsBackupStatePath, snap.realPath, pending)
 		return snap.realPath, nil
 	}
 	if err := updateReplaceFileFn(staged, snap.realPath); err != nil {
