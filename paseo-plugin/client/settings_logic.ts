@@ -407,6 +407,25 @@ export function reconcileUpdateInfoWithStatus(
   return next;
 }
 
+export interface UpdatePanelState {
+  info: UpdateCheckInfo | null;
+  message: string | null;
+}
+
+export function reconcileUpdatePanelState(
+  prev: UpdatePanelState,
+  status: CoreStatus | null,
+): UpdatePanelState {
+  if (!prev.info || !status) return prev;
+  const nextInfo = reconcileUpdateInfoWithStatus(prev.info, status);
+  if (!nextInfo) return prev;
+  const statusChanged = nextInfo.status !== prev.info.status;
+  return {
+    info: nextInfo,
+    message: statusChanged ? null : prev.message,
+  };
+}
+
 export function describeUpdateHint(info: UpdateCheckInfo | null, currentVersion: string): string {
   if (!info) {
     return currentVersion

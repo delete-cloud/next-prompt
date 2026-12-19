@@ -659,13 +659,14 @@ func TestUpdateSecurityAndEdgeCases(t *testing.T) {
 	// 4. Windows backup swap preserves user's pre-existing <exe>.old, cleans stale .np-old-* siblings, and reports rollback errors
 	t.Run("windows_swap_preserves_old_and_reports_rollback", func(t *testing.T) {
 		dir := t.TempDir()
+		statePath := filepath.Join(dir, "windows-stale-backups.json")
 		target := filepath.Join(dir, "next-prompt.exe")
 		userOld := target + ".old"
-		staleBackup, err := uniqueWindowsBackupPath(target)
+		recordedDisposable, err := uniqueWindowsBackupPath(target)
 		if err != nil {
 			t.Fatal(err)
 		}
-		unrelatedBackup, err := uniqueWindowsBackupPath(target)
+		failedRollbackRecovery, err := uniqueWindowsBackupPath(target)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -675,27 +676,43 @@ func TestUpdateSecurityAndEdgeCases(t *testing.T) {
 		if err := os.WriteFile(userOld, []byte("user-backup"), 0644); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(staleBackup, []byte("MZ-stale-backup"), 0644); err != nil {
+		if err := os.WriteFile(recordedDisposable, []byte("MZ-disposable-backup"), 0644); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(unrelatedBackup, []byte("not-a-pe-file"), 0644); err != nil {
+		if err := os.WriteFile(failedRollbackRecovery, []byte("MZ-recovery-backup"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		// Seed only the previously succeeded swap's disposable backup in statePath.
+		reconcileRecordedWindowsBackups(statePath, &staleWindowsBackup{
+			Path:   recordedDisposable,
+			SHA256: store.SHA256Hex([]byte("MZ-disposable-backup")),
+		})
+		// Re-write the disposable file to simulate it having been locked during the prior swap.
+		if err := os.WriteFile(recordedDisposable, []byte("MZ-disposable-backup"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		rawState, _ := json.Marshal([]staleWindowsBackup{{
+			Path:   recordedDisposable,
+			SHA256: store.SHA256Hex([]byte("MZ-disposable-backup")),
+		}})
+		if err := os.WriteFile(statePath, rawState, 0600); err != nil {
 			t.Fatal(err)
 		}
 		snap, err := snapshotExecutable(target)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := replaceExecutableBinary(ctx, snap, []byte("MZ-new-bin"), "windows"); err != nil {
+		if _, err := replaceExecutableBinary(ctx, snap, []byte("MZ-new-bin"), "windows", statePath); err != nil {
 			t.Fatalf("windows swap failed: %v", err)
 		}
 		if got, _ := os.ReadFile(userOld); string(got) != "user-backup" {
 			t.Fatalf("pre-existing .old was modified or deleted: %q", string(got))
 		}
-		if _, err := os.Stat(staleBackup); !os.IsNotExist(err) {
-			t.Fatalf("expected stale PE .np-old-* sibling (%s) to be cleaned up, stat err=%v", staleBackup, err)
+		if _, err := os.Stat(recordedDisposable); !os.IsNotExist(err) {
+			t.Fatalf("expected recorded disposable backup (%s) to be cleaned up, stat err=%v", recordedDisposable, err)
 		}
-		if got, _ := os.ReadFile(unrelatedBackup); string(got) != "not-a-pe-file" {
-			t.Fatalf("non-PE sibling should not be deleted: %q", string(got))
+		if got, _ := os.ReadFile(failedRollbackRecovery); string(got) != "MZ-recovery-backup" {
+			t.Fatalf("unrecorded failed-rollback recovery PE backup must NOT be deleted: %q", string(got))
 		}
 		if got, _ := os.ReadFile(target); string(got) != "MZ-new-bin" {
 			t.Fatalf("target not updated: %q", string(got))
@@ -721,7 +738,7 @@ func TestUpdateSecurityAndEdgeCases(t *testing.T) {
 		updateReplaceFileFn = func(oldPath, newPath string) error {
 			return errors.New("simulated swap-in error")
 		}
-		_, err = replaceExecutableBinary(ctx, snap2, []byte("MZ-v3"), "windows")
+		_, err = replaceExecutableBinary(ctx, snap2, []byte("MZ-v3"), "windows", statePath)
 		if err == nil || !strings.Contains(err.Error(), "rollback") || !strings.Contains(err.Error(), "ALSO failed") {
 			t.Fatalf("expected rollback failure report with backup path, got %v", err)
 		}
@@ -742,7 +759,7 @@ func TestUpdateSecurityAndEdgeCases(t *testing.T) {
 		// Expired context prevents replacement
 		cancelledCtx, cancel := context.WithCancel(context.Background())
 		cancel()
-		if _, err := replaceExecutableBinary(cancelledCtx, snap, []byte("v3-bin"), "darwin"); err == nil || !errors.Is(err, context.Canceled) {
+		if _, err := replaceExecutableBinary(cancelledCtx, snap, []byte("v3-bin"), "darwin", ""); err == nil || !errors.Is(err, context.Canceled) {
 			t.Fatalf("expected context.Canceled error, got %v", err)
 		}
 		if got, _ := os.ReadFile(target); string(got) != "v1-bin" {
@@ -756,7 +773,7 @@ func TestUpdateSecurityAndEdgeCases(t *testing.T) {
 		updateAfterStageFn = func() {
 			lateCancel()
 		}
-		if _, err := replaceExecutableBinary(lateCtx, snap, []byte("v3-bin"), "darwin"); err == nil || !errors.Is(err, context.Canceled) {
+		if _, err := replaceExecutableBinary(lateCtx, snap, []byte("v3-bin"), "darwin", ""); err == nil || !errors.Is(err, context.Canceled) {
 			t.Fatalf("expected late context.Canceled error, got %v", err)
 		}
 		if got, _ := os.ReadFile(target); string(got) != "v1-bin" {
@@ -767,7 +784,7 @@ func TestUpdateSecurityAndEdgeCases(t *testing.T) {
 		updateAfterStageFn = func() {
 			_ = os.WriteFile(target, []byte("v2-after-stage"), 0755)
 		}
-		_, err = replaceExecutableBinary(ctx, snap, []byte("v3-bin"), "darwin")
+		_, err = replaceExecutableBinary(ctx, snap, []byte("v3-bin"), "darwin", "")
 		if err == nil || !strings.Contains(err.Error(), "modified concurrently during update") {
 			t.Fatalf("expected concurrent modification error after staging, got %v", err)
 		}

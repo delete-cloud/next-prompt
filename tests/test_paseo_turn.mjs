@@ -1544,6 +1544,37 @@ try {
 							reconciledUpdate?.current === "v0.2.9",
 						"settings_logic reconcileUpdateInfoWithStatus clears stale update_available after binary replacement",
 					);
+					// Out-of-order completion: checkUpdate finishes first with v0.2.9 offer, then a concurrently
+					// started toggle refresh reconciles against the latest panel state without clobbering it.
+					let panelState = { info: null, message: null };
+					const staleToggleSnapshot = { version: "0.2.8", runtime_status: "", herdr_status: "" };
+					const freshCheck = {
+						current: "v0.2.8",
+						current_raw: "0.2.8",
+						latest: "v0.2.9",
+						status: "update_available",
+						install_origin: "standalone",
+						can_self_update: true,
+						upgrade_command: "Download from GitHub",
+						release_url: "https://github.com/delete-cloud/next-prompt/releases/tag/v0.2.9",
+					};
+					panelState = { info: freshCheck, message: "Update available" };
+					panelState = settingsLogic.reconcileUpdatePanelState(panelState, staleToggleSnapshot);
+					const preservedAfterToggle =
+						panelState.info?.status === "update_available" &&
+						panelState.info?.latest === "v0.2.9" &&
+						panelState.message === "Update available";
+					panelState = settingsLogic.reconcileUpdatePanelState(panelState, {
+						version: "0.2.9",
+						runtime_status: "",
+						herdr_status: "",
+					});
+					check(
+						preservedAfterToggle &&
+							panelState.info?.status === "up_to_date" &&
+							panelState.message === null,
+						"settings_logic reconcileUpdatePanelState preserves fresh check across out-of-order toggle refresh and clears message once upgraded",
+					);
 
 					// 5. Delayed async RPC completion is rejected after host generation increments
 					let currentHostGen = 1;

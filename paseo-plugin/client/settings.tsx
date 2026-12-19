@@ -53,7 +53,8 @@ import {
   isProviderId,
   isStaleGeneration,
   presetFor,
-  reconcileUpdateInfoWithStatus,
+  reconcileUpdatePanelState,
+  type UpdatePanelState,
   PROTOCOL_OPTIONS,
   reconcileClearApiKey,
   reconcileClearApiKeyOnRefresh,
@@ -84,8 +85,9 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
   const [probeError, setProbeError] = useState<string | null>(null);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
-  const [updateInfo, setUpdateInfo] = useState<UpdateCheckInfo | null>(null);
-  const [updateMessage, setUpdateMessage] = useState<string | null>(null);
+  const [updatePanel, setUpdatePanel] = useState<UpdatePanelState>({ info: null, message: null });
+  const updateInfo = updatePanel.info;
+  const updateMessage = updatePanel.message;
   const [updateError, setUpdateError] = useState<string | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [applyingUpdate, setApplyingUpdate] = useState(false);
@@ -237,8 +239,7 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
     setProbeError(null);
     setSaveMessage(null);
     setSaveError(null);
-    setUpdateInfo(null);
-    setUpdateMessage(null);
+    setUpdatePanel({ info: null, message: null });
     setUpdateError(null);
     setCheckingUpdate(false);
     setApplyingUpdate(false);
@@ -279,18 +280,10 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
     [toast],
   );
 
-  const reconcileUpdateWithStatus = useCallback(
-    (nextStatus: CoreStatus | null) => {
-      if (!nextStatus || !updateInfo) return;
-      const reconciled = reconcileUpdateInfoWithStatus(updateInfo, nextStatus);
-      if (!reconciled) return;
-      setUpdateInfo(reconciled);
-      if (reconciled.status !== updateInfo.status) {
-        setUpdateMessage(null);
-      }
-    },
-    [updateInfo],
-  );
+  const reconcileUpdateWithStatus = useCallback((nextStatus: CoreStatus | null) => {
+    if (!nextStatus) return;
+    setUpdatePanel((prev) => reconcileUpdatePanelState(prev, nextStatus));
+  }, []);
 
   // If an unrelated refresh (toggle / Claude policy) observes a different endpoint origin for the
   // active provider while the user has an unsaved API key draft, invalidate the draft key immediately.
@@ -503,12 +496,12 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
     const hostGen = hostGenRef.current;
     setCheckingUpdate(true);
     setUpdateError(null);
-    setUpdateMessage(null);
+    setUpdatePanel((prev) => ({ ...prev, message: null }));
     try {
       const res = await runCheckUpdate({});
       if (isStaleGeneration(hostGenRef.current, hostGen)) return;
       if (res.ok && res.update) {
-        setUpdateInfo(res.update);
+        setUpdatePanel({ info: res.update, message: null });
         if (res.update.status === "update_available") {
           toast.show(`Update available: ${res.update.latest}`, { variant: "info" });
         } else if (res.update.status === "up_to_date") {
@@ -534,25 +527,25 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
     setApplyingUpdate(true);
     setBusy(true);
     setUpdateError(null);
-    setUpdateMessage(null);
+    setUpdatePanel((prev) => ({ ...prev, message: null }));
     try {
       const res = await runApplyUpdate({});
       if (isStaleGeneration(hostGenRef.current, hostGen)) return;
       applyRefreshedSnapshot(res.settings);
       if (res.ok && res.result) {
-        setUpdateMessage(res.message);
         const appliedVersion = res.result.current;
-        setUpdateInfo((prev) =>
-          prev
+        setUpdatePanel((prev) => ({
+          info: prev.info
             ? {
-                ...prev,
+                ...prev.info,
                 current: appliedVersion,
                 current_raw: appliedVersion,
                 status: "up_to_date",
                 can_self_update: false,
               }
             : null,
-        );
+          message: res.message,
+        }));
         toast.show(res.message, { variant: "success" });
       } else {
         setUpdateError(res.message);
