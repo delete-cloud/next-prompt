@@ -18,6 +18,7 @@ import {
   readSessionToken,
   reconcileClearApiKey,
   reconcileClearApiKeyOnRefresh,
+  reconcileUpdateCheckWithStatus,
   selectableModelChoices,
   stripProviderPrefix,
 } from "./logic.js";
@@ -49,6 +50,7 @@ const state = {
   updateCheck: null,
   updateMessage: "",
   updateTone: "info",
+  forceShowUpgradeCmd: false,
 };
 
 class ServerGone extends Error {}
@@ -238,7 +240,7 @@ function renderUpdates() {
   $("apply-update").hidden = !canSelfUpdate;
   $("copy-upgrade-cmd").hidden = !showCopyCommand;
   $("upgrade-cmd").textContent = upgradeCommand;
-  $("upgrade-cmd-wrap").hidden = !showCommandText;
+  $("upgrade-cmd-wrap").hidden = !(showCommandText || (state.forceShowUpgradeCmd && Boolean(upgradeCommand)));
 
   const el = $("update-status");
   el.textContent = message;
@@ -278,6 +280,12 @@ function applySnapshot(settings) {
   banner("");
   const prevHasSavedKey = Boolean(currentInfo()?.has_saved_key);
   state.status = settings.status;
+  if (state.updateCheck) {
+    state.updateCheck = reconcileUpdateCheckWithStatus(state.updateCheck, settings.status);
+    if (state.updateCheck?.status !== "update_available") {
+      state.forceShowUpgradeCmd = false;
+    }
+  }
   const nextInfo = currentInfo();
   const nextEndpoint =
     state.provider === "custom"
@@ -414,6 +422,7 @@ async function checkUpdates() {
   if (state.busy || state.stopped) return;
   setBusy(true);
   state.updateCheck = null;
+  state.forceShowUpgradeCmd = false;
   setUpdateMessage("Checking for updates…", "info");
   try {
     const res = await api("update/check", {});
@@ -447,6 +456,7 @@ async function applyUpdate() {
       return;
     }
     state.updateCheck = null;
+    state.forceShowUpgradeCmd = false;
     setUpdateMessage(describeUpdateApplyResult(res.result), "ok");
     if (res.result?.refresh_output) {
       output(res.result.refresh_output, true);
@@ -489,7 +499,7 @@ async function refreshIntegrations() {
 }
 
 async function copyUpgradeCommand() {
-  const cmd = state.updateCheck?.upgrade_command?.trim() ?? "";
+  const cmd = state.updateCheck ? describeUpdateCheck(state.updateCheck).upgradeCommand : "";
   if (!cmd) return;
   const btn = $("copy-upgrade-cmd");
   try {
@@ -499,8 +509,7 @@ async function copyUpgradeCommand() {
       btn.textContent = "Copy command";
     }, 1800);
   } catch {
-    $("upgrade-cmd").textContent = cmd;
-    $("upgrade-cmd-wrap").hidden = false;
+    state.forceShowUpgradeCmd = true;
     setUpdateMessage("Clipboard unavailable; copy the command shown below.", "info");
   }
 }

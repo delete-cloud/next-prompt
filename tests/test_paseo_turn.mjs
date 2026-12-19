@@ -1520,6 +1520,30 @@ try {
 							hintAhead.includes("Ahead of latest release (v0.3.0"),
 						"settings_logic describeUpdateHint formats null, up_to_date, update_available (standalone & homebrew), dev_build, and ahead",
 					);
+					const reconciledUpdate = settingsLogic.reconcileUpdateInfoWithStatus(
+						{
+							current: "v0.2.8",
+							current_raw: "0.2.8",
+							latest: "v0.2.9",
+							status: "update_available",
+							install_origin: "standalone",
+							can_self_update: true,
+							upgrade_command: "Download from GitHub",
+							release_url: "https://github.com/delete-cloud/next-prompt/releases/tag/v0.2.9",
+							runtime_status: "outdated",
+						},
+						{
+							version: "0.2.9",
+							runtime_status: "outdated",
+							herdr_status: "",
+						},
+					);
+					check(
+						reconciledUpdate?.status === "up_to_date" &&
+							reconciledUpdate?.can_self_update === false &&
+							reconciledUpdate?.current === "v0.2.9",
+						"settings_logic reconcileUpdateInfoWithStatus clears stale update_available after binary replacement",
+					);
 
 					// 5. Delayed async RPC completion is rejected after host generation increments
 					let currentHostGen = 1;

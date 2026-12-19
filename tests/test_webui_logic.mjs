@@ -26,6 +26,7 @@ const {
   readSessionToken,
   reconcileClearApiKey,
   reconcileClearApiKeyOnRefresh,
+  reconcileUpdateCheckWithStatus,
   selectableModelChoices,
 } = logic;
 
@@ -250,7 +251,7 @@ test("update check view model handles all release statuses and install origins",
   assert.equal(standalone.canSelfUpdate, true);
   assert.equal(standalone.showCopyCommand, true);
   assert.equal(standalone.showCommandText, false);
-  assert.equal(standalone.upgradeCommand, "download v0.3.0 ...");
+  assert.equal(standalone.upgradeCommand, "next-prompt update --apply");
 
   const homebrew = describeUpdateCheck({
     current: "v0.2.8",
@@ -307,6 +308,37 @@ test("update apply result formats updated and already-current states", () => {
     "Already up to date (v0.3.0).",
   );
   assert.throws(() => describeUpdateApplyResult(null), /missing result/);
+});
+
+test("reconcileUpdateCheckWithStatus clears stale update offer after binary replacement", () => {
+  const stale = {
+    current: "v0.2.8",
+    latest: "v0.2.9",
+    status: "update_available",
+    install_origin: "standalone",
+    can_self_update: true,
+    upgrade_command: "Download from GitHub",
+    runtime_status: "outdated",
+    herdr_status: "",
+  };
+  const updated = reconcileUpdateCheckWithStatus(stale, {
+    version: "0.2.9",
+    runtime_status: "outdated",
+    herdr_status: "",
+  });
+  assert.equal(updated.status, "up_to_date");
+  assert.equal(updated.can_self_update, false);
+  assert.equal(updated.current, "v0.2.9");
+  assert.equal(updated.runtime_status, "outdated");
+
+  const stillOlder = reconcileUpdateCheckWithStatus(stale, {
+    version: "0.2.8",
+    runtime_status: "",
+    herdr_status: "",
+  });
+  assert.equal(stillOlder.status, "update_available");
+  assert.equal(stillOlder.can_self_update, true);
+  assert.equal(stillOlder.runtime_status, "");
 });
 
 test("app.js does not auto-check updates on page load", () => {

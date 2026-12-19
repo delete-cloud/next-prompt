@@ -253,11 +253,51 @@ export function describeIntegrationDrift(status) {
   return `Integrations need refresh (${parts.join(", ")}).`;
 }
 
+function parseStableSemver(raw) {
+  if (typeof raw !== "string") return null;
+  const m = raw.trim().match(/^v?(\d+)\.(\d+)\.(\d+)$/);
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3])];
+}
+
+function compareSemver(a, b) {
+  for (let i = 0; i < 3; i += 1) {
+    if (a[i] !== b[i]) return a[i] - b[i];
+  }
+  return 0;
+}
+
+export function reconcileUpdateCheckWithStatus(updateCheck, status) {
+  if (!updateCheck || typeof updateCheck !== "object" || !status || typeof status !== "object") {
+    return updateCheck;
+  }
+  const next = {
+    ...updateCheck,
+    runtime_status: typeof status.runtime_status === "string" ? status.runtime_status : updateCheck.runtime_status,
+    herdr_status: typeof status.herdr_status === "string" ? status.herdr_status : updateCheck.herdr_status,
+  };
+  if (next.status !== "update_available") return next;
+  const current = parseStableSemver(status.version);
+  const latest = parseStableSemver(next.latest);
+  if (!current || !latest) return next;
+  if (compareSemver(current, latest) >= 0) {
+    const normalized = `v${current[0]}.${current[1]}.${current[2]}`;
+    return {
+      ...next,
+      current: normalized,
+      current_raw: status.version,
+      status: compareSemver(current, latest) > 0 ? "ahead" : "up_to_date",
+      can_self_update: false,
+    };
+  }
+  return next;
+}
+
 export function describeUpdateCheck(update) {
   if (!update || typeof update !== "object" || !update.status) {
     throw new Error("Update check response is missing status.");
   }
-  const upgradeCommand = typeof update.upgrade_command === "string" ? update.upgrade_command.trim() : "";
+  const rawUpgradeCommand = typeof update.upgrade_command === "string" ? update.upgrade_command.trim() : "";
   switch (update.status) {
     case "up_to_date":
       return {
@@ -270,6 +310,7 @@ export function describeUpdateCheck(update) {
       };
     case "update_available": {
       const canSelfUpdate = update.can_self_update === true;
+      const upgradeCommand = canSelfUpdate ? "next-prompt update --apply" : rawUpgradeCommand;
       return {
         message: `Update available: ${update.current} -> ${update.latest}`,
         canSelfUpdate,

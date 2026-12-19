@@ -459,7 +459,7 @@ export async function handleSettingsCheckUpdate() {
 }
 
 export async function handleSettingsApplyUpdate() {
-  const res = await runCore(["update", "--apply", "--json"], { timeoutMs: 90000 });
+  const res = await runCore(["update", "--apply", "--json"], { timeoutMs: 110000 });
   const settings = await getSettings();
   if (res.missing) {
     return {

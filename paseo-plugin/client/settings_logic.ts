@@ -365,6 +365,48 @@ export function describeDriftHint(status: CoreStatus): string {
   return "Refresh installed hooks and shims to match the current CLI.";
 }
 
+function parseStableSemver(raw: string | undefined): [number, number, number] | null {
+  if (!raw) return null;
+  const match = raw.trim().match(/^v?(\d+)\.(\d+)\.(\d+)$/);
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+function compareSemver(a: [number, number, number], b: [number, number, number]): number {
+  for (let i = 0; i < 3; i += 1) {
+    if (a[i] !== b[i]) return a[i] - b[i];
+  }
+  return 0;
+}
+
+export function reconcileUpdateInfoWithStatus(
+  info: UpdateCheckInfo | null,
+  status: CoreStatus | null,
+): UpdateCheckInfo | null {
+  if (!info || !status) return info;
+  const next: UpdateCheckInfo = {
+    ...info,
+    runtime_status: status.runtime_status ?? info.runtime_status,
+    herdr_status: status.herdr_status ?? info.herdr_status,
+  };
+  if (next.status !== "update_available") return next;
+  const current = parseStableSemver(status.version);
+  const latest = parseStableSemver(next.latest);
+  if (!current || !latest) return next;
+  const cmp = compareSemver(current, latest);
+  if (cmp >= 0) {
+    const normalized = `v${current[0]}.${current[1]}.${current[2]}`;
+    return {
+      ...next,
+      current: normalized,
+      current_raw: status.version,
+      status: cmp > 0 ? "ahead" : "up_to_date",
+      can_self_update: false,
+    };
+  }
+  return next;
+}
+
 export function describeUpdateHint(info: UpdateCheckInfo | null, currentVersion: string): string {
   if (!info) {
     return currentVersion

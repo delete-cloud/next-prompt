@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
@@ -37,6 +38,8 @@ const (
 	maxChecksumsBytes         = 128 << 10
 	maxReleaseArchiveBytes    = 64 << 20
 	maxExtractedBinaryBytes   = 64 << 20
+	// Shared overall deadline for update --apply so GUI callers (110s timeout) never kill it mid-swap.
+	updateApplyTotalBudget = 75 * time.Second
 )
 
 // Overridable in unit tests so version/update checks never hit GitHub in CI.
@@ -158,7 +161,11 @@ func detectInstallOrigin(exePath, home, gobin, gopath string) installOrigin {
 		goBinDirs = append(goBinDirs, filepath.Join(filepath.Clean(home), "go", "bin"))
 	}
 	for _, candidate := range goBinDirs {
-		if sameCleanPath(dir, candidate) {
+		resolvedCandidate := candidate
+		if eval, err := filepath.EvalSymlinks(candidate); err == nil && eval != "" {
+			resolvedCandidate = eval
+		}
+		if sameCleanPath(dir, candidate) || sameCleanPath(dir, resolvedCandidate) {
 			return installOriginGoInstall
 		}
 	}
@@ -486,6 +493,8 @@ func extractBinaryFromTarGz(archive []byte, binaryName string) ([]byte, error) {
 	}
 	defer gz.Close()
 	tr := tar.NewReader(gz)
+	var matched []byte
+	found := false
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -494,12 +503,14 @@ func extractBinaryFromTarGz(archive []byte, binaryName string) ([]byte, error) {
 		if err != nil {
 			return nil, fmt.Errorf("invalid tar archive: %w", err)
 		}
-		if hdr.Typeflag != tar.TypeReg {
+		if hdr.Name != binaryName && hdr.Name != "./"+binaryName {
 			continue
 		}
-		clean := path.Clean(strings.TrimPrefix(hdr.Name, "./"))
-		if clean != binaryName {
-			continue
+		if hdr.Typeflag != tar.TypeReg {
+			return nil, fmt.Errorf("release archive entry %q is not a regular file", hdr.Name)
+		}
+		if found {
+			return nil, fmt.Errorf("release archive contains duplicate %s entries", binaryName)
 		}
 		data, err := io.ReadAll(io.LimitReader(tr, maxExtractedBinaryBytes+1))
 		if err != nil {
@@ -511,9 +522,13 @@ func extractBinaryFromTarGz(archive []byte, binaryName string) ([]byte, error) {
 		if len(data) == 0 {
 			return nil, fmt.Errorf("extracted binary %s is empty", binaryName)
 		}
-		return data, nil
+		matched = data
+		found = true
 	}
-	return nil, fmt.Errorf("release archive does not contain %s", binaryName)
+	if !found {
+		return nil, fmt.Errorf("release archive does not contain %s", binaryName)
+	}
+	return matched, nil
 }
 
 func extractBinaryFromZip(archive []byte, binaryName string) ([]byte, error) {
@@ -521,13 +536,18 @@ func extractBinaryFromZip(archive []byte, binaryName string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid zip archive: %w", err)
 	}
+	var matched []byte
+	found := false
 	for _, f := range zr.File {
-		if f.FileInfo().IsDir() || f.Mode()&os.ModeSymlink != 0 {
+		name := strings.ReplaceAll(f.Name, "\\", "/")
+		if name != binaryName && name != "./"+binaryName {
 			continue
 		}
-		clean := path.Clean(strings.TrimPrefix(strings.ReplaceAll(f.Name, "\\", "/"), "./"))
-		if clean != binaryName {
-			continue
+		if f.FileInfo().IsDir() || f.Mode()&os.ModeType != 0 {
+			return nil, fmt.Errorf("release archive entry %q is not a regular file", f.Name)
+		}
+		if found {
+			return nil, fmt.Errorf("release archive contains duplicate %s entries", binaryName)
 		}
 		rc, err := f.Open()
 		if err != nil {
@@ -544,14 +564,25 @@ func extractBinaryFromZip(archive []byte, binaryName string) ([]byte, error) {
 		if len(data) < 2 || data[0] != 'M' || data[1] != 'Z' {
 			return nil, fmt.Errorf("extracted %s is not a valid Windows PE executable", binaryName)
 		}
-		return data, nil
+		matched = data
+		found = true
 	}
-	return nil, fmt.Errorf("release archive does not contain %s", binaryName)
+	if !found {
+		return nil, fmt.Errorf("release archive does not contain %s", binaryName)
+	}
+	return matched, nil
 }
 
-func replaceExecutableBinary(exePath string, binaryBytes []byte, goos string) (string, error) {
+type executableSnapshot struct {
+	realPath string
+	info     os.FileInfo
+	sha256   string
+	mode     os.FileMode
+}
+
+func snapshotExecutable(exePath string) (executableSnapshot, error) {
 	if exePath == "" {
-		return "", errors.New("could not resolve current executable path")
+		return executableSnapshot{}, errors.New("could not resolve current executable path")
 	}
 	realPath := exePath
 	if resolved, err := filepath.EvalSymlinks(exePath); err == nil && resolved != "" {
@@ -559,41 +590,105 @@ func replaceExecutableBinary(exePath string, binaryBytes []byte, goos string) (s
 	}
 	info, err := os.Lstat(realPath)
 	if err != nil {
-		return "", fmt.Errorf("cannot inspect executable %s: %w", realPath, err)
+		return executableSnapshot{}, fmt.Errorf("cannot inspect executable %s: %w", realPath, err)
 	}
 	if !info.Mode().IsRegular() {
-		return "", fmt.Errorf("executable %s is not a regular file", realPath)
+		return executableSnapshot{}, fmt.Errorf("executable %s is not a regular file", realPath)
 	}
-	staged, err := platform.StagedFile(realPath, binaryBytes, 0755)
+	raw, err := platform.ReadFileShareDelete(realPath)
 	if err != nil {
-		return "", fmt.Errorf("cannot stage updated binary in %s: %w", filepath.Dir(realPath), err)
+		return executableSnapshot{}, fmt.Errorf("cannot read executable %s: %w", realPath, err)
+	}
+	mode := info.Mode().Perm()
+	if mode == 0 {
+		mode = 0755
+	} else {
+		mode |= 0100
+	}
+	return executableSnapshot{
+		realPath: realPath,
+		info:     info,
+		sha256:   store.SHA256Hex(raw),
+		mode:     mode,
+	}, nil
+}
+
+func uniqueWindowsBackupPath(realPath string) (string, error) {
+	var rnd [6]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return "", err
+	}
+	return realPath + ".np-old-" + hex.EncodeToString(rnd[:]), nil
+}
+
+// Test hook over platform.ReplaceFile inside replaceExecutableBinary so rollback paths are testable.
+var (
+	updateReplaceFileFn = platform.ReplaceFile
+	updateRenameFn      = os.Rename
+)
+
+func replaceExecutableBinary(snap executableSnapshot, binaryBytes []byte, goos string) (string, error) {
+	// Re-verify executable identity right before replacement so a concurrent updater cannot be clobbered.
+	curInfo, err := os.Lstat(snap.realPath)
+	if err != nil {
+		return "", fmt.Errorf("cannot re-check executable %s: %w", snap.realPath, err)
+	}
+	if !curInfo.Mode().IsRegular() || !os.SameFile(snap.info, curInfo) {
+		return "", fmt.Errorf("executable %s changed concurrently during update; rerun update", snap.realPath)
+	}
+	curBytes, err := platform.ReadFileShareDelete(snap.realPath)
+	if err != nil {
+		return "", fmt.Errorf("cannot re-read executable %s: %w", snap.realPath, err)
+	}
+	if store.SHA256Hex(curBytes) != snap.sha256 {
+		return "", fmt.Errorf("executable %s was modified concurrently during update; rerun update", snap.realPath)
+	}
+
+	staged, err := platform.StagedFile(snap.realPath, binaryBytes, snap.mode)
+	if err != nil {
+		return "", fmt.Errorf("cannot stage updated binary in %s: %w", filepath.Dir(snap.realPath), err)
 	}
 	defer os.Remove(staged)
 
 	if goos == "windows" {
-		backupPath := realPath + ".old"
-		_ = os.Remove(backupPath)
-		if err := os.Rename(realPath, backupPath); err != nil {
-			return "", fmt.Errorf("cannot move running executable aside: %w", err)
+		backupPath, err := uniqueWindowsBackupPath(snap.realPath)
+		if err != nil {
+			return "", fmt.Errorf("cannot create backup path: %w", err)
 		}
-		if err := platform.ReplaceFile(staged, realPath); err != nil {
-			_ = os.Rename(backupPath, realPath)
-			return "", fmt.Errorf("cannot install updated executable: %w", err)
+		if err := updateRenameFn(snap.realPath, backupPath); err != nil {
+			return "", fmt.Errorf("cannot move running executable aside (close other next-prompt processes and retry): %w", err)
+		}
+		if err := updateReplaceFileFn(staged, snap.realPath); err != nil {
+			if rbErr := updateRenameFn(backupPath, snap.realPath); rbErr != nil {
+				return "", fmt.Errorf("cannot install updated executable (%w); rollback from %s ALSO failed (%v) — restore %s manually", err, backupPath, rbErr, backupPath)
+			}
+			return "", fmt.Errorf("cannot install updated executable (rolled back cleanly): %w", err)
 		}
 		_ = os.Remove(backupPath)
-		return realPath, nil
+		return snap.realPath, nil
 	}
-	if err := platform.ReplaceFile(staged, realPath); err != nil {
-		return "", fmt.Errorf("cannot replace executable %s: %w", realPath, err)
+	if err := updateReplaceFileFn(staged, snap.realPath); err != nil {
+		return "", fmt.Errorf("cannot replace executable %s: %w", snap.realPath, err)
 	}
-	return realPath, nil
+	return snap.realPath, nil
 }
 
 func runUpdateApply(out io.Writer, jsonOut bool) error {
-	checkCtx, checkCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer checkCancel()
+	overallCtx, overallCancel := context.WithTimeout(context.Background(), updateApplyTotalBudget)
+	defer overallCancel()
 
+	// Cross-process lock prevents two concurrent CLI/Web UI/Paseo updaters from racing.
+	if a, appErr := store.NewApp(); appErr == nil {
+		lock, lerr := a.AcquireLock("update.lock")
+		if lerr != nil {
+			return fmt.Errorf("could not acquire update lock: %w", lerr)
+		}
+		defer lock.Close()
+	}
+
+	checkCtx, checkCancel := context.WithTimeout(overallCtx, 10*time.Second)
 	status, exePath, _, _, err := inspectUpdateStatus(checkCtx, false)
+	checkCancel()
 	if err != nil {
 		return err
 	}
@@ -622,23 +717,30 @@ func runUpdateApply(out io.Writer, jsonOut bool) error {
 		return fmt.Errorf("self-update is only supported for standalone binaries (detected %s); run: %s", status.InstallOrigin, status.UpgradeCommand)
 	}
 
+	snap, err := snapshotExecutable(exePath)
+	if err != nil {
+		return err
+	}
+
 	assetName, binaryName, err := releaseAssetName(status.Latest, updateGOOS, updateGOARCH)
 	if err != nil {
 		return err
 	}
 	dlBase := strings.TrimRight(releaseDownloadBaseURL, "/") + "/" + status.Latest + "/"
 
-	dlCtx, dlCancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer dlCancel()
+	dlCtx, dlCancel := context.WithTimeout(overallCtx, 45*time.Second)
 	checksumBytes, err := downloadReleaseAsset(dlCtx, dlBase+"checksums.txt", maxChecksumsBytes)
 	if err != nil {
+		dlCancel()
 		return fmt.Errorf("fetch checksums.txt: %w", err)
 	}
 	expectedSum, err := parseChecksumForFile(string(checksumBytes), assetName)
 	if err != nil {
+		dlCancel()
 		return err
 	}
 	archiveBytes, err := downloadReleaseAsset(dlCtx, dlBase+assetName, maxReleaseArchiveBytes)
+	dlCancel()
 	if err != nil {
 		return fmt.Errorf("fetch %s: %w", assetName, err)
 	}
@@ -657,14 +759,14 @@ func runUpdateApply(out io.Writer, jsonOut bool) error {
 		return err
 	}
 
-	realPath, err := replaceExecutableBinary(exePath, binaryBytes, updateGOOS)
+	realPath, err := replaceExecutableBinary(snap, binaryBytes, updateGOOS)
 	if err != nil {
 		return err
 	}
 
-	refreshCtx, refreshCancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer refreshCancel()
+	refreshCtx, refreshCancel := context.WithTimeout(overallCtx, 20*time.Second)
 	refreshOut, refreshErr := updateRefreshExec(refreshCtx, realPath)
+	refreshCancel()
 	if refreshErr != nil {
 		return fmt.Errorf("updated binary to %s (%s), but 'next-prompt install --refresh' failed: %w (%s)", status.Latest, realPath, refreshErr, refreshOut)
 	}
@@ -676,7 +778,7 @@ func runUpdateApply(out io.Writer, jsonOut bool) error {
 		InstallOrigin:  status.InstallOrigin,
 		ExecutablePath: realPath,
 		RefreshOutput:  refreshOut,
-		RestartNote:    "Reload Paseo plugin or restart T3 / Herdr if active.",
+		RestartNote:    "Restart next-prompt ui / Herdr / T3 or reload the Paseo plugin if active.",
 	}
 	if jsonOut {
 		enc := json.NewEncoder(out)

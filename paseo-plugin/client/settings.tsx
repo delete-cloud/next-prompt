@@ -53,6 +53,7 @@ import {
   isProviderId,
   isStaleGeneration,
   presetFor,
+  reconcileUpdateInfoWithStatus,
   PROTOCOL_OPTIONS,
   reconcileClearApiKey,
   reconcileClearApiKeyOnRefresh,
@@ -287,6 +288,7 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
       );
       setSnapshot(next);
       if (next.cliState !== "ready" || !next.status) return;
+      setUpdateInfo((prev) => reconcileUpdateInfoWithStatus(prev, next.status));
       const nextInfo = next.status.providers.find((p) => p.id === provider);
       const nextEndpoint =
         provider === "custom"

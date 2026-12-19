@@ -55,6 +55,9 @@ const (
 	uiIdleAfterConnect  = 3 * time.Minute
 	// After the page reports it was closed, wait long enough for a reload or another tab to check in.
 	uiByeGrace = 30 * time.Second
+	// Keep outer subprocess and HTTP write timeouts comfortably above updateApplyTotalBudget (75s).
+	uiUpdateApplyTimeout = 110 * time.Second
+	uiHTTPWriteTimeout   = 135 * time.Second
 )
 
 var (
@@ -560,7 +563,7 @@ func (s *uiServer) updateCheck() map[string]any {
 }
 
 func (s *uiServer) updateApply() map[string]any {
-	res, settings := s.mutate([]string{"update", "--apply", "--json"}, "", 90*time.Second)
+	res, settings := s.mutate([]string{"update", "--apply", "--json"}, "", uiUpdateApplyTimeout)
 	if res.failed() {
 		return map[string]any{"ok": false, "error": res.failure("Timed out applying update."), "settings": settings}
 	}
@@ -648,7 +651,7 @@ func runUI(port int, noOpen bool, out io.Writer) error {
 		Handler:           s,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      120 * time.Second,
+		WriteTimeout:      uiHTTPWriteTimeout,
 		IdleTimeout:       60 * time.Second,
 	}
 	// The token rides in the fragment, so browsers never send it in requests, logs or Referer headers.
