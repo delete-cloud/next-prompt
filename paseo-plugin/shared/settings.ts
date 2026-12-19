@@ -78,6 +78,8 @@ export const CoreStatusSchema = z.object({
       summary: z.string(),
     })
     .optional(),
+  runtime_status: z.string().optional(),
+  herdr_status: z.string().optional(),
 });
 export type CoreStatus = z.infer<typeof CoreStatusSchema>;
 
@@ -159,5 +161,67 @@ export const settingsListModels = defineRpc({
     ok: z.boolean(),
     error: z.string(),
     models: z.array(ModelChoiceSchema),
+  }),
+});
+
+export const UpdateStatusSchema = z.enum(["up_to_date", "update_available", "dev_build", "ahead"]);
+export type UpdateStatus = z.infer<typeof UpdateStatusSchema>;
+
+export const InstallOriginSchema = z.enum(["homebrew", "go-install", "standalone"]);
+export type InstallOrigin = z.infer<typeof InstallOriginSchema>;
+
+export const UpdateCheckInfoSchema = z.object({
+  current: z.string(),
+  current_raw: z.string(),
+  latest: z.string(),
+  status: UpdateStatusSchema,
+  install_origin: InstallOriginSchema,
+  can_self_update: z.boolean(),
+  upgrade_command: z.string(),
+  release_url: z.string(),
+  runtime_status: z.string().optional(),
+  herdr_status: z.string().optional(),
+});
+export type UpdateCheckInfo = z.infer<typeof UpdateCheckInfoSchema>;
+
+export const UpdateApplyInfoSchema = z.object({
+  updated: z.boolean(),
+  previous: z.string(),
+  current: z.string(),
+  install_origin: InstallOriginSchema,
+  executable_path: z.string().optional(),
+  refresh_output: z.string().optional(),
+  restart_note: z.string().optional(),
+});
+export type UpdateApplyInfo = z.infer<typeof UpdateApplyInfoSchema>;
+
+export const settingsCheckUpdate = defineRpc({
+  name: "next-prompt.settings.check_update",
+  input: z.object({}),
+  output: z.object({
+    ok: z.boolean(),
+    error: z.string(),
+    update: UpdateCheckInfoSchema.nullable(),
+  }),
+});
+
+export const settingsApplyUpdate = defineRpc({
+  name: "next-prompt.settings.apply_update",
+  input: z.object({}),
+  output: z.object({
+    ok: z.boolean(),
+    message: z.string(),
+    result: UpdateApplyInfoSchema.nullable(),
+    settings: SettingsSnapshotSchema,
+  }),
+});
+
+export const settingsRefreshIntegrations = defineRpc({
+  name: "next-prompt.settings.refresh_integrations",
+  input: z.object({}),
+  output: z.object({
+    ok: z.boolean(),
+    message: z.string(),
+    settings: SettingsSnapshotSchema,
   }),
 });

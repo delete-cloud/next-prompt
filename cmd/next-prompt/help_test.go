@@ -86,7 +86,7 @@ func TestCommandFlagSets(t *testing.T) {
 		"setup":   "api-key api-key-env api-key-stdin base-url clear-api-key dual-auth force install model no-probe protocol provider",
 		"install": "only refresh", "uninstall": "only", "status": "json", "doctor": "days probe",
 		"last": "json max-age source terminal", "paste": "clipboard-only max-age source terminal", "models": "all json provider", "probe": "runs", "seed": "days",
-		"report": "all days judge show", "replay": "days judge limit models run scope show since", "ignore": "reason", "prune": "days dry-run", "version": "check", "update": "check",
+		"report": "all days judge show", "replay": "days judge limit models run scope show since", "ignore": "reason", "prune": "days dry-run", "version": "check", "update": "apply check json",
 		"hook": "event marker source", "accepted": "source via", "acp-shim": "always real runner source", "np-acp": "source", "ui": "no-open port",
 	}
 	for _, group := range groups {
@@ -100,7 +100,7 @@ func TestCommandFlagSets(t *testing.T) {
 			}
 		}
 	}
-	for _, args := range [][]string{{"help", "unknown"}, {"unknown"}, {"help", "setup", "extra"}, {"last", "--days", "3"}, {"last", "--clipboard-only"}, {"paste", "--json"}, {"model", "--provider", "custom"}, {"version", "--all"}, {"update", "--all"}, {"uninstall", "--refresh"}, {"status", "--probe"}, {"report", "--limit", "1"}, {"setup", "--bogus"}, {"replay", "--show=15"}} {
+	for _, args := range [][]string{{"help", "unknown"}, {"unknown"}, {"help", "setup", "extra"}, {"last", "--days", "3"}, {"last", "--clipboard-only"}, {"paste", "--json"}, {"model", "--provider", "custom"}, {"version", "--all"}, {"update", "--all"}, {"update", "--check", "--apply"}, {"uninstall", "--refresh"}, {"status", "--probe"}, {"report", "--limit", "1"}, {"setup", "--bogus"}, {"replay", "--show=15"}} {
 		if code, out := runRuntimeCLI(t, args...); code != 2 || out == "" {
 			t.Errorf("%q = %d, %q", args, code, out)
 		}

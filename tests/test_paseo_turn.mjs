@@ -143,6 +143,30 @@ if (mode === "answer" || mode === "suggestion" || mode === "record") {
 			}) + "\\n");
 		} else if (cmd === "version") {
 			process.stdout.write("next-prompt 0.2.3-dev+test\\n");
+		} else if (cmd === "update" && args.includes("--check") && args.includes("--json")) {
+			process.stdout.write(JSON.stringify({
+				current: "v0.2.3",
+				current_raw: "0.2.3",
+				latest: "v0.2.4",
+				status: "update_available",
+				install_origin: "standalone",
+				can_self_update: true,
+				upgrade_command: "download v0.2.4 from https://github.com/delete-cloud/next-prompt/releases/tag/v0.2.4",
+				release_url: "https://github.com/delete-cloud/next-prompt/releases/tag/v0.2.4",
+				runtime_status: "outdated",
+			}) + "\\n");
+		} else if (cmd === "update" && args.includes("--apply") && args.includes("--json")) {
+			process.stdout.write(JSON.stringify({
+				updated: true,
+				previous: "v0.2.3",
+				current: "v0.2.4",
+				install_origin: "standalone",
+				executable_path: "/usr/local/bin/next-prompt",
+				refresh_output: "Refreshed 2 integration(s).",
+				restart_note: "Restart Paseo daemon to pick up the new binary.",
+			}) + "\\n");
+		} else if (cmd === "install" && args.includes("--refresh")) {
+			process.stdout.write("Refreshed managed integrations.\\n");
 		}
 		writePid();
 	});
@@ -191,7 +215,7 @@ if (WIN) {
 	// spawns without one. So the core is node.exe itself: turnEnded runs `<core> turn`, turnStarted runs
 	// `<core> turn-start`, accepted runs `<core> accepted <id> --via paseo`, and with cwd set to dir,
 	// node.exe runs the stub saved under each subcommand name.
-	for (const sub of ["turn", "turn-start", "accepted", "status", "version", "setup", "on", "off", "probe", "native", "models"]) writeFileSync(join(dir, sub), stubJs);
+	for (const sub of ["turn", "turn-start", "accepted", "status", "version", "setup", "on", "off", "probe", "native", "models", "update", "install"]) writeFileSync(join(dir, sub), stubJs);
 	process.chdir(dir);
 	process.env.NEXT_PROMPT_BIN = process.execPath;
 } else {
@@ -230,17 +254,39 @@ const settingsSharedVirtualUrl =
 			'export const settingsProbe = { name: "next-prompt.settings.probe" };\n' +
 			'export const settingsNativeClaude = { name: "next-prompt.settings.native_claude" };\n' +
 			'export const settingsListModels = { name: "next-prompt.settings.list_models" };\n' +
+			'export const settingsCheckUpdate = { name: "next-prompt.settings.check_update" };\n' +
+			'export const settingsApplyUpdate = { name: "next-prompt.settings.apply_update" };\n' +
+			'export const settingsRefreshIntegrations = { name: "next-prompt.settings.refresh_integrations" };\n' +
 			'const isStr = (v) => typeof v === "string";\n' +
 			'const isBool = (v) => typeof v === "boolean";\n' +
+			'const UPDATE_STATUSES = new Set(["up_to_date", "update_available", "dev_build", "ahead"]);\n' +
+			'const INSTALL_ORIGINS = new Set(["homebrew", "go-install", "standalone"]);\n' +
 			'export const CoreStatusSchema = { safeParse(v) {\n' +
 			'  if (!v || typeof v !== "object") return { success: false };\n' +
 			'  if (!isStr(v.version) || !isStr(v.data_dir) || !isBool(v.enabled) || !isBool(v.paused) || !isBool(v.pause_via_file) || !isStr(v.pause_env) || !isBool(v.configured) || !isStr(v.config_error) || !isStr(v.active_provider) || !isStr(v.native_claude) || !isStr(v.native_claude_origin)) return { success: false };\n' +
 			'  if (v.models_env !== undefined && !isStr(v.models_env)) return { success: false };\n' +
+			'  if (v.runtime_status !== undefined && !isStr(v.runtime_status)) return { success: false };\n' +
+			'  if (v.herdr_status !== undefined && !isStr(v.herdr_status)) return { success: false };\n' +
 			'  if (!Array.isArray(v.models) || !v.models.every(isStr)) return { success: false };\n' +
 			'  if (!Array.isArray(v.providers) || !v.providers.every((p) => p && isStr(p.id) && isStr(p.protocol) && isStr(p.default_protocol) && isStr(p.saved_protocol) && isStr(p.default_base_url) && isStr(p.saved_base_url) && isStr(p.effective_base_url) && isStr(p.key_source) && isBool(p.has_saved_key) && isBool(p.dual_auth) && Array.isArray(p.api_key_envs))) return { success: false };\n' +
 			'  return { success: true, data: v };\n' +
 			'} };\n' +
-			'export const ModelChoiceSchema = { safeParse(v) { return v && typeof v === "object" && isStr(v.id) && isStr(v.display_id) && isStr(v.display_name) ? { success: true, data: v } : { success: false }; } };\n',
+			'export const ModelChoiceSchema = { safeParse(v) { return v && typeof v === "object" && isStr(v.id) && isStr(v.display_id) && isStr(v.display_name) ? { success: true, data: v } : { success: false }; } };\n' +
+			'export const UpdateCheckInfoSchema = { safeParse(v) {\n' +
+			'  if (!v || typeof v !== "object") return { success: false };\n' +
+			'  if (!isStr(v.current) || !isStr(v.current_raw) || !isStr(v.latest) || !UPDATE_STATUSES.has(v.status) || !INSTALL_ORIGINS.has(v.install_origin) || !isBool(v.can_self_update) || !isStr(v.upgrade_command) || !isStr(v.release_url)) return { success: false };\n' +
+			'  if (v.runtime_status !== undefined && !isStr(v.runtime_status)) return { success: false };\n' +
+			'  if (v.herdr_status !== undefined && !isStr(v.herdr_status)) return { success: false };\n' +
+			'  return { success: true, data: v };\n' +
+			'} };\n' +
+			'export const UpdateApplyInfoSchema = { safeParse(v) {\n' +
+			'  if (!v || typeof v !== "object") return { success: false };\n' +
+			'  if (!isBool(v.updated) || !isStr(v.previous) || !isStr(v.current) || !INSTALL_ORIGINS.has(v.install_origin)) return { success: false };\n' +
+			'  if (v.executable_path !== undefined && !isStr(v.executable_path)) return { success: false };\n' +
+			'  if (v.refresh_output !== undefined && !isStr(v.refresh_output)) return { success: false };\n' +
+			'  if (v.restart_note !== undefined && !isStr(v.restart_note)) return { success: false };\n' +
+			'  return { success: true, data: v };\n' +
+			'} };\n',
 	);
 const settingsClientVirtualUrl =
 	"data:text/javascript," +
@@ -913,6 +959,9 @@ try {
 					"next-prompt.settings.probe",
 					"next-prompt.settings.native_claude",
 					"next-prompt.settings.list_models",
+					"next-prompt.settings.check_update",
+					"next-prompt.settings.apply_update",
+					"next-prompt.settings.refresh_integrations",
 				]) {
 					check(handlers.has(rpcName), `index.server.ts registers ${rpcName} RPC`);
 				}
@@ -1019,6 +1068,44 @@ try {
 				check(
 					modelsRes.ok === true && modelsRes.models.length === 2 && modelsRes.models[0].id === "deepseek-chat",
 					"settings.list_models parses models --provider <p> --all --json",
+				);
+
+				// check_update, apply_update, refresh_integrations
+				rmSync(join(dir, "recorded-update.json"), { force: true });
+				const checkUpdateRes = await handlers.get("next-prompt.settings.check_update")({});
+				const checkUpdateRec = JSON.parse(readFileSync(join(dir, "recorded-update.json"), "utf8"));
+				check(
+					checkUpdateRes.ok === true &&
+						checkUpdateRes.update?.status === "update_available" &&
+						checkUpdateRes.update?.latest === "v0.2.4" &&
+						checkUpdateRes.update?.can_self_update === true &&
+						JSON.stringify(checkUpdateRec.args) === JSON.stringify(["update", "--check", "--json"]) &&
+						checkUpdateRec.shimKeys.length === 0,
+					"settings.check_update invokes update --check --json and validates UpdateCheckInfo",
+				);
+
+				rmSync(join(dir, "recorded-update.json"), { force: true });
+				const applyUpdateRes = await handlers.get("next-prompt.settings.apply_update")({});
+				const applyUpdateRec = JSON.parse(readFileSync(join(dir, "recorded-update.json"), "utf8"));
+				check(
+					applyUpdateRes.ok === true &&
+						applyUpdateRes.result?.updated === true &&
+						applyUpdateRes.result?.current === "v0.2.4" &&
+						applyUpdateRes.message.includes("Restart Paseo daemon") &&
+						applyUpdateRes.settings?.cliState === "ready" &&
+						JSON.stringify(applyUpdateRec.args) === JSON.stringify(["update", "--apply", "--json"]),
+					"settings.apply_update invokes update --apply --json, surfaces restart_note, and refreshes settings snapshot",
+				);
+
+				rmSync(join(dir, "recorded-install.json"), { force: true });
+				const refreshRes = await handlers.get("next-prompt.settings.refresh_integrations")({});
+				const refreshRec = JSON.parse(readFileSync(join(dir, "recorded-install.json"), "utf8"));
+				check(
+					refreshRes.ok === true &&
+						refreshRes.message.includes("Refreshed managed integrations") &&
+						refreshRes.settings?.cliState === "ready" &&
+						JSON.stringify(refreshRec.args) === JSON.stringify(["install", "--refresh"]),
+					"settings.refresh_integrations invokes install --refresh and refreshes settings snapshot",
 				);
 
 				// Outdated CLI (<= 0.2.2 without status --json)
@@ -1338,6 +1425,157 @@ try {
 						"settings_logic auto-fetches models only when provider credentials or local gateway are ready",
 					);
 
+					// 6. hasRefreshableDrift, describeDriftHint, describeUpdateHint
+					check(
+						settingsLogic.hasRefreshableDrift(null) === false &&
+							settingsLogic.hasRefreshableDrift(freshStatus) === false &&
+							settingsLogic.hasRefreshableDrift({ ...freshStatus, runtime_status: "modified" }) === false &&
+							settingsLogic.hasRefreshableDrift({ ...freshStatus, herdr_status: "unmanaged" }) === false &&
+							settingsLogic.hasRefreshableDrift({ ...freshStatus, runtime_status: "outdated" }) === true &&
+							settingsLogic.hasRefreshableDrift({ ...freshStatus, runtime_status: "exe_mismatch" }) === true &&
+							settingsLogic.hasRefreshableDrift({ ...freshStatus, herdr_status: "incomplete" }) === true,
+						"settings_logic hasRefreshableDrift matches only outdated/exe_mismatch/incomplete on runtime_status or herdr_status",
+					);
+					const driftHintBoth = settingsLogic.describeDriftHint({
+						...freshStatus,
+						runtime_status: "exe_mismatch",
+						herdr_status: "outdated",
+					});
+					check(
+						driftHintBoth.includes("CLI hooks/shims (exe_mismatch)") && driftHintBoth.includes("Herdr mod (outdated)"),
+						`settings_logic describeDriftHint lists drifted integrations (${driftHintBoth})`,
+					);
+					const hintInitial = settingsLogic.describeUpdateHint(null, "0.2.3");
+					const hintUpToDate = settingsLogic.describeUpdateHint(
+						{
+							current: "v0.2.4",
+							current_raw: "0.2.4",
+							latest: "v0.2.4",
+							status: "up_to_date",
+							install_origin: "homebrew",
+							can_self_update: false,
+							upgrade_command: "brew upgrade --cask delete-cloud/tap/next-prompt && next-prompt install --refresh",
+							release_url: "https://github.com/delete-cloud/next-prompt/releases/tag/v0.2.4",
+						},
+						"0.2.4",
+					);
+					const hintStandalone = settingsLogic.describeUpdateHint(
+						{
+							current: "v0.2.3",
+							current_raw: "0.2.3",
+							latest: "v0.2.4",
+							status: "update_available",
+							install_origin: "standalone",
+							can_self_update: true,
+							upgrade_command: "download v0.2.4",
+							release_url: "https://github.com/delete-cloud/next-prompt/releases/tag/v0.2.4",
+						},
+						"0.2.3",
+					);
+					const hintHomebrew = settingsLogic.describeUpdateHint(
+						{
+							current: "v0.2.3",
+							current_raw: "0.2.3",
+							latest: "v0.2.4",
+							status: "update_available",
+							install_origin: "homebrew",
+							can_self_update: false,
+							upgrade_command: "brew upgrade --cask delete-cloud/tap/next-prompt && next-prompt install --refresh",
+							release_url: "https://github.com/delete-cloud/next-prompt/releases/tag/v0.2.4",
+						},
+						"0.2.3",
+					);
+					const hintDev = settingsLogic.describeUpdateHint(
+						{
+							current: "0.2.4-dev+abc",
+							current_raw: "0.2.4-dev+abc",
+							latest: "v0.2.4",
+							status: "dev_build",
+							install_origin: "standalone",
+							can_self_update: false,
+							upgrade_command: "download v0.2.4",
+							release_url: "https://github.com/delete-cloud/next-prompt/releases/tag/v0.2.4",
+						},
+						"0.2.4-dev+abc",
+					);
+					const hintAhead = settingsLogic.describeUpdateHint(
+						{
+							current: "v0.3.0",
+							current_raw: "0.3.0",
+							latest: "v0.2.4",
+							status: "ahead",
+							install_origin: "go-install",
+							can_self_update: false,
+							upgrade_command: "go install ...",
+							release_url: "https://github.com/delete-cloud/next-prompt/releases/tag/v0.2.4",
+						},
+						"0.3.0",
+					);
+					check(
+						hintInitial.includes("0.2.3") &&
+							hintUpToDate.includes("Up to date (v0.2.4, homebrew)") &&
+							hintStandalone.includes("v0.2.3 -> v0.2.4 (standalone binary)") &&
+							hintHomebrew.includes("v0.2.3 -> v0.2.4 (homebrew)") &&
+							hintDev.includes("Development build (0.2.4-dev+abc)") &&
+							hintAhead.includes("Ahead of latest release (v0.3.0"),
+						"settings_logic describeUpdateHint formats null, up_to_date, update_available (standalone & homebrew), dev_build, and ahead",
+					);
+					const reconciledUpdate = settingsLogic.reconcileUpdateInfoWithStatus(
+						{
+							current: "v0.2.8",
+							current_raw: "0.2.8",
+							latest: "v0.2.9",
+							status: "update_available",
+							install_origin: "standalone",
+							can_self_update: true,
+							upgrade_command: "Download from GitHub",
+							release_url: "https://github.com/delete-cloud/next-prompt/releases/tag/v0.2.9",
+							runtime_status: "outdated",
+						},
+						{
+							version: "0.2.9",
+							runtime_status: "outdated",
+							herdr_status: "",
+						},
+					);
+					check(
+						reconciledUpdate?.status === "up_to_date" &&
+							reconciledUpdate?.can_self_update === false &&
+							reconciledUpdate?.current === "v0.2.9",
+						"settings_logic reconcileUpdateInfoWithStatus clears stale update_available after binary replacement",
+					);
+					// Out-of-order completion: checkUpdate finishes first with v0.2.9 offer, then a concurrently
+					// started toggle refresh reconciles against the latest panel state without clobbering it.
+					let panelState = { info: null, message: null };
+					const staleToggleSnapshot = { version: "0.2.8", runtime_status: "", herdr_status: "" };
+					const freshCheck = {
+						current: "v0.2.8",
+						current_raw: "0.2.8",
+						latest: "v0.2.9",
+						status: "update_available",
+						install_origin: "standalone",
+						can_self_update: true,
+						upgrade_command: "Download from GitHub",
+						release_url: "https://github.com/delete-cloud/next-prompt/releases/tag/v0.2.9",
+					};
+					panelState = { info: freshCheck, message: "Update available" };
+					panelState = settingsLogic.reconcileUpdatePanelState(panelState, staleToggleSnapshot);
+					const preservedAfterToggle =
+						panelState.info?.status === "update_available" &&
+						panelState.info?.latest === "v0.2.9" &&
+						panelState.message === "Update available";
+					panelState = settingsLogic.reconcileUpdatePanelState(panelState, {
+						version: "0.2.9",
+						runtime_status: "",
+						herdr_status: "",
+					});
+					check(
+						preservedAfterToggle &&
+							panelState.info?.status === "up_to_date" &&
+							panelState.message === null,
+						"settings_logic reconcileUpdatePanelState preserves fresh check across out-of-order toggle refresh and clears message once upgraded",
+					);
+
 					// 5. Delayed async RPC completion is rejected after host generation increments
 					let currentHostGen = 1;
 					let appliedHost = "host-b";
@@ -1528,8 +1766,8 @@ try {
 			].join("\n");
 			const rpcNames = [...sharedSources.matchAll(/name:\s*"([^"]+)"/g)].map((m) => m[1]);
 			check(
-				rpcNames.length >= 8 && rpcNames.every((n) => rpcNamePattern.test(n)),
-				`all Paseo RPC/subscription names match /^[a-z][a-z0-9._-]*$/ (got: ${rpcNames.join(", ")})`,
+				rpcNames.length === 11 && rpcNames.every((n) => rpcNamePattern.test(n)),
+				`all 11 Paseo RPC/subscription names match /^[a-z][a-z0-9._-]*$/ (got: ${rpcNames.join(", ")})`,
 			);
 		}
 	} finally {

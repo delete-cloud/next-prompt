@@ -6,6 +6,7 @@ import {
   type ProtocolId,
   type ProviderId,
   type ProviderStatus,
+  type UpdateCheckInfo,
 } from "../shared/settings";
 
 export const INVALID_URL_SENTINEL = "<invalid-url>";
@@ -338,4 +339,109 @@ export function describeStatusHint(status: CoreStatus): string {
 
 export function isStaleGeneration(currentGen: number, capturedGen: number): boolean {
   return currentGen !== capturedGen;
+}
+
+const REFRESHABLE_DRIFT_STATES = new Set(["outdated", "exe_mismatch", "incomplete"]);
+
+export function hasRefreshableDrift(status: CoreStatus | null): boolean {
+  if (!status) return false;
+  return (
+    Boolean(status.runtime_status && REFRESHABLE_DRIFT_STATES.has(status.runtime_status)) ||
+    Boolean(status.herdr_status && REFRESHABLE_DRIFT_STATES.has(status.herdr_status))
+  );
+}
+
+export function describeDriftHint(status: CoreStatus): string {
+  const parts: string[] = [];
+  if (status.runtime_status && REFRESHABLE_DRIFT_STATES.has(status.runtime_status)) {
+    parts.push(`CLI hooks/shims (${status.runtime_status})`);
+  }
+  if (status.herdr_status && REFRESHABLE_DRIFT_STATES.has(status.herdr_status)) {
+    parts.push(`Herdr mod (${status.herdr_status})`);
+  }
+  if (parts.length > 0) {
+    return `Installed integrations need refresh: ${parts.join(", ")}.`;
+  }
+  return "Refresh installed hooks and shims to match the current CLI.";
+}
+
+function parseStableSemver(raw: string | undefined): [number, number, number] | null {
+  if (!raw) return null;
+  const match = raw.trim().match(/^v?(\d+)\.(\d+)\.(\d+)$/);
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+function compareSemver(a: [number, number, number], b: [number, number, number]): number {
+  for (let i = 0; i < 3; i += 1) {
+    if (a[i] !== b[i]) return a[i] - b[i];
+  }
+  return 0;
+}
+
+export function reconcileUpdateInfoWithStatus(
+  info: UpdateCheckInfo | null,
+  status: CoreStatus | null,
+): UpdateCheckInfo | null {
+  if (!info || !status) return info;
+  const next: UpdateCheckInfo = {
+    ...info,
+    runtime_status: status.runtime_status ?? info.runtime_status,
+    herdr_status: status.herdr_status ?? info.herdr_status,
+  };
+  if (next.status !== "update_available") return next;
+  const current = parseStableSemver(status.version);
+  const latest = parseStableSemver(next.latest);
+  if (!current || !latest) return next;
+  const cmp = compareSemver(current, latest);
+  if (cmp >= 0) {
+    const normalized = `v${current[0]}.${current[1]}.${current[2]}`;
+    return {
+      ...next,
+      current: normalized,
+      current_raw: status.version,
+      status: cmp > 0 ? "ahead" : "up_to_date",
+      can_self_update: false,
+    };
+  }
+  return next;
+}
+
+export interface UpdatePanelState {
+  info: UpdateCheckInfo | null;
+  message: string | null;
+}
+
+export function reconcileUpdatePanelState(
+  prev: UpdatePanelState,
+  status: CoreStatus | null,
+): UpdatePanelState {
+  if (!prev.info || !status) return prev;
+  const nextInfo = reconcileUpdateInfoWithStatus(prev.info, status);
+  if (!nextInfo) return prev;
+  const statusChanged = nextInfo.status !== prev.info.status;
+  return {
+    info: nextInfo,
+    message: statusChanged ? null : prev.message,
+  };
+}
+
+export function describeUpdateHint(info: UpdateCheckInfo | null, currentVersion: string): string {
+  if (!info) {
+    return currentVersion
+      ? `Current CLI: ${currentVersion}. Check GitHub releases for a newer version.`
+      : "Check GitHub releases for a newer version.";
+  }
+  switch (info.status) {
+    case "up_to_date":
+      return `Up to date (${info.current}, ${info.install_origin}).`;
+    case "update_available":
+      return info.can_self_update
+        ? `Update available: ${info.current} -> ${info.latest} (standalone binary).`
+        : `Update available: ${info.current} -> ${info.latest} (${info.install_origin}).`;
+    case "dev_build":
+      return `Development build (${info.current_raw}); latest release is ${info.latest}.`;
+    case "ahead":
+      return `Ahead of latest release (${info.current}; latest is ${info.latest}).`;
+  }
 }

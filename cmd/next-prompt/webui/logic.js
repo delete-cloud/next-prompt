@@ -229,3 +229,139 @@ export function readSessionToken(hash, stored) {
   if (/^[0-9a-f]{64}$/.test(fromHash)) return fromHash;
   return /^[0-9a-f]{64}$/.test(stored ?? "") ? stored : "";
 }
+
+export const REFRESHABLE_DRIFT_STATUSES = Object.freeze(["outdated", "exe_mismatch", "incomplete"]);
+
+export function hasRefreshableDrift(status) {
+  if (!status || typeof status !== "object") return false;
+  return (
+    REFRESHABLE_DRIFT_STATUSES.includes(status.runtime_status) ||
+    REFRESHABLE_DRIFT_STATUSES.includes(status.herdr_status)
+  );
+}
+
+export function describeIntegrationDrift(status) {
+  if (!status || typeof status !== "object") return "";
+  const parts = [];
+  if (REFRESHABLE_DRIFT_STATUSES.includes(status.runtime_status)) {
+    parts.push(`runtime: ${status.runtime_status}`);
+  }
+  if (REFRESHABLE_DRIFT_STATUSES.includes(status.herdr_status)) {
+    parts.push(`herdr: ${status.herdr_status}`);
+  }
+  if (parts.length === 0) return "";
+  return `Integrations need refresh (${parts.join(", ")}).`;
+}
+
+function parseStableSemver(raw) {
+  if (typeof raw !== "string") return null;
+  const m = raw.trim().match(/^v?(\d+)\.(\d+)\.(\d+)$/);
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3])];
+}
+
+function compareSemver(a, b) {
+  for (let i = 0; i < 3; i += 1) {
+    if (a[i] !== b[i]) return a[i] - b[i];
+  }
+  return 0;
+}
+
+export function reconcileUpdateCheckWithStatus(updateCheck, status) {
+  if (!updateCheck || typeof updateCheck !== "object" || !status || typeof status !== "object") {
+    return updateCheck;
+  }
+  const next = {
+    ...updateCheck,
+    runtime_status: typeof status.runtime_status === "string" ? status.runtime_status : updateCheck.runtime_status,
+    herdr_status: typeof status.herdr_status === "string" ? status.herdr_status : updateCheck.herdr_status,
+  };
+  if (next.status !== "update_available") return next;
+  const current = parseStableSemver(status.version);
+  const latest = parseStableSemver(next.latest);
+  if (!current || !latest) return next;
+  if (compareSemver(current, latest) >= 0) {
+    const normalized = `v${current[0]}.${current[1]}.${current[2]}`;
+    return {
+      ...next,
+      current: normalized,
+      current_raw: status.version,
+      status: compareSemver(current, latest) > 0 ? "ahead" : "up_to_date",
+      can_self_update: false,
+    };
+  }
+  return next;
+}
+
+export function describeUpdateCheck(update) {
+  if (!update || typeof update !== "object" || !update.status) {
+    throw new Error("Update check response is missing status.");
+  }
+  const rawUpgradeCommand = typeof update.upgrade_command === "string" ? update.upgrade_command.trim() : "";
+  switch (update.status) {
+    case "up_to_date":
+      return {
+        message: `Up to date (${update.current || update.latest})`,
+        canSelfUpdate: false,
+        showCopyCommand: false,
+        showCommandText: false,
+        upgradeCommand: "",
+        tone: "ok",
+      };
+    case "update_available": {
+      const canSelfUpdate = update.can_self_update === true;
+      const upgradeCommand = canSelfUpdate ? "next-prompt update --apply" : rawUpgradeCommand;
+      return {
+        message: `Update available: ${update.current} -> ${update.latest}`,
+        canSelfUpdate,
+        showCopyCommand: Boolean(upgradeCommand),
+        showCommandText: !canSelfUpdate && Boolean(upgradeCommand),
+        upgradeCommand,
+        tone: "info",
+      };
+    }
+    case "dev_build":
+      return {
+        message: `Development build (${update.current_raw || update.current}); latest release is ${update.latest}`,
+        canSelfUpdate: false,
+        showCopyCommand: false,
+        showCommandText: false,
+        upgradeCommand: "",
+        tone: "info",
+      };
+    case "ahead":
+      return {
+        message: `Ahead of latest release (${update.current} > ${update.latest})`,
+        canSelfUpdate: false,
+        showCopyCommand: false,
+        showCommandText: false,
+        upgradeCommand: "",
+        tone: "info",
+      };
+    default:
+      return {
+        message: `Update status: ${update.status}`,
+        canSelfUpdate: false,
+        showCopyCommand: false,
+        showCommandText: false,
+        upgradeCommand: "",
+        tone: "info",
+      };
+  }
+}
+
+export function describeUpdateApplyResult(result) {
+  if (!result || typeof result !== "object") {
+    throw new Error("Update apply response is missing result.");
+  }
+  const parts = [];
+  if (result.updated) {
+    parts.push(`Updated ${result.previous} -> ${result.current}.`);
+  } else {
+    parts.push(`Already up to date (${result.current || result.previous}).`);
+  }
+  if (result.restart_note) {
+    parts.push(result.restart_note);
+  }
+  return parts.join(" ");
+}

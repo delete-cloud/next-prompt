@@ -448,3 +448,271 @@ func TestUIEndToEndSavesKeyWithoutEchoingIt(t *testing.T) {
 		t.Fatalf("models: %d %s", code, body)
 	}
 }
+
+func TestUIUpdateAndRefreshEndpoints(t *testing.T) {
+	// Auth, method, origin, and unknown-field guards apply to all new endpoints.
+	for _, path := range []string{"/api/update/check", "/api/update/apply", "/api/refresh"} {
+		t.Run("guards "+path, func(t *testing.T) {
+			s, core := newStubUI(nil)
+			for _, tc := range []struct {
+				name   string
+				method string
+				body   string
+				mutate func(*http.Request)
+				want   int
+			}{
+				{"missing token", "POST", "{}", func(r *http.Request) { r.Header.Del(uiTokenHeader) }, http.StatusUnauthorized},
+				{"GET rejected", "GET", "", nil, http.StatusMethodNotAllowed},
+				{"foreign origin", "POST", "{}", func(r *http.Request) { r.Header.Set("Origin", "https://evil.example") }, http.StatusForbidden},
+				{"unknown field", "POST", `{"extra":true}`, nil, http.StatusBadRequest},
+			} {
+				w := httptest.NewRecorder()
+				s.ServeHTTP(w, uiRequest(tc.method, path, tc.body, tc.mutate))
+				if w.Code != tc.want {
+					t.Fatalf("%s %s: status %d, want %d: %s", tc.name, path, w.Code, tc.want, w.Body)
+				}
+			}
+			if len(core.calls) != 0 {
+				t.Fatalf("guarded requests reached CLI: %v", core.calls)
+			}
+		})
+	}
+
+	t.Run("settings passes through drift statuses", func(t *testing.T) {
+		s, _ := newStubUI(func(args []string) coreResult {
+			return coreResult{Stdout: `{"version":"0.2.8","runtime_status":"outdated","herdr_status":"incomplete","providers":[]}`}
+		})
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, uiRequest("POST", "/api/settings", "{}", nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("status %d: %s", w.Code, w.Body)
+		}
+		var resp struct {
+			State  string `json:"state"`
+			Status struct {
+				RuntimeStatus string `json:"runtime_status"`
+				HerdrStatus   string `json:"herdr_status"`
+			} `json:"status"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if resp.State != "ready" || resp.Status.RuntimeStatus != "outdated" || resp.Status.HerdrStatus != "incomplete" {
+			t.Fatalf("unexpected settings response: %+v", resp)
+		}
+	})
+
+	t.Run("update check success and failures", func(t *testing.T) {
+		const payload = `{"current":"v0.2.8","current_raw":"0.2.8","latest":"v0.3.0","status":"update_available","install_origin":"homebrew","can_self_update":false,"upgrade_command":"brew upgrade --cask delete-cloud/tap/next-prompt && next-prompt install --refresh","release_url":"https://github.com/delete-cloud/next-prompt/releases/tag/v0.3.0","runtime_status":"outdated"}`
+		s, core := newStubUI(func(args []string) coreResult {
+			return coreResult{Stdout: payload}
+		})
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, uiRequest("POST", "/api/update/check", "{}", nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("status %d: %s", w.Code, w.Body)
+		}
+		if len(core.calls) != 1 || !slices.Equal(core.calls[0].args, []string{"update", "--check", "--json"}) {
+			t.Fatalf("unexpected calls: %+v", core.calls)
+		}
+		var resp struct {
+			OK     bool              `json:"ok"`
+			Error  string            `json:"error"`
+			Update updateCheckResult `json:"update"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if !resp.OK || resp.Update.Status != "update_available" || resp.Update.CanSelfUpdate || resp.Update.InstallOrigin != installOriginHomebrew || resp.Update.RuntimeStatus != "outdated" {
+			t.Fatalf("unexpected update check response: %+v", resp)
+		}
+
+		// CLI error propagates cleanly.
+		s, _ = newStubUI(func(args []string) coreResult {
+			return coreResult{Code: 1, Stderr: "network unreachable"}
+		})
+		w = httptest.NewRecorder()
+		s.ServeHTTP(w, uiRequest("POST", "/api/update/check", "{}", nil))
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if resp.OK || !strings.Contains(resp.Error, "network unreachable") {
+			t.Fatalf("expected error propagation, got: %+v", resp)
+		}
+
+		// Malformed JSON fails fast.
+		s, _ = newStubUI(func(args []string) coreResult {
+			return coreResult{Stdout: "not-json"}
+		})
+		w = httptest.NewRecorder()
+		s.ServeHTTP(w, uiRequest("POST", "/api/update/check", "{}", nil))
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if resp.OK || !strings.Contains(resp.Error, "unexpected update check response") {
+			t.Fatalf("expected parse error, got: %+v", resp)
+		}
+	})
+
+	t.Run("update apply success and error", func(t *testing.T) {
+		s, core := newStubUI(func(args []string) coreResult {
+			if args[0] == "update" {
+				return coreResult{Stdout: `{"updated":true,"previous":"v0.2.8","current":"v0.3.0","install_origin":"standalone","executable_path":"/usr/local/bin/next-prompt","refresh_output":"refreshed runtime","restart_note":"Reload Paseo plugin or restart T3 / Herdr if active."}`}
+			}
+			return coreResult{Stdout: `{"version":"0.3.0","providers":[]}`}
+		})
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, uiRequest("POST", "/api/update/apply", "{}", nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("status %d: %s", w.Code, w.Body)
+		}
+		if len(core.calls) != 2 || !slices.Equal(core.calls[0].args, []string{"update", "--apply", "--json"}) || !slices.Equal(core.calls[1].args, []string{"status", "--json"}) {
+			t.Fatalf("unexpected calls: %+v", core.calls)
+		}
+		var resp struct {
+			OK       bool              `json:"ok"`
+			Error    string            `json:"error"`
+			Result   updateApplyResult `json:"result"`
+			Settings struct {
+				State  string `json:"state"`
+				Status struct {
+					Version string `json:"version"`
+				} `json:"status"`
+			} `json:"settings"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if !resp.OK || !resp.Result.Updated || resp.Result.Previous != "v0.2.8" || resp.Result.Current != "v0.3.0" || resp.Settings.Status.Version != "0.3.0" {
+			t.Fatalf("unexpected apply response: %+v", resp)
+		}
+
+		// Failed apply returns error and refreshed settings.
+		s, _ = newStubUI(func(args []string) coreResult {
+			if args[0] == "update" {
+				return coreResult{Code: 1, Stderr: "self-update is only supported for standalone binaries"}
+			}
+			return coreResult{Stdout: `{"version":"0.2.8","providers":[]}`}
+		})
+		w = httptest.NewRecorder()
+		s.ServeHTTP(w, uiRequest("POST", "/api/update/apply", "{}", nil))
+		resp = struct {
+			OK       bool              `json:"ok"`
+			Error    string            `json:"error"`
+			Result   updateApplyResult `json:"result"`
+			Settings struct {
+				State  string `json:"state"`
+				Status struct {
+					Version string `json:"version"`
+				} `json:"status"`
+			} `json:"settings"`
+		}{}
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if resp.OK || !strings.Contains(resp.Error, "standalone binaries") || resp.Settings.State != "ready" {
+			t.Fatalf("unexpected failed apply response: %+v", resp)
+		}
+	})
+
+	t.Run("refresh success and error", func(t *testing.T) {
+		s, core := newStubUI(func(args []string) coreResult {
+			if args[0] == "install" {
+				return coreResult{Stdout: "Refreshed runtime assets."}
+			}
+			return coreResult{Stdout: `{"version":"0.2.8","providers":[]}`}
+		})
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, uiRequest("POST", "/api/refresh", "{}", nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("status %d: %s", w.Code, w.Body)
+		}
+		if len(core.calls) != 2 || !slices.Equal(core.calls[0].args, []string{"install", "--refresh"}) || !slices.Equal(core.calls[1].args, []string{"status", "--json"}) {
+			t.Fatalf("unexpected calls: %+v", core.calls)
+		}
+		var resp struct {
+			OK       bool       `json:"ok"`
+			Output   string     `json:"output"`
+			Error    string     `json:"error"`
+			Settings uiSettings `json:"settings"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if !resp.OK || resp.Output != "Refreshed runtime assets." || resp.Settings.State != "ready" {
+			t.Fatalf("unexpected refresh response: %+v", resp)
+		}
+
+		// CLI error propagates.
+		s, _ = newStubUI(func(args []string) coreResult {
+			if args[0] == "install" {
+				return coreResult{Code: 1, Stderr: "permission denied"}
+			}
+			return coreResult{Stdout: `{"version":"0.2.8","providers":[]}`}
+		})
+		w = httptest.NewRecorder()
+		s.ServeHTTP(w, uiRequest("POST", "/api/refresh", "{}", nil))
+		resp = struct {
+			OK       bool       `json:"ok"`
+			Output   string     `json:"output"`
+			Error    string     `json:"error"`
+			Settings uiSettings `json:"settings"`
+		}{}
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if resp.OK || !strings.Contains(resp.Error, "permission denied") || resp.Settings.State != "ready" {
+			t.Fatalf("unexpected failed refresh response: %+v", resp)
+		}
+	})
+
+	t.Run("mutating update apply and refresh are serialized", func(t *testing.T) {
+		var mu sync.Mutex
+		inFlight := 0
+		maxInFlight := 0
+		entered := make(chan struct{}, 2)
+		release := make(chan struct{})
+
+		s, _ := newStubUI(func(args []string) coreResult {
+			if args[0] == "update" || args[0] == "install" {
+				mu.Lock()
+				inFlight++
+				if inFlight > maxInFlight {
+					maxInFlight = inFlight
+				}
+				mu.Unlock()
+				entered <- struct{}{}
+				<-release
+				mu.Lock()
+				inFlight--
+				mu.Unlock()
+				if args[0] == "update" {
+					return coreResult{Stdout: `{"updated":true,"previous":"v0.2.8","current":"v0.3.0","install_origin":"standalone"}`}
+				}
+				return coreResult{Stdout: "refreshed"}
+			}
+			return coreResult{Stdout: `{"version":"0.3.0","providers":[]}`}
+		})
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, uiRequest("POST", "/api/update/apply", "{}", nil))
+		}()
+		<-entered
+		go func() {
+			defer wg.Done()
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, uiRequest("POST", "/api/refresh", "{}", nil))
+		}()
+		// Give the second goroutine a moment to hit writeMu before releasing the first.
+		time.Sleep(25 * time.Millisecond)
+		close(release)
+		wg.Wait()
+		if maxInFlight != 1 {
+			t.Fatalf("expected mutating commands to be serialized (maxInFlight=1), got %d", maxInFlight)
+		}
+	})
+}

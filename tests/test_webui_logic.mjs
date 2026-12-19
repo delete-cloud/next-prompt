@@ -15,13 +15,18 @@ const logic = await import(pathToFileURL(join(webui, "logic.js")).href);
 const {
   PROVIDER_PRESETS,
   buildSaveRequest,
+  describeIntegrationDrift,
   describeKeyHint,
   describeKeySource,
+  describeUpdateApplyResult,
+  describeUpdateCheck,
   hasOriginChange,
+  hasRefreshableDrift,
   initialFormForProvider,
   readSessionToken,
   reconcileClearApiKey,
   reconcileClearApiKeyOnRefresh,
+  reconcileUpdateCheckWithStatus,
   selectableModelChoices,
 } = logic;
 
@@ -200,6 +205,147 @@ test("app.js and logic.js parse as ES modules", () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("refreshable drift detection only triggers on refreshable statuses", () => {
+  assert.equal(hasRefreshableDrift({ runtime_status: "outdated" }), true);
+  assert.equal(hasRefreshableDrift({ runtime_status: "exe_mismatch" }), true);
+  assert.equal(hasRefreshableDrift({ runtime_status: "incomplete" }), true);
+  assert.equal(hasRefreshableDrift({ herdr_status: "outdated" }), true);
+  assert.equal(hasRefreshableDrift({ herdr_status: "incomplete" }), true);
+  assert.equal(hasRefreshableDrift({ runtime_status: "modified", herdr_status: "unmanaged" }), false);
+  assert.equal(hasRefreshableDrift({ runtime_status: "", herdr_status: "" }), false);
+  assert.equal(hasRefreshableDrift(null), false);
+
+  assert.equal(
+    describeIntegrationDrift({ runtime_status: "outdated", herdr_status: "incomplete" }),
+    "Integrations need refresh (runtime: outdated, herdr: incomplete).",
+  );
+  assert.equal(describeIntegrationDrift({ runtime_status: "modified" }), "");
+});
+
+test("update check view model handles all release statuses and install origins", () => {
+  const upToDate = describeUpdateCheck({
+    current: "v0.2.8",
+    latest: "v0.2.8",
+    status: "up_to_date",
+    install_origin: "standalone",
+    can_self_update: false,
+    upgrade_command: "",
+  });
+  assert.equal(upToDate.message, "Up to date (v0.2.8)");
+  assert.equal(upToDate.canSelfUpdate, false);
+  assert.equal(upToDate.showCopyCommand, false);
+  assert.equal(upToDate.showCommandText, false);
+  assert.equal(upToDate.tone, "ok");
+
+  const standalone = describeUpdateCheck({
+    current: "v0.2.8",
+    latest: "v0.3.0",
+    status: "update_available",
+    install_origin: "standalone",
+    can_self_update: true,
+    upgrade_command: "download v0.3.0 ...",
+  });
+  assert.equal(standalone.message, "Update available: v0.2.8 -> v0.3.0");
+  assert.equal(standalone.canSelfUpdate, true);
+  assert.equal(standalone.showCopyCommand, true);
+  assert.equal(standalone.showCommandText, false);
+  assert.equal(standalone.upgradeCommand, "next-prompt update --apply");
+
+  const homebrew = describeUpdateCheck({
+    current: "v0.2.8",
+    latest: "v0.3.0",
+    status: "update_available",
+    install_origin: "homebrew",
+    can_self_update: false,
+    upgrade_command: "brew upgrade --cask delete-cloud/tap/next-prompt && next-prompt install --refresh",
+  });
+  assert.equal(homebrew.message, "Update available: v0.2.8 -> v0.3.0");
+  assert.equal(homebrew.canSelfUpdate, false);
+  assert.equal(homebrew.showCopyCommand, true);
+  assert.equal(homebrew.showCommandText, true);
+  assert.equal(homebrew.upgradeCommand, "brew upgrade --cask delete-cloud/tap/next-prompt && next-prompt install --refresh");
+
+  const dev = describeUpdateCheck({
+    current: "dev+abc123",
+    current_raw: "dev+abc123",
+    latest: "v0.3.0",
+    status: "dev_build",
+    install_origin: "standalone",
+    can_self_update: false,
+  });
+  assert.equal(dev.message, "Development build (dev+abc123); latest release is v0.3.0");
+  assert.equal(dev.canSelfUpdate, false);
+  assert.equal(dev.showCopyCommand, false);
+
+  const ahead = describeUpdateCheck({
+    current: "v0.4.0",
+    latest: "v0.3.0",
+    status: "ahead",
+    install_origin: "standalone",
+    can_self_update: false,
+  });
+  assert.equal(ahead.message, "Ahead of latest release (v0.4.0 > v0.3.0)");
+  assert.equal(ahead.canSelfUpdate, false);
+  assert.equal(ahead.showCopyCommand, false);
+
+  assert.throws(() => describeUpdateCheck({}), /missing status/);
+});
+
+test("update apply result formats updated and already-current states", () => {
+  assert.equal(
+    describeUpdateApplyResult({
+      updated: true,
+      previous: "v0.2.8",
+      current: "v0.3.0",
+      restart_note: "Reload Paseo plugin or restart T3 / Herdr if active.",
+    }),
+    "Updated v0.2.8 -> v0.3.0. Reload Paseo plugin or restart T3 / Herdr if active.",
+  );
+  assert.equal(
+    describeUpdateApplyResult({ updated: false, previous: "v0.3.0", current: "v0.3.0" }),
+    "Already up to date (v0.3.0).",
+  );
+  assert.throws(() => describeUpdateApplyResult(null), /missing result/);
+});
+
+test("reconcileUpdateCheckWithStatus clears stale update offer after binary replacement", () => {
+  const stale = {
+    current: "v0.2.8",
+    latest: "v0.2.9",
+    status: "update_available",
+    install_origin: "standalone",
+    can_self_update: true,
+    upgrade_command: "Download from GitHub",
+    runtime_status: "outdated",
+    herdr_status: "",
+  };
+  const updated = reconcileUpdateCheckWithStatus(stale, {
+    version: "0.2.9",
+    runtime_status: "outdated",
+    herdr_status: "",
+  });
+  assert.equal(updated.status, "up_to_date");
+  assert.equal(updated.can_self_update, false);
+  assert.equal(updated.current, "v0.2.9");
+  assert.equal(updated.runtime_status, "outdated");
+
+  const stillOlder = reconcileUpdateCheckWithStatus(stale, {
+    version: "0.2.8",
+    runtime_status: "",
+    herdr_status: "",
+  });
+  assert.equal(stillOlder.status, "update_available");
+  assert.equal(stillOlder.can_self_update, true);
+  assert.equal(stillOlder.runtime_status, "");
+});
+
+test("app.js does not auto-check updates on page load", () => {
+  const app = readFileSync(join(webui, "app.js"), "utf8");
+  const mainBody = app.match(/async function main\(\)\s*\{[\s\S]*?\n\}/)?.[0] ?? "";
+  assert.ok(mainBody.length > 0, "could not locate main() in app.js");
+  assert.doesNotMatch(mainBody, /checkUpdates|update\/check/);
 });
 
 console.log(`ok [webui] ${passed} tests`);

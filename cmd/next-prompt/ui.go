@@ -55,6 +55,9 @@ const (
 	uiIdleAfterConnect  = 3 * time.Minute
 	// After the page reports it was closed, wait long enough for a reload or another tab to check in.
 	uiByeGrace = 30 * time.Second
+	// Keep outer subprocess and HTTP write timeouts comfortably above updateApplyTotalBudget (75s).
+	uiUpdateApplyTimeout = 110 * time.Second
+	uiHTTPWriteTimeout   = 135 * time.Second
 )
 
 var (
@@ -301,6 +304,21 @@ func (s *uiServer) serveAPI(w http.ResponseWriter, r *http.Request) {
 		if decode(&in) {
 			writeUIJSON(w, http.StatusOK, s.models(in.Provider))
 		}
+	case "/api/update/check":
+		var in struct{}
+		if decode(&in) {
+			writeUIJSON(w, http.StatusOK, s.updateCheck())
+		}
+	case "/api/update/apply":
+		var in struct{}
+		if decode(&in) {
+			writeUIJSON(w, http.StatusOK, s.updateApply())
+		}
+	case "/api/refresh":
+		var in struct{}
+		if decode(&in) {
+			writeUIJSON(w, http.StatusOK, s.refreshIntegrations())
+		}
 	default:
 		writeUIJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "unknown endpoint"})
 	}
@@ -532,6 +550,38 @@ func (s *uiServer) models(provider string) map[string]any {
 	return map[string]any{"ok": true, "error": "", "models": parsed.Models}
 }
 
+func (s *uiServer) updateCheck() map[string]any {
+	res := s.run([]string{"update", "--check", "--json"}, "", 15*time.Second)
+	if res.failed() {
+		return map[string]any{"ok": false, "error": res.failure("Timed out checking for updates.")}
+	}
+	var parsed updateCheckResult
+	if err := json.Unmarshal([]byte(res.Stdout), &parsed); err != nil || parsed.Status == "" {
+		return map[string]any{"ok": false, "error": "unexpected update check response format"}
+	}
+	return map[string]any{"ok": true, "update": json.RawMessage(strings.TrimSpace(res.Stdout))}
+}
+
+func (s *uiServer) updateApply() map[string]any {
+	res, settings := s.mutate([]string{"update", "--apply", "--json"}, "", uiUpdateApplyTimeout)
+	if res.failed() {
+		return map[string]any{"ok": false, "error": res.failure("Timed out applying update."), "settings": settings}
+	}
+	var parsed updateApplyResult
+	if err := json.Unmarshal([]byte(res.Stdout), &parsed); err != nil || (parsed.Current == "" && parsed.Previous == "") {
+		return map[string]any{"ok": false, "error": "unexpected update apply response format", "settings": settings}
+	}
+	return map[string]any{"ok": true, "result": json.RawMessage(strings.TrimSpace(res.Stdout)), "settings": settings}
+}
+
+func (s *uiServer) refreshIntegrations() map[string]any {
+	res, settings := s.mutate([]string{"install", "--refresh"}, "", 30*time.Second)
+	if res.failed() {
+		return map[string]any{"ok": false, "error": res.failure("Timed out refreshing integrations."), "settings": settings}
+	}
+	return map[string]any{"ok": true, "output": firstNonEmpty(res.Stdout, res.Stderr, "Integrations refreshed."), "settings": settings}
+}
+
 // exitReason reports why the server should stop, or "" to keep serving.
 func (s *uiServer) exitReason(now time.Time) string {
 	last := time.Unix(0, s.lastSeen.Load())
@@ -601,7 +651,7 @@ func runUI(port int, noOpen bool, out io.Writer) error {
 		Handler:           s,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      90 * time.Second,
+		WriteTimeout:      uiHTTPWriteTimeout,
 		IdleTimeout:       60 * time.Second,
 	}
 	// The token rides in the fragment, so browsers never send it in requests, logs or Referer headers.
