@@ -2,6 +2,18 @@
 
 All notable changes to `next-prompt` are documented in this file.
 
+## [v0.2.9] - 2026-12-20
+
+### New Features
+- **Verified standalone self-update (`next-prompt update --apply [--json]`) (#25)**:
+  - Added `next-prompt update --check --json` (read-only) and `next-prompt update --apply [--json]` for `standalone` binaries. `--apply` downloads `checksums.txt` and the platform release archive from trusted GitHub Release hosts, verifies SHA-256 download integrity, extracts the exact binary with bounded decompression and duplicate/symlink rejection, acquires a fail-closed cross-process `update.lock`, verifies executable identity before and after staging, replaces the executable (atomic rename on macOS/Linux; `.np-old-<16hex>` backup-and-swap on Windows with tracked disposable-backup cleanup), and runs `next-prompt install --refresh` with the new binary. Homebrew and `go install` installations remain command-guided.
+- **Manual update & integration refresh controls in Web UI (`next-prompt ui`) and Paseo Settings (#25)**:
+  - Added explicit **Check for updates**, conditional **Refresh integrations** (shown on refreshable runtime/Herdr drift), conditional **Update now** (standalone only), and **Copy command** controls in both the embedded browser UI (`/api/update/check`, `/api/update/apply`, `/api/refresh`) and the Paseo plugin (`next-prompt.settings.check_update`, `apply_update`, `refresh_integrations`). Zero automatic network calls on page load.
+
+### Bug Fixes
+- **Accurate `install --refresh` status reporting (#23)**: Report unchanged targets as `up to date` instead of `refreshed`.
+- **Web UI active provider badge alignment (#25)**: Prevent the `active` pill badge in the Providers sidebar from stretching vertically when a provider name wraps to two lines (`cmd/next-prompt/webui/app.css`).
+
 ## [v0.2.8] - 2026-12-18
 
 ### Bug Fixes
