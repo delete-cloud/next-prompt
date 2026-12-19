@@ -279,6 +279,17 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
     [toast],
   );
 
+  const reconcileUpdateWithStatus = useCallback((nextStatus: CoreStatus | null) => {
+    if (!nextStatus) return;
+    setUpdateInfo((prev) => {
+      const reconciled = reconcileUpdateInfoWithStatus(prev, nextStatus);
+      if (prev && reconciled && reconciled.status !== prev.status) {
+        setUpdateMessage(null);
+      }
+      return reconciled;
+    });
+  }, []);
+
   // If an unrelated refresh (toggle / Claude policy) observes a different endpoint origin for the
   // active provider while the user has an unsaved API key draft, invalidate the draft key immediately.
   const applyRefreshedSnapshot = useCallback(
@@ -288,7 +299,7 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
       );
       setSnapshot(next);
       if (next.cliState !== "ready" || !next.status) return;
-      setUpdateInfo((prev) => reconcileUpdateInfoWithStatus(prev, next.status));
+      reconcileUpdateWithStatus(next.status);
       const nextInfo = next.status.providers.find((p) => p.id === provider);
       const nextEndpoint =
         provider === "custom"
@@ -320,7 +331,7 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
         ),
       );
     },
-    [apiKey, baseUrl, pinnedBaseUrl, provider, snapshot, toast],
+    [apiKey, baseUrl, pinnedBaseUrl, provider, reconcileUpdateWithStatus, snapshot, toast],
   );
 
   const handleToggle = useCallback(
@@ -424,6 +435,7 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
           setClearApiKey(false);
           apiKeyInputRef.current?.replaceText("");
           if (res.settings.cliState === "ready" && res.settings.status) {
+            reconcileUpdateWithStatus(res.settings.status);
             syncFormForProvider(provider, res.settings.status);
           }
           toast.show(res.message, { variant: "success" });
@@ -453,6 +465,7 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
       pinnedBaseUrl,
       protocol,
       provider,
+      reconcileUpdateWithStatus,
       runSave,
       showCustomModelInput,
       status,

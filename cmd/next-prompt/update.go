@@ -38,6 +38,8 @@ const (
 	maxChecksumsBytes         = 128 << 10
 	maxReleaseArchiveBytes    = 64 << 20
 	maxExtractedBinaryBytes   = 64 << 20
+	// Cap total uncompressed bytes read across an entire tar.gz scan (including skipped members).
+	maxTarDecompressedBytes = 128 << 20
 	// Shared overall deadline for update --apply so GUI callers (110s timeout) never kill it mid-swap.
 	updateApplyTotalBudget = 75 * time.Second
 )
@@ -460,9 +462,13 @@ func downloadReleaseAsset(ctx context.Context, rawURL string, maxBytes int64) ([
 func parseChecksumForFile(checksumsText, assetName string) (string, error) {
 	var found string
 	for _, line := range strings.Split(checksumsText, "\n") {
-		fields := strings.Fields(strings.TrimSpace(line))
-		if len(fields) != 2 {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
+		}
+		fields := strings.Fields(trimmed)
+		if len(fields) != 2 {
+			return "", fmt.Errorf("malformed line in checksums.txt: %q", trimmed)
 		}
 		sum := strings.ToLower(fields[0])
 		name := strings.TrimPrefix(fields[1], "*")
@@ -486,17 +492,24 @@ func parseChecksumForFile(checksumsText, assetName string) (string, error) {
 	return found, nil
 }
 
-func extractBinaryFromTarGz(archive []byte, binaryName string) ([]byte, error) {
+func extractBinaryFromTarGz(ctx context.Context, archive []byte, binaryName string) ([]byte, error) {
 	gz, err := gzip.NewReader(bytes.NewReader(archive))
 	if err != nil {
 		return nil, fmt.Errorf("invalid gzip archive: %w", err)
 	}
 	defer gz.Close()
-	tr := tar.NewReader(gz)
+	limited := &io.LimitedReader{R: gz, N: maxTarDecompressedBytes + 1}
+	tr := tar.NewReader(limited)
 	var matched []byte
 	found := false
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("update cancelled while extracting archive: %w", err)
+		}
 		hdr, err := tr.Next()
+		if limited.N <= 0 {
+			return nil, fmt.Errorf("release archive exceeds %d byte decompressed limit", maxTarDecompressedBytes)
+		}
 		if errors.Is(err, io.EOF) {
 			break
 		}
@@ -513,6 +526,9 @@ func extractBinaryFromTarGz(archive []byte, binaryName string) ([]byte, error) {
 			return nil, fmt.Errorf("release archive contains duplicate %s entries", binaryName)
 		}
 		data, err := io.ReadAll(io.LimitReader(tr, maxExtractedBinaryBytes+1))
+		if limited.N <= 0 {
+			return nil, fmt.Errorf("release archive exceeds %d byte decompressed limit", maxTarDecompressedBytes)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("extracting %s failed: %w", binaryName, err)
 		}
@@ -531,7 +547,7 @@ func extractBinaryFromTarGz(archive []byte, binaryName string) ([]byte, error) {
 	return matched, nil
 }
 
-func extractBinaryFromZip(archive []byte, binaryName string) ([]byte, error) {
+func extractBinaryFromZip(ctx context.Context, archive []byte, binaryName string) ([]byte, error) {
 	zr, err := zip.NewReader(bytes.NewReader(archive), int64(len(archive)))
 	if err != nil {
 		return nil, fmt.Errorf("invalid zip archive: %w", err)
@@ -539,6 +555,9 @@ func extractBinaryFromZip(archive []byte, binaryName string) ([]byte, error) {
 	var matched []byte
 	found := false
 	for _, f := range zr.File {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("update cancelled while extracting archive: %w", err)
+		}
 		name := strings.ReplaceAll(f.Name, "\\", "/")
 		if name != binaryName && name != "./"+binaryName {
 			continue
@@ -625,32 +644,76 @@ func uniqueWindowsBackupPath(realPath string) (string, error) {
 var (
 	updateReplaceFileFn = platform.ReplaceFile
 	updateRenameFn      = os.Rename
+	updateNewAppFn      = store.NewApp
+	updateAfterStageFn  func()
 )
 
-func replaceExecutableBinary(snap executableSnapshot, binaryBytes []byte, goos string) (string, error) {
-	// Re-verify executable identity right before replacement so a concurrent updater cannot be clobbered.
+func cleanupStaleWindowsBackups(realPath string) {
+	dir := filepath.Dir(realPath)
+	prefix := filepath.Base(realPath) + ".np-old-"
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		suffix := strings.TrimPrefix(name, prefix)
+		if len(suffix) != 16 {
+			continue
+		}
+		if _, err := hex.DecodeString(suffix); err != nil {
+			continue
+		}
+		_ = os.Remove(filepath.Join(dir, name))
+	}
+}
+
+func verifyExecutableUnchanged(snap executableSnapshot) error {
 	curInfo, err := os.Lstat(snap.realPath)
 	if err != nil {
-		return "", fmt.Errorf("cannot re-check executable %s: %w", snap.realPath, err)
+		return fmt.Errorf("cannot re-check executable %s: %w", snap.realPath, err)
 	}
 	if !curInfo.Mode().IsRegular() || !os.SameFile(snap.info, curInfo) {
-		return "", fmt.Errorf("executable %s changed concurrently during update; rerun update", snap.realPath)
+		return fmt.Errorf("executable %s changed concurrently during update; rerun update", snap.realPath)
 	}
 	curBytes, err := platform.ReadFileShareDelete(snap.realPath)
 	if err != nil {
-		return "", fmt.Errorf("cannot re-read executable %s: %w", snap.realPath, err)
+		return fmt.Errorf("cannot re-read executable %s: %w", snap.realPath, err)
 	}
 	if store.SHA256Hex(curBytes) != snap.sha256 {
-		return "", fmt.Errorf("executable %s was modified concurrently during update; rerun update", snap.realPath)
+		return fmt.Errorf("executable %s was modified concurrently during update; rerun update", snap.realPath)
+	}
+	return nil
+}
+
+func replaceExecutableBinary(ctx context.Context, snap executableSnapshot, binaryBytes []byte, goos string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("update timed out before staging binary: %w", err)
 	}
 
+	// Stage the replacement first so the final identity verification runs immediately before the swap.
 	staged, err := platform.StagedFile(snap.realPath, binaryBytes, snap.mode)
 	if err != nil {
 		return "", fmt.Errorf("cannot stage updated binary in %s: %w", filepath.Dir(snap.realPath), err)
 	}
 	defer os.Remove(staged)
 
+	if updateAfterStageFn != nil {
+		updateAfterStageFn()
+	}
+
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("update timed out before replacing executable: %w", err)
+	}
+	if err := verifyExecutableUnchanged(snap); err != nil {
+		return "", err
+	}
+
 	if goos == "windows" {
+		cleanupStaleWindowsBackups(snap.realPath)
 		backupPath, err := uniqueWindowsBackupPath(snap.realPath)
 		if err != nil {
 			return "", fmt.Errorf("cannot create backup path: %w", err)
@@ -677,13 +740,23 @@ func runUpdateApply(out io.Writer, jsonOut bool) error {
 	overallCtx, overallCancel := context.WithTimeout(context.Background(), updateApplyTotalBudget)
 	defer overallCancel()
 
-	// Cross-process lock prevents two concurrent CLI/Web UI/Paseo updaters from racing.
-	if a, appErr := store.NewApp(); appErr == nil {
-		lock, lerr := a.AcquireLock("update.lock")
-		if lerr != nil {
-			return fmt.Errorf("could not acquire update lock: %w", lerr)
-		}
-		defer lock.Close()
+	// Fail-closed cross-process lock prevents concurrent CLI/Web UI/Paseo updaters from racing.
+	app, appErr := updateNewAppFn()
+	if appErr != nil {
+		return fmt.Errorf("cannot initialize app state for update lock: %w", appErr)
+	}
+	lock, lerr := app.AcquireLock("update.lock")
+	if lerr != nil {
+		return fmt.Errorf("could not acquire update lock: %w", lerr)
+	}
+	defer lock.Close()
+
+	// Snapshot the executable identity BEFORE any network activity so external updates during
+	// the release check or download are detected before committing a replacement.
+	var preSnap executableSnapshot
+	var preSnapErr error
+	if initialExe, exeErr := updateExecutablePath(); exeErr == nil && initialExe != "" {
+		preSnap, preSnapErr = snapshotExecutable(initialExe)
 	}
 
 	checkCtx, checkCancel := context.WithTimeout(overallCtx, 10*time.Second)
@@ -717,9 +790,15 @@ func runUpdateApply(out io.Writer, jsonOut bool) error {
 		return fmt.Errorf("self-update is only supported for standalone binaries (detected %s); run: %s", status.InstallOrigin, status.UpgradeCommand)
 	}
 
-	snap, err := snapshotExecutable(exePath)
-	if err != nil {
-		return err
+	if preSnapErr != nil {
+		return preSnapErr
+	}
+	snap := preSnap
+	if snap.realPath == "" {
+		snap, err = snapshotExecutable(exePath)
+		if err != nil {
+			return err
+		}
 	}
 
 	assetName, binaryName, err := releaseAssetName(status.Latest, updateGOOS, updateGOARCH)
@@ -751,15 +830,15 @@ func runUpdateApply(out io.Writer, jsonOut bool) error {
 
 	var binaryBytes []byte
 	if strings.HasSuffix(assetName, ".zip") {
-		binaryBytes, err = extractBinaryFromZip(archiveBytes, binaryName)
+		binaryBytes, err = extractBinaryFromZip(overallCtx, archiveBytes, binaryName)
 	} else {
-		binaryBytes, err = extractBinaryFromTarGz(archiveBytes, binaryName)
+		binaryBytes, err = extractBinaryFromTarGz(overallCtx, archiveBytes, binaryName)
 	}
 	if err != nil {
 		return err
 	}
 
-	realPath, err := replaceExecutableBinary(snap, binaryBytes, updateGOOS)
+	realPath, err := replaceExecutableBinary(overallCtx, snap, binaryBytes, updateGOOS)
 	if err != nil {
 		return err
 	}

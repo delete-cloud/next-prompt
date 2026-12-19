@@ -558,7 +558,7 @@ func TestUpdateCheckJSONAndSelfUpdateApply(t *testing.T) {
 	}
 
 	// 7. Windows zip extraction & PE validation
-	gotWin, err := extractBinaryFromZip(winZip, "next-prompt.exe")
+	gotWin, err := extractBinaryFromZip(context.Background(), winZip, "next-prompt.exe")
 	if err != nil || !bytes.Equal(gotWin, winPEBytes) {
 		t.Fatalf("extractBinaryFromZip = (%q, %v), want %q", string(gotWin), err, string(winPEBytes))
 	}
@@ -592,8 +592,9 @@ func TestUpdateSecurityAndEdgeCases(t *testing.T) {
 	}
 
 	// 3. Tar/Zip reject normalized aliases (sub/../next-prompt), duplicates, and non-regular zip entries
+	ctx := context.Background()
 	aliasTar := makeTestTarGz(t, "sub/../next-prompt", []byte("evil"))
-	if _, err := extractBinaryFromTarGz(aliasTar, "next-prompt"); err == nil {
+	if _, err := extractBinaryFromTarGz(ctx, aliasTar, "next-prompt"); err == nil {
 		t.Fatal("expected tar extractor to reject sub/../next-prompt")
 	}
 
@@ -612,13 +613,13 @@ func TestUpdateSecurityAndEdgeCases(t *testing.T) {
 	}
 	_ = tw.Close()
 	_ = gz.Close()
-	if _, err := extractBinaryFromTarGz(dupTarBuf.Bytes(), "next-prompt"); err == nil || !strings.Contains(err.Error(), "duplicate") {
+	if _, err := extractBinaryFromTarGz(ctx, dupTarBuf.Bytes(), "next-prompt"); err == nil || !strings.Contains(err.Error(), "duplicate") {
 		t.Fatalf("expected duplicate tar entry error, got %v", err)
 	}
 
 	// Alias & symlink & duplicate entries in zip
 	aliasZip := makeTestZip(t, "sub/../next-prompt.exe", []byte("MZevil"))
-	if _, err := extractBinaryFromZip(aliasZip, "next-prompt.exe"); err == nil {
+	if _, err := extractBinaryFromZip(ctx, aliasZip, "next-prompt.exe"); err == nil {
 		t.Fatal("expected zip extractor to reject sub/../next-prompt.exe")
 	}
 
@@ -632,7 +633,7 @@ func TestUpdateSecurityAndEdgeCases(t *testing.T) {
 	}
 	_, _ = w.Write([]byte("/etc/passwd"))
 	_ = zw.Close()
-	if _, err := extractBinaryFromZip(symZipBuf.Bytes(), "next-prompt.exe"); err == nil {
+	if _, err := extractBinaryFromZip(ctx, symZipBuf.Bytes(), "next-prompt.exe"); err == nil {
 		t.Fatal("expected zip extractor to reject symlink entry")
 	}
 
@@ -646,30 +647,42 @@ func TestUpdateSecurityAndEdgeCases(t *testing.T) {
 		_, _ = w2.Write([]byte("MZdata"))
 	}
 	_ = zw2.Close()
-	if _, err := extractBinaryFromZip(dupZipBuf.Bytes(), "next-prompt.exe"); err == nil || !strings.Contains(err.Error(), "duplicate") {
+	if _, err := extractBinaryFromZip(ctx, dupZipBuf.Bytes(), "next-prompt.exe"); err == nil || !strings.Contains(err.Error(), "duplicate") {
 		t.Fatalf("expected duplicate zip entry error, got %v", err)
 	}
 
-	// 4. Windows backup swap preserves user's pre-existing <exe>.old and reports rollback errors
+	// Malformed checksums.txt row is rejected rather than silently skipped
+	if _, err := parseChecksumForFile("not-a-valid-checksum-line\n"+strings.Repeat("a", 64)+"  asset.tar.gz\n", "asset.tar.gz"); err == nil || !strings.Contains(err.Error(), "malformed") {
+		t.Fatalf("expected malformed checksums.txt error, got %v", err)
+	}
+
+	// 4. Windows backup swap preserves user's pre-existing <exe>.old, cleans stale .np-old-* siblings, and reports rollback errors
 	t.Run("windows_swap_preserves_old_and_reports_rollback", func(t *testing.T) {
 		dir := t.TempDir()
 		target := filepath.Join(dir, "next-prompt.exe")
 		userOld := target + ".old"
+		staleBackup := target + ".np-old-0123456789abcdef"
 		if err := os.WriteFile(target, []byte("MZ-old-bin"), 0755); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(userOld, []byte("user-backup"), 0644); err != nil {
 			t.Fatal(err)
 		}
+		if err := os.WriteFile(staleBackup, []byte("stale-backup"), 0644); err != nil {
+			t.Fatal(err)
+		}
 		snap, err := snapshotExecutable(target)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := replaceExecutableBinary(snap, []byte("MZ-new-bin"), "windows"); err != nil {
+		if _, err := replaceExecutableBinary(ctx, snap, []byte("MZ-new-bin"), "windows"); err != nil {
 			t.Fatalf("windows swap failed: %v", err)
 		}
 		if got, _ := os.ReadFile(userOld); string(got) != "user-backup" {
 			t.Fatalf("pre-existing .old was modified or deleted: %q", string(got))
+		}
+		if _, err := os.Stat(staleBackup); !os.IsNotExist(err) {
+			t.Fatalf("expected stale .np-old-* sibling to be cleaned up, stat err=%v", err)
 		}
 		if got, _ := os.ReadFile(target); string(got) != "MZ-new-bin" {
 			t.Fatalf("target not updated: %q", string(got))
@@ -695,14 +708,14 @@ func TestUpdateSecurityAndEdgeCases(t *testing.T) {
 		updateReplaceFileFn = func(oldPath, newPath string) error {
 			return errors.New("simulated swap-in error")
 		}
-		_, err = replaceExecutableBinary(snap2, []byte("MZ-v3"), "windows")
+		_, err = replaceExecutableBinary(ctx, snap2, []byte("MZ-v3"), "windows")
 		if err == nil || !strings.Contains(err.Error(), "rollback") || !strings.Contains(err.Error(), "ALSO failed") {
 			t.Fatalf("expected rollback failure report with backup path, got %v", err)
 		}
 	})
 
-	// 5. Concurrent modification of executable before replacement is rejected
-	t.Run("concurrent_modification_detected", func(t *testing.T) {
+	// 5. Concurrent modification after staging and expired deadline are both rejected
+	t.Run("concurrent_modification_after_stage_and_expired_ctx", func(t *testing.T) {
 		dir := t.TempDir()
 		target := filepath.Join(dir, "next-prompt")
 		if err := os.WriteFile(target, []byte("v1-bin"), 0755); err != nil {
@@ -712,15 +725,43 @@ func TestUpdateSecurityAndEdgeCases(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(target, []byte("v2-concurrent"), 0755); err != nil {
-			t.Fatal(err)
+
+		// Expired context prevents replacement
+		cancelledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := replaceExecutableBinary(cancelledCtx, snap, []byte("v3-bin"), "darwin"); err == nil || !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled error, got %v", err)
 		}
-		_, err = replaceExecutableBinary(snap, []byte("v3-bin"), "darwin")
+		if got, _ := os.ReadFile(target); string(got) != "v1-bin" {
+			t.Fatalf("target modified despite cancelled context: %q", string(got))
+		}
+
+		// Modification AFTER staging (right before final verification) is detected
+		prevAfterStage := updateAfterStageFn
+		t.Cleanup(func() { updateAfterStageFn = prevAfterStage })
+		updateAfterStageFn = func() {
+			_ = os.WriteFile(target, []byte("v2-after-stage"), 0755)
+		}
+		_, err = replaceExecutableBinary(ctx, snap, []byte("v3-bin"), "darwin")
 		if err == nil || !strings.Contains(err.Error(), "modified concurrently during update") {
-			t.Fatalf("expected concurrent modification error, got %v", err)
+			t.Fatalf("expected concurrent modification error after staging, got %v", err)
 		}
-		if got, _ := os.ReadFile(target); string(got) != "v2-concurrent" {
+		if got, _ := os.ReadFile(target); string(got) != "v2-after-stage" {
 			t.Fatalf("concurrent binary was overwritten: %q", string(got))
+		}
+	})
+
+	// 6. Fail-closed lock: runUpdateApply aborts if store.NewApp fails
+	t.Run("fail_closed_lock", func(t *testing.T) {
+		prevNewApp := updateNewAppFn
+		t.Cleanup(func() { updateNewAppFn = prevNewApp })
+		updateNewAppFn = func() (store.App, error) {
+			return store.App{}, errors.New("app dir unavailable")
+		}
+		var out bytes.Buffer
+		err := runUpdateApply(&out, true)
+		if err == nil || !strings.Contains(err.Error(), "update lock") {
+			t.Fatalf("expected fail-closed update lock error, got %v", err)
 		}
 	})
 }

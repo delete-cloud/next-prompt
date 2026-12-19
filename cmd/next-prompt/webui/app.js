@@ -271,6 +271,19 @@ function selectProvider(provider) {
   renderProviders();
 }
 
+function reconcileUpdateState(status) {
+  if (!state.updateCheck || !status) return;
+  const prevStatus = state.updateCheck.status;
+  state.updateCheck = reconcileUpdateCheckWithStatus(state.updateCheck, status);
+  if (state.updateCheck?.status !== prevStatus) {
+    state.updateMessage = "";
+    state.updateTone = "info";
+  }
+  if (state.updateCheck?.status !== "update_available") {
+    state.forceShowUpgradeCmd = false;
+  }
+}
+
 // Apply a refreshed snapshot without discarding the user's draft, re-pinning the endpoint if it moved.
 function applySnapshot(settings) {
   if (settings.state !== "ready" || !settings.status) {
@@ -280,12 +293,7 @@ function applySnapshot(settings) {
   banner("");
   const prevHasSavedKey = Boolean(currentInfo()?.has_saved_key);
   state.status = settings.status;
-  if (state.updateCheck) {
-    state.updateCheck = reconcileUpdateCheckWithStatus(state.updateCheck, settings.status);
-    if (state.updateCheck?.status !== "update_available") {
-      state.forceShowUpgradeCmd = false;
-    }
-  }
+  reconcileUpdateState(settings.status);
   const nextInfo = currentInfo();
   const nextEndpoint =
     state.provider === "custom"
@@ -339,6 +347,7 @@ async function save(skipProbe) {
     const res = await api("save", built.payload);
     if (res.ok) {
       state.status = res.settings.status ?? state.status;
+      reconcileUpdateState(state.status);
       renderStatus();
       loadForm(state.provider);
       output(res.message, true);
