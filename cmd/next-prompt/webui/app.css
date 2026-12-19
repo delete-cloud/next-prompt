@@ -60,9 +60,9 @@ main { max-width: 1080px; margin: 0 auto; padding: 16px 24px 40px; }
 .providers button { width: 100%; text-align: left; background: none; color: var(--text); border: 1px solid transparent; padding: 8px 10px; border-radius: 8px; cursor: pointer; display: grid; gap: 2px; font: inherit; }
 .providers button:hover { background: var(--chip); }
 .providers button[aria-current="true"] { border-color: var(--accent); background: var(--chip); }
-.providers .name { display: flex; justify-content: space-between; gap: 8px; font-weight: 500; }
+.providers .name { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-weight: 500; }
 .providers .meta { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.badge { font-size: 11px; padding: 1px 6px; border-radius: 999px; background: var(--accent); color: var(--accent-text); font-weight: 500; }
+.badge { font-size: 11px; line-height: 1.4; padding: 2px 7px; border-radius: 999px; background: var(--accent); color: var(--accent-text); font-weight: 500; flex-shrink: 0; align-self: center; white-space: nowrap; }
 
 .field { display: grid; gap: 6px; margin-bottom: 16px; }
 .field > label { font-weight: 500; }
