@@ -661,14 +661,24 @@ func TestUpdateSecurityAndEdgeCases(t *testing.T) {
 		dir := t.TempDir()
 		target := filepath.Join(dir, "next-prompt.exe")
 		userOld := target + ".old"
-		staleBackup := target + ".np-old-0123456789abcdef"
+		staleBackup, err := uniqueWindowsBackupPath(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		unrelatedBackup, err := uniqueWindowsBackupPath(target)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(target, []byte("MZ-old-bin"), 0755); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(userOld, []byte("user-backup"), 0644); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(staleBackup, []byte("stale-backup"), 0644); err != nil {
+		if err := os.WriteFile(staleBackup, []byte("MZ-stale-backup"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(unrelatedBackup, []byte("not-a-pe-file"), 0644); err != nil {
 			t.Fatal(err)
 		}
 		snap, err := snapshotExecutable(target)
@@ -682,7 +692,10 @@ func TestUpdateSecurityAndEdgeCases(t *testing.T) {
 			t.Fatalf("pre-existing .old was modified or deleted: %q", string(got))
 		}
 		if _, err := os.Stat(staleBackup); !os.IsNotExist(err) {
-			t.Fatalf("expected stale .np-old-* sibling to be cleaned up, stat err=%v", err)
+			t.Fatalf("expected stale PE .np-old-* sibling (%s) to be cleaned up, stat err=%v", staleBackup, err)
+		}
+		if got, _ := os.ReadFile(unrelatedBackup); string(got) != "not-a-pe-file" {
+			t.Fatalf("non-PE sibling should not be deleted: %q", string(got))
 		}
 		if got, _ := os.ReadFile(target); string(got) != "MZ-new-bin" {
 			t.Fatalf("target not updated: %q", string(got))
@@ -736,9 +749,21 @@ func TestUpdateSecurityAndEdgeCases(t *testing.T) {
 			t.Fatalf("target modified despite cancelled context: %q", string(got))
 		}
 
-		// Modification AFTER staging (right before final verification) is detected
+		// Context expiring after staging (right before swap) prevents replacement
 		prevAfterStage := updateAfterStageFn
 		t.Cleanup(func() { updateAfterStageFn = prevAfterStage })
+		lateCtx, lateCancel := context.WithCancel(context.Background())
+		updateAfterStageFn = func() {
+			lateCancel()
+		}
+		if _, err := replaceExecutableBinary(lateCtx, snap, []byte("v3-bin"), "darwin"); err == nil || !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected late context.Canceled error, got %v", err)
+		}
+		if got, _ := os.ReadFile(target); string(got) != "v1-bin" {
+			t.Fatalf("target modified despite late cancellation: %q", string(got))
+		}
+
+		// Modification AFTER staging (right before final verification) is detected
 		updateAfterStageFn = func() {
 			_ = os.WriteFile(target, []byte("v2-after-stage"), 0755)
 		}

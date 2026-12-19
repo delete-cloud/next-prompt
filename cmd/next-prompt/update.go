@@ -632,12 +632,18 @@ func snapshotExecutable(exePath string) (executableSnapshot, error) {
 	}, nil
 }
 
+const (
+	windowsBackupPrefix       = ".np-old-"
+	windowsBackupSuffixBytes  = 8
+	windowsBackupSuffixHexLen = windowsBackupSuffixBytes * 2
+)
+
 func uniqueWindowsBackupPath(realPath string) (string, error) {
-	var rnd [6]byte
+	var rnd [windowsBackupSuffixBytes]byte
 	if _, err := rand.Read(rnd[:]); err != nil {
 		return "", err
 	}
-	return realPath + ".np-old-" + hex.EncodeToString(rnd[:]), nil
+	return realPath + windowsBackupPrefix + hex.EncodeToString(rnd[:]), nil
 }
 
 // Test hook over platform.ReplaceFile inside replaceExecutableBinary so rollback paths are testable.
@@ -648,26 +654,45 @@ var (
 	updateAfterStageFn  func()
 )
 
+func isWindowsPEFile(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var magic [2]byte
+	n, err := io.ReadFull(f, magic[:])
+	return err == nil && n == 2 && magic[0] == 'M' && magic[1] == 'Z'
+}
+
 func cleanupStaleWindowsBackups(realPath string) {
 	dir := filepath.Dir(realPath)
-	prefix := filepath.Base(realPath) + ".np-old-"
+	prefix := filepath.Base(realPath) + windowsBackupPrefix
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
 	}
 	for _, entry := range entries {
+		if !entry.Type().IsRegular() {
+			continue
+		}
 		name := entry.Name()
 		if !strings.HasPrefix(name, prefix) {
 			continue
 		}
 		suffix := strings.TrimPrefix(name, prefix)
-		if len(suffix) != 16 {
+		if len(suffix) != windowsBackupSuffixHexLen {
 			continue
 		}
 		if _, err := hex.DecodeString(suffix); err != nil {
 			continue
 		}
-		_ = os.Remove(filepath.Join(dir, name))
+		full := filepath.Join(dir, name)
+		// Only remove regular PE executables created by previous Windows swaps.
+		if !isWindowsPEFile(full) {
+			continue
+		}
+		_ = os.Remove(full)
 	}
 }
 
@@ -705,15 +730,20 @@ func replaceExecutableBinary(ctx context.Context, snap executableSnapshot, binar
 		updateAfterStageFn()
 	}
 
-	if err := ctx.Err(); err != nil {
-		return "", fmt.Errorf("update timed out before replacing executable: %w", err)
+	if goos == "windows" {
+		// Sweep stale backups from earlier exited updaters before final verification so the
+		// directory scan never widens the window between verification and replacement.
+		cleanupStaleWindowsBackups(snap.realPath)
 	}
+
 	if err := verifyExecutableUnchanged(snap); err != nil {
 		return "", err
 	}
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("update timed out before replacing executable: %w", err)
+	}
 
 	if goos == "windows" {
-		cleanupStaleWindowsBackups(snap.realPath)
 		backupPath, err := uniqueWindowsBackupPath(snap.realPath)
 		if err != nil {
 			return "", fmt.Errorf("cannot create backup path: %w", err)
@@ -755,7 +785,11 @@ func runUpdateApply(out io.Writer, jsonOut bool) error {
 	// the release check or download are detected before committing a replacement.
 	var preSnap executableSnapshot
 	var preSnapErr error
-	if initialExe, exeErr := updateExecutablePath(); exeErr == nil && initialExe != "" {
+	if initialExe, exeErr := updateExecutablePath(); exeErr != nil {
+		preSnapErr = fmt.Errorf("locate executable: %w", exeErr)
+	} else if initialExe == "" {
+		preSnapErr = errors.New("locate executable: empty executable path")
+	} else {
 		preSnap, preSnapErr = snapshotExecutable(initialExe)
 	}
 
@@ -794,12 +828,6 @@ func runUpdateApply(out io.Writer, jsonOut bool) error {
 		return preSnapErr
 	}
 	snap := preSnap
-	if snap.realPath == "" {
-		snap, err = snapshotExecutable(exePath)
-		if err != nil {
-			return err
-		}
-	}
 
 	assetName, binaryName, err := releaseAssetName(status.Latest, updateGOOS, updateGOARCH)
 	if err != nil {

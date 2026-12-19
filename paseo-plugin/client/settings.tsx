@@ -279,16 +279,18 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
     [toast],
   );
 
-  const reconcileUpdateWithStatus = useCallback((nextStatus: CoreStatus | null) => {
-    if (!nextStatus) return;
-    setUpdateInfo((prev) => {
-      const reconciled = reconcileUpdateInfoWithStatus(prev, nextStatus);
-      if (prev && reconciled && reconciled.status !== prev.status) {
+  const reconcileUpdateWithStatus = useCallback(
+    (nextStatus: CoreStatus | null) => {
+      if (!nextStatus || !updateInfo) return;
+      const reconciled = reconcileUpdateInfoWithStatus(updateInfo, nextStatus);
+      if (!reconciled) return;
+      setUpdateInfo(reconciled);
+      if (reconciled.status !== updateInfo.status) {
         setUpdateMessage(null);
       }
-      return reconciled;
-    });
-  }, []);
+    },
+    [updateInfo],
+  );
 
   // If an unrelated refresh (toggle / Claude policy) observes a different endpoint origin for the
   // active provider while the user has an unsaved API key draft, invalidate the draft key immediately.
