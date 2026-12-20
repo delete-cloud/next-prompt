@@ -12,7 +12,7 @@
   <a href="https://github.com/delete-cloud/next-prompt/releases/latest"><img alt="GitHub release" src="https://img.shields.io/github/v/release/delete-cloud/next-prompt?color=6652d9"></a>
   <a href="https://github.com/delete-cloud/next-prompt/actions/workflows/ci.yml"><img alt="CI on main" src="https://github.com/delete-cloud/next-prompt/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="#supported-hosts"><img alt="macOS | Linux | Windows" src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-52617a"></a>
-  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-18785e"></a>
+  <a href="LICENSE"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-c93c37"></a>
 </p>
 
 <p align="center"><a href="#quick-start">Quick Start</a> · <a href="#supported-hosts">Supported Hosts</a> · <a href="#how-it-works">How It Works</a> · <a href="#docs">Docs</a></p>
@@ -189,4 +189,4 @@ go test -race -count=1 ./...   # Go tests and black-box E2E on macOS and Linux
 go test -count=1 ./...         # Windows, no CGO required
 ```
 
-Licensed under the [MIT License](LICENSE).
+Licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE).
