@@ -31,7 +31,7 @@ export interface ProviderPreset {
 
 export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
   { id: "deepseek", label: "DeepSeek", suggestedModel: "deepseek-chat", needsApiKey: true },
-  { id: "magpie", label: "Magpie (local gateway)", suggestedModel: "deepseek/deepseek-flash:nothink", needsApiKey: false },
+  { id: "magpie", label: "Magpie (local)", suggestedModel: "deepseek/deepseek-flash:nothink", needsApiKey: false },
   { id: "openai", label: "OpenAI", suggestedModel: "gpt-4o-mini", needsApiKey: true },
   { id: "anthropic", label: "Anthropic", suggestedModel: "claude-haiku-4-5", needsApiKey: true },
   { id: "openrouter", label: "OpenRouter", suggestedModel: "openai/gpt-4o-mini", needsApiKey: true },

@@ -5,15 +5,15 @@ import {
   ScrollView,
   SettingsAction,
   SettingsCard,
-  SettingsInput,
-  type SettingsInputHandle,
   SettingsRow,
   SettingsSection,
   SettingsSelect,
   SettingsSwitch,
+  TextInput,
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Text, View } from "react-native";
 import {
   type ClaudeNativePolicy,
   type CoreStatus,
@@ -40,10 +40,12 @@ import {
   CLAUDE_POLICY_OPTIONS,
   composeModelValue,
   CUSTOM_MODEL_SENTINEL,
+  describeCache24h,
   describeDriftHint,
   describeKeyHint,
-  describeStatusHint,
+  describeStatusModelSummary,
   describeUpdateHint,
+  formatProbeOutput,
   hasOriginChange,
   hasRefreshableDrift,
   initialFormForProvider,
@@ -65,7 +67,106 @@ import {
 const HOMEBREW_INSTALL_CMD = "brew install --cask delete-cloud/tap/next-prompt";
 const RELEASES_URL = "https://github.com/delete-cloud/next-prompt/releases";
 
-export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
+interface StatusPillProps {
+  label: string;
+  color: string;
+  backgroundColor: string;
+  borderColor: string;
+  showDot?: boolean;
+}
+
+function StatusPill({ label, color, backgroundColor, borderColor, showDot = false }: StatusPillProps) {
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 6,
+        paddingHorizontal: 10,
+        paddingVertical: 4,
+        borderRadius: 999,
+        backgroundColor,
+        borderWidth: 1,
+        borderColor,
+      }}
+    >
+      {showDot ? (
+        <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: color }} />
+      ) : null}
+      <Text style={{ color, fontSize: 12, fontWeight: "600" }} numberOfLines={1}>
+        {label}
+      </Text>
+    </View>
+  );
+}
+
+interface StackedTextFieldProps {
+  label: string;
+  hint: string;
+  value: string;
+  placeholder: string;
+  onChangeText(text: string): void;
+  disabled?: boolean;
+  secureTextEntry?: boolean;
+  error?: string | null;
+  theme: PluginSurfaceProps["theme"];
+}
+
+function StackedTextField({
+  label,
+  hint,
+  value,
+  placeholder,
+  onChangeText,
+  disabled = false,
+  secureTextEntry = false,
+  error = null,
+  theme,
+}: StackedTextFieldProps) {
+  return (
+    <View style={{ paddingHorizontal: 16, paddingVertical: 12, gap: 6 }}>
+      <View style={{ gap: 2 }}>
+        <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "500" }}>
+          {label}
+        </Text>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
+          {hint}
+        </Text>
+      </View>
+      <TextInput
+        value={value}
+        placeholder={placeholder}
+        placeholderTextColor={theme.colors.foregroundMuted}
+        editable={!disabled}
+        secureTextEntry={secureTextEntry}
+        autoCapitalize="none"
+        autoCorrect={false}
+        spellCheck={false}
+        onChangeText={onChangeText}
+        style={{
+          width: "100%",
+          minHeight: 36,
+          paddingHorizontal: 12,
+          paddingVertical: 8,
+          borderRadius: 8,
+          borderWidth: 1,
+          borderColor: error ? theme.colors.statusDanger : theme.colors.border,
+          backgroundColor: theme.colors.surface2,
+          color: theme.colors.foreground,
+          fontSize: 13,
+          opacity: disabled ? 0.55 : 1,
+        }}
+      />
+      {error ? (
+        <Text style={{ color: theme.colors.statusDanger, fontSize: 12, lineHeight: 16 }}>
+          {error}
+        </Text>
+      ) : null}
+    </View>
+  );
+}
+
+export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceProps) {
   const toast = useToast();
   const fetchSettings = useRpc(settingsGet);
   const runToggle = useRpc(settingsToggle);
@@ -110,9 +211,6 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
   const [fetchingModels, setFetchingModels] = useState(false);
   const [showSaveWithoutTest, setShowSaveWithoutTest] = useState(false);
 
-  const apiKeyInputRef = useRef<SettingsInputHandle | null>(null);
-  const baseUrlInputRef = useRef<SettingsInputHandle | null>(null);
-  const modelInputRef = useRef<SettingsInputHandle | null>(null);
   // hostGenRef increments on every host switch; every async RPC checks it before mutating UI state.
   const hostGenRef = useRef(0);
   // loadSeqRef prevents out-of-order refresh calls on the same host from overwriting newer snapshots.
@@ -188,10 +286,6 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
       setFetchingModels(false);
       setShowSaveWithoutTest(false);
 
-      baseUrlInputRef.current?.replaceText(form.baseUrl);
-      apiKeyInputRef.current?.replaceText("");
-      modelInputRef.current?.replaceText(form.model);
-
       if (canAutoFetchModels(nextProvider, nextStatus)) {
         void fetchModelsForProvider(nextProvider, { silent: true });
       }
@@ -248,7 +342,6 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
     setRefreshError(null);
     setShowSaveWithoutTest(false);
     setCustomModelMode(false);
-    apiKeyInputRef.current?.replaceText("");
     void loadSnapshot();
   }, [host.id, loadSnapshot]);
 
@@ -302,15 +395,14 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
             ? nextInfo.saved_base_url
             : ""
           : nextInfo?.effective_base_url || nextInfo?.default_base_url || "";
-      const currentTypedUrl = baseUrlInputRef.current?.getText() ?? baseUrl;
+      const currentTypedUrl = baseUrl;
       let effectivePinned = pinnedBaseUrl;
       if (hasOriginChange(nextEndpoint, pinnedBaseUrl)) {
         effectivePinned = nextEndpoint;
-        const hadDraftKey = Boolean((apiKeyInputRef.current?.getText() ?? apiKey).trim());
+        const hadDraftKey = Boolean(apiKey.trim());
         setPinnedBaseUrl(nextEndpoint);
         if (hadDraftKey) {
           setApiKey("");
-          apiKeyInputRef.current?.replaceText("");
           toast.show("Provider endpoint changed on this host; cleared unsaved API key draft.", {
             variant: "warning",
           });
@@ -362,10 +454,10 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
       const res = await runProbe({ model: primaryModel });
       if (isStaleGeneration(hostGenRef.current, hostGen)) return;
       if (res.ok) {
-        setProbeMessage(res.output);
+        setProbeMessage(formatProbeOutput(res.output));
         toast.show("Model probe succeeded", { variant: "success" });
       } else {
-        setProbeError(res.output);
+        setProbeError(formatProbeOutput(res.output));
         toast.error("Model probe failed");
       }
     } catch (error) {
@@ -393,18 +485,14 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
 
   const handleSave = useCallback(
     async (skipProbe: boolean) => {
-      const currentModel = showCustomModelInput ? (modelInputRef.current?.getText() ?? model) : model;
-      const currentBaseUrl = baseUrlInputRef.current?.getText() ?? baseUrl;
-      const currentApiKey = apiKeyInputRef.current?.getText() ?? apiKey;
-
       const built = buildSaveRequest({
         provider,
         status,
-        model: currentModel,
-        baseUrl: currentBaseUrl,
+        model,
+        baseUrl,
         pinnedBaseUrl,
         protocol,
-        apiKey: currentApiKey,
+        apiKey,
         clearApiKey,
         dualAuth,
         skipProbe,
@@ -428,7 +516,6 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
           setShowSaveWithoutTest(false);
           setApiKey("");
           setClearApiKey(false);
-          apiKeyInputRef.current?.replaceText("");
           if (res.settings.cliState === "ready" && res.settings.status) {
             reconcileUpdateWithStatus(res.settings.status);
             syncFormForProvider(provider, res.settings.status);
@@ -462,7 +549,6 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
       provider,
       reconcileUpdateWithStatus,
       runSave,
-      showCustomModelInput,
       status,
       syncFormForProvider,
       toast,
@@ -711,15 +797,50 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
     (Boolean(baseUrl && baseUrl !== providerInfo?.default_base_url) ||
       Boolean(pinnedBaseUrl && pinnedBaseUrl !== providerInfo?.default_base_url));
 
+  const cache24h = describeCache24h(status.cache_24h);
+  const statusToneColor = !status.configured
+    ? theme.colors.statusDanger
+    : status.paused
+      ? theme.colors.statusWarning
+      : theme.colors.statusSuccess;
+  const cliVersionLabel = status.version ? `CLI v${status.version.replace(/^v/, "")}` : null;
+
   return (
     <ScrollView contentContainerStyle={{ padding: contentPadding, gap: 16 }}>
-      <SettingsSection title={`Status (${host.label})`}>
+      <SettingsSection
+        title={`Status (${host.label})`}
+        trailing={
+          cliVersionLabel ? (
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+              {cliVersionLabel}
+            </Text>
+          ) : undefined
+        }
+      >
         <SettingsCard>
           <SettingsRow
-            label={statusHeadline}
-            hint={describeStatusHint(status)}
+            label={status.configured ? "Active model" : "Setup required"}
+            hint={describeStatusModelSummary(status)}
             error={status.config_error || null}
-          />
+          >
+            <StatusPill
+              label={statusHeadline}
+              color={statusToneColor}
+              backgroundColor={theme.colors.surface2}
+              borderColor={theme.colors.border}
+              showDot={true}
+            />
+          </SettingsRow>
+          {cache24h ? (
+            <SettingsRow label="Prompt cache (24h)" hint={cache24h.detail}>
+              <StatusPill
+                label={cache24h.badge}
+                color={theme.colors.foreground}
+                backgroundColor={theme.colors.surface2}
+                borderColor={theme.colors.border}
+              />
+            </SettingsRow>
+          ) : null}
           <SettingsSwitch
             label="Enable suggestions"
             hint={
@@ -789,14 +910,14 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
             disabled={busy}
             onValueChange={handleProviderChange}
           />
-          <SettingsInput
-            ref={apiKeyInputRef}
+          <StackedTextField
             label="API key"
             hint={describeKeyHint(providerInfo, provider)}
-            initialValue={apiKey}
+            value={apiKey}
             placeholder={preset.needsApiKey ? "Paste API key (sk-...)" : "Optional"}
             secureTextEntry={true}
             disabled={busy || clearApiKey}
+            theme={theme}
             onChangeText={(text) => {
               setApiKey(text);
               setSaveError(null);
@@ -816,7 +937,6 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
                 setClearApiKey(next);
                 if (next) {
                   setApiKey("");
-                  apiKeyInputRef.current?.replaceText("");
                 }
               }}
             />
@@ -828,7 +948,7 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
                 ? `Note: ${status.models_env} is set on ${host.label} and overrides the saved model until unset.`
                 : fetchingModels
                   ? "Loading models from provider..."
-                  : "Choose a fast model, or select Custom / fallback chain."
+                  : "Choose a fast model, or select Custom / fallback."
             }
             error={modelsError}
             value={modelDropdown.selectedValue}
@@ -839,13 +959,11 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
               setShowSaveWithoutTest(false);
               if (picked === CUSTOM_MODEL_SENTINEL) {
                 setCustomModelMode(true);
-                modelInputRef.current?.replaceText(model);
                 return;
               }
               const nextModel = composeModelValue(picked, parsedModel.nothink);
               setCustomModelMode(false);
               setModel(nextModel);
-              modelInputRef.current?.replaceText(nextModel);
             }}
           />
           {!showCustomModelInput && parsedModel.base ? (
@@ -863,13 +981,13 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
             />
           ) : null}
           {showCustomModelInput ? (
-            <SettingsInput
-              ref={modelInputRef}
+            <StackedTextField
               label="Custom model"
               hint="Model ID (append :nothink to skip reasoning, or separate fallback models with commas)."
-              initialValue={model}
+              value={model}
               placeholder={preset.suggestedModel}
               disabled={busy}
+              theme={theme}
               onChangeText={(text) => {
                 setModel(text);
                 setSaveError(null);
@@ -886,8 +1004,7 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
               onPress={() => void handleFetchModels()}
             />
           ) : null}
-          <SettingsInput
-            ref={baseUrlInputRef}
+          <StackedTextField
             label="Base URL"
             hint={
               provider === "custom"
@@ -901,9 +1018,10 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
                 ? "Saved Base URL in config.json is invalid; enter a valid http(s) URL or save to reset."
                 : null
             }
-            initialValue={baseUrl}
+            value={baseUrl}
             placeholder={displayedDefaultUrl || "https://api.example.com/v1"}
             disabled={busy}
+            theme={theme}
             onChangeText={(text) => {
               setBaseUrl(text);
               setClearApiKey((prev) => reconcileClearApiKey(prev, Boolean(providerInfo?.has_saved_key), text, displayedDefaultUrl));
@@ -922,7 +1040,6 @@ export function NextPromptSettingsScreen({ host, layout }: PluginSurfaceProps) {
                 setBaseUrl(defUrl);
                 setClearApiKey((prev) => reconcileClearApiKey(prev, Boolean(providerInfo?.has_saved_key), defUrl, displayedDefaultUrl));
                 setHasMalformedSavedUrl(false);
-                baseUrlInputRef.current?.replaceText(defUrl);
               }}
             />
           ) : null}
