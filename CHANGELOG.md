@@ -2,6 +2,23 @@
 
 All notable changes to `next-prompt` are documented in this file.
 
+## [v0.2.10] - 2026-12-21
+
+### New Features
+- **Unified model list and global skip-reasoning toggle (#29)**:
+  - Replaced the separate single-model dropdown and Custom/fallback chain mode in both the **Paseo plugin** and **embedded Web UI (`next-prompt ui`)** with one ordered `Models` list (`1 Primary`, `2 Fallback`, ...), a bounded scrollable searchable picker modal (`Use "<typed ID>"` pinned at top, `:nothink` stripped on input, already-used items marked and disabled), and one global **Skip reasoning** switch for the whole chain. Mixed saved `:nothink` configurations remain untouched until toggled.
+- **`en` / `zh-CN` internationalization for Paseo plugin and Web UI (#31)**:
+  - Added native Paseo translations (`paseo-plugin/client/i18n.ts` via `defineTranslations` / `useTranslation`, 160 keys with strict placeholder parity) and `paseo-plugin/OVERVIEW.zh-CN.md`, both embedded into the release binary.
+  - Added `cmd/next-prompt/webui/i18n.js` (`/i18n.js`) with `navigator.language` auto-detection and a CSP-safe `EN / 中文` switcher persisted in `localStorage`. Model IDs, `:nothink`, CLI commands, env vars, and raw CLI output remain untranslated.
+
+### Performance
+- **Prompt cache hit-rate tuning (#28)**:
+  - Raised `contextColdResetTTL` from `45m` to `2h`, narrowed the rebase window (`ContextMinTurns`) from `4` to `2`, and capped `git status` context at `10` lines (`gitStateMaxLines`: `25` → `10`).
+
+### UI & Licensing
+- **Paseo Settings polish (#27)**: Added status pills, full-width stacked text fields, and cleaner probe output formatting.
+- **License**: Switched project license to `MITNC-1.0`.
+
 ## [v0.2.9] - 2026-12-20
 
 ### New Features
