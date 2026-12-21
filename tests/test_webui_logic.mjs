@@ -348,4 +348,49 @@ test("app.js does not auto-check updates on page load", () => {
   assert.doesNotMatch(mainBody, /checkUpdates|update\/check/);
 });
 
+test("unified model state handles single, chain, mixed :nothink, dedupe and reorder", () => {
+  const {
+    appendUnifiedModel,
+    composeUnifiedModelValue,
+    deriveUnifiedModelState,
+    moveUnifiedModel,
+    removeUnifiedModel,
+    replaceUnifiedModel,
+    setUnifiedReasoningOff,
+    stripNothinkSuffix,
+  } = logic;
+
+  assert.equal(stripNothinkSuffix("deepseek/flash:nothink"), "deepseek/flash");
+  assert.deepEqual(deriveUnifiedModelState(""), { models: [], rawModels: [], reasoningMode: "off" });
+
+  const allOff = deriveUnifiedModelState("a:nothink, b:nothink");
+  assert.equal(allOff.reasoningMode, "off");
+  assert.deepEqual(allOff.models, ["a", "b"]);
+  assert.equal(composeUnifiedModelValue(allOff), "a:nothink, b:nothink");
+
+  const mixed = deriveUnifiedModelState("a:nothink, b, a:nothink");
+  assert.equal(mixed.reasoningMode, "mixed");
+  assert.deepEqual(mixed.models, ["a", "b"]);
+  assert.equal(composeUnifiedModelValue(mixed), "a:nothink, b");
+
+  const moved = moveUnifiedModel(mixed, 1, -1);
+  assert.equal(composeUnifiedModelValue(moved), "b, a:nothink");
+
+  const replaced = replaceUnifiedModel(mixed, 0, "c:nothink");
+  assert.equal(composeUnifiedModelValue(replaced), "c:nothink, b");
+
+  const added = appendUnifiedModel(replaced, "b"); // duplicate ignored
+  assert.equal(added.models.length, 2);
+  const addedNew = appendUnifiedModel(added, "d");
+  assert.deepEqual(addedNew.models, ["c", "b", "d"]);
+
+  const removed = removeUnifiedModel(addedNew, 1);
+  assert.deepEqual(removed.models, ["c", "d"]);
+
+  const unifiedOff = setUnifiedReasoningOff(removed, true);
+  assert.equal(composeUnifiedModelValue(unifiedOff), "c:nothink, d:nothink");
+  const unifiedOn = setUnifiedReasoningOff(unifiedOff, false);
+  assert.equal(composeUnifiedModelValue(unifiedOn), "c, d");
+});
+
 console.log(`ok [webui] ${passed} tests`);

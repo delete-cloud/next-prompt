@@ -1612,6 +1612,21 @@ try {
 								filteredChoices[0].id === "auto/gpt-6-luna",
 							"settings_logic parses/composes/reorders model chain cards and filters searchable model choices",
 						);
+						const mixedState = settingsLogic.deriveUnifiedModelState("a:nothink, b, a");
+						const replacedState = settingsLogic.replaceUnifiedModel(mixedState, 0, "c:nothink");
+						const movedState = settingsLogic.moveUnifiedModel(replacedState, 1, -1);
+						const appendedState = settingsLogic.appendUnifiedModel(movedState, "d");
+						const allOffState = settingsLogic.setUnifiedReasoningOff(appendedState, true);
+						const allOnState = settingsLogic.setUnifiedReasoningOff(allOffState, false);
+						check(
+							mixedState.reasoningMode === "mixed" &&
+								settingsLogic.composeUnifiedModelValue(mixedState) === "a:nothink, b" &&
+								settingsLogic.composeUnifiedModelValue(movedState) === "b, c:nothink" &&
+								settingsLogic.composeUnifiedModelValue(allOffState) === "b:nothink, c:nothink, d:nothink" &&
+								settingsLogic.composeUnifiedModelValue(allOnState) === "b, c, d" &&
+								settingsLogic.appendUnifiedModel(appendedState, "b").models.length === 3,
+							"settings_logic unified model state preserves mixed :nothink until toggled, strips suffixes, deduplicates and reorders",
+						);
 					}
 
 					// 5. Delayed async RPC completion is rejected after host generation increments

@@ -42,6 +42,125 @@ export function presetFor(provider) {
   return PROVIDER_PRESETS.find((preset) => preset.id === provider) ?? PROVIDER_PRESETS[0];
 }
 
+export function stripNothinkSuffix(rawId) {
+  const trimmed = String(rawId ?? "").trim();
+  if (trimmed.endsWith(":nothink")) {
+    return trimmed.slice(0, -":nothink".length).trim();
+  }
+  return trimmed;
+}
+
+export function deriveUnifiedModelState(rawModel) {
+  const rawEntries = String(rawModel ?? "")
+    .split(",")
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (rawEntries.length === 0) {
+    return { models: [], rawModels: [], reasoningMode: "off" };
+  }
+  const models = [];
+  const rawModels = [];
+  const seen = new Set();
+  let withNothink = 0;
+  let withoutNothink = 0;
+  for (const entry of rawEntries) {
+    const bare = stripNothinkSuffix(entry);
+    if (!bare || seen.has(bare)) continue;
+    seen.add(bare);
+    models.push(bare);
+    rawModels.push(entry);
+    if (entry.endsWith(":nothink")) withNothink += 1;
+    else withoutNothink += 1;
+  }
+  const reasoningMode = withNothink > 0 && withoutNothink > 0 ? "mixed" : withNothink > 0 ? "off" : "on";
+  return { models, rawModels, reasoningMode };
+}
+
+export function composeUnifiedModelValue(state) {
+  const out = [];
+  const seen = new Set();
+  for (let i = 0; i < state.models.length; i += 1) {
+    const bare = stripNothinkSuffix(state.models[i] ?? "");
+    if (!bare || seen.has(bare)) continue;
+    seen.add(bare);
+    if (state.reasoningMode === "mixed") {
+      const raw = String(state.rawModels[i] ?? "").trim();
+      out.push(raw && stripNothinkSuffix(raw) === bare ? raw : bare);
+    } else if (state.reasoningMode === "off") {
+      out.push(`${bare}:nothink`);
+    } else {
+      out.push(bare);
+    }
+  }
+  return out.join(", ");
+}
+
+export function replaceUnifiedModel(state, index, nextId) {
+  const bare = stripNothinkSuffix(nextId);
+  if (!bare) return state;
+  const models = [...state.models];
+  const rawModels = [...state.rawModels];
+  const prevRaw = rawModels[index] ?? "";
+  const preserveSuffix = state.reasoningMode === "mixed" && prevRaw.endsWith(":nothink");
+  models[index] = bare;
+  rawModels[index] = state.reasoningMode === "off" || preserveSuffix ? `${bare}:nothink` : bare;
+  return { ...state, models, rawModels };
+}
+
+export function appendUnifiedModel(state, nextId) {
+  const bare = stripNothinkSuffix(nextId);
+  if (!bare || state.models.includes(bare)) return state;
+  const rawEntry = state.reasoningMode === "off" ? `${bare}:nothink` : bare;
+  return {
+    ...state,
+    models: [...state.models, bare],
+    rawModels: [...state.rawModels, rawEntry],
+  };
+}
+
+export function removeUnifiedModel(state, index) {
+  if (state.models.length <= 1) return state;
+  return {
+    ...state,
+    models: state.models.filter((_, i) => i !== index),
+    rawModels: state.rawModels.filter((_, i) => i !== index),
+  };
+}
+
+export function moveUnifiedModel(state, index, delta) {
+  const target = index + delta;
+  if (index < 0 || index >= state.models.length || target < 0 || target >= state.models.length) {
+    return state;
+  }
+  const models = [...state.models];
+  const rawModels = [...state.rawModels];
+  const [m] = models.splice(index, 1);
+  models.splice(target, 0, m);
+  const [r] = rawModels.splice(index, 1);
+  rawModels.splice(target, 0, r);
+  return { ...state, models, rawModels };
+}
+
+export function setUnifiedReasoningOff(state, skipReasoning) {
+  const reasoningMode = skipReasoning ? "off" : "on";
+  const rawModels = state.models.map((bare) => (skipReasoning ? `${bare}:nothink` : bare));
+  return { ...state, reasoningMode, rawModels };
+}
+
+export function filterModelChoices(choices, query) {
+  const q = String(query ?? "").trim().toLowerCase();
+  if (!q) return [...choices];
+  return choices.filter(
+    (item) =>
+      String(item.id ?? "").toLowerCase().includes(q) ||
+      Boolean(item.display_name && String(item.display_name).toLowerCase().includes(q)),
+  );
+}
+
+export function slotRoleLabel(index) {
+  return index === 0 ? "Primary" : `Fallback ${index}`;
+}
+
 export function stripProviderPrefix(models, provider) {
   const prefix = `${provider}:`;
   return models.map((id) => (id.startsWith(prefix) ? id.slice(prefix.length) : id)).join(", ");

@@ -57,13 +57,17 @@
         <h2 id="editor-title">Provider</h2>
         <form id="form" autocomplete="off" novalidate>
           <div class="field">
-            <label for="model">Model</label>
-            <div class="inline">
-              <input id="model" type="text" spellcheck="false" placeholder="model-id, fallback-id">
-              <button id="fetch-models" type="button" class="secondary">Fetch models</button>
+            <div class="field-header">
+              <span class="row-label">Models</span>
+              <button id="fetch-models" type="button" class="secondary small-btn">Fetch models</button>
             </div>
-            <select id="model-picker" hidden></select>
-            <p class="hint">Comma-separate IDs for a fallback chain.</p>
+            <p class="hint">Tried top to bottom; the first model that answers is used.</p>
+            <div id="model-list" class="model-list"></div>
+            <label class="check" id="skip-reasoning-row">
+              <input id="skip-reasoning" type="checkbox">
+              <span>Skip reasoning</span>
+            </label>
+            <p id="skip-reasoning-hint" class="hint">Appends <code>:nothink</code> to every model for lower latency.</p>
           </div>
 
           <div class="field">
@@ -98,5 +102,16 @@
       </section>
     </div>
   </main>
+
+  <dialog id="model-modal" class="modal">
+    <div class="modal-header">
+      <h3 id="model-modal-title">Select model</h3>
+      <button id="model-modal-close" type="button" class="icon-btn" aria-label="Close">×</button>
+    </div>
+    <div class="modal-body">
+      <input id="model-search" type="text" spellcheck="false" autocomplete="off" placeholder="Search or type a model ID...">
+      <div id="model-modal-list" class="modal-list"></div>
+    </div>
+  </dialog>
 </body>
 </html>

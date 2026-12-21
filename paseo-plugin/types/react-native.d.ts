@@ -80,6 +80,8 @@ declare module "react-native" {
     onChangeText?: (text: string) => void;
     onFocus?: () => void;
     onBlur?: () => void;
+    onSubmitEditing?: () => void;
+    returnKeyType?: "done" | "go" | "next" | "search" | "send";
     style?: StyleProp<TextStyle>;
     testID?: string;
   }
@@ -110,6 +112,7 @@ declare module "react-native" {
     keyExtractor?: (item: ItemT, index: number) => string;
     keyboardShouldPersistTaps?: "always" | "never" | "handled";
     ItemSeparatorComponent?: ComponentType | null;
+    ListHeaderComponent?: ReactNode;
     ListEmptyComponent?: ReactNode;
     contentContainerStyle?: StyleProp<ViewStyle>;
   }
