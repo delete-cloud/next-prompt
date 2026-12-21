@@ -67,13 +67,13 @@ func TestSelectTurnWindowColdTTLReset(t *testing.T) {
 	// Build up a warm pin rooted at turn 0 up to n=9.
 	pin := PrefixPin{Anchor: turnBlockAnchor(all[0]), TS: 10000}
 
-	// Exactly at TTL boundary (<= 45m): still warm, stays pinned at turn 0.
+	// Exactly at TTL boundary (<= 2h): still warm, stays pinned at turn 0.
 	warm, warmAnchor, keptWarm := selectTurnWindow(all, pin, 10000+contextColdResetTTL.Seconds())
 	if !keptWarm || len(warm) != 10 || warm[0] != all[0] || warmAnchor != pin.Anchor {
 		t.Fatalf("within TTL boundary unexpectedly rebased: kept=%v len=%d", keptWarm, len(warm))
 	}
 
-	// Past TTL (> 45m): cache is cold, resets cleanly to the last contextMinTurns blocks.
+	// Past TTL (> 2h): cache is cold, resets cleanly to the last contextMinTurns blocks.
 	cold, coldAnchor, keptCold := selectTurnWindow(all, pin, 10000+contextColdResetTTL.Seconds()+1)
 	if keptCold || len(cold) != ContextMinTurns || cold[0] != all[len(all)-ContextMinTurns] || coldAnchor != turnBlockAnchor(cold[0]) {
 		t.Fatalf("past TTL expected reset to last %d turns, got kept=%v len=%d first=%q", ContextMinTurns, keptCold, len(cold), cold[0])
@@ -86,9 +86,9 @@ func TestSelectTurnWindowColdTTLReset(t *testing.T) {
 	}
 
 	// Short session (n <= contextMinTurns): cold TTL does not drop turns.
-	short, _, _ := selectTurnWindow(all[:3], pin, 10000+contextColdResetTTL.Seconds()+3600)
-	if len(short) != 3 || short[0] != all[0] {
-		t.Fatalf("short session past TTL should keep all %d turns, got %d", 3, len(short))
+	short, _, _ := selectTurnWindow(all[:ContextMinTurns], pin, 10000+contextColdResetTTL.Seconds()+3600)
+	if len(short) != ContextMinTurns || short[0] != all[0] {
+		t.Fatalf("short session past TTL should keep all %d turns, got %d", ContextMinTurns, len(short))
 	}
 }
 
@@ -226,8 +226,8 @@ func TestContextUnifiedAppendOnlyPrefixAndAgentBudget(t *testing.T) {
 	if strings.Contains(nightParts2.CachePrefix, "今晚新风格样本") {
 		t.Fatalf("warm session crossing midnight unexpectedly refreshed <style_samples>")
 	}
-	// After idling > 45m, the cold reset picks up the new day's frozen <style_samples>.
-	nextMorning := afterMidnight.Add(2 * time.Hour)
+	// After idling > 2h, the cold reset picks up the new day's frozen <style_samples>.
+	nextMorning := afterMidnight.Add(contextColdResetTTL + time.Minute)
 	events = append(events, nightStop2, store.Record{
 		"kind": "prediction", "ts": float64(afterMidnight.Unix() + 12), "sid": "night-owl", "stop_id": "no-2",
 		"prefix_anchor": nightParts2.PrefixAnchor, "prefix_style_day": nightParts2.StyleDay, "text": "继续",
@@ -429,10 +429,13 @@ func TestContextCacheTurn1ToTurn2AnchorStabilityWithTranscript(t *testing.T) {
 	}
 	resTranscript := []string{"历史问题一", "历史问题二", "继续修"}
 	resParts := buildContextPartsWithIgnored(resStop, resTranscript, resEvents, nil, nil, "", nil)
-	for _, want := range []string{"历史问题一", "历史问题二", "继续修", "修好了。"} {
+	for _, want := range []string{"历史问题二", "继续修", "修好了。"} {
 		if !strings.Contains(resParts.CachePrefix, want) {
 			t.Fatalf("resumed session context missing %q:\n%s", want, resParts.CachePrefix)
 		}
+	}
+	if strings.Contains(resParts.CachePrefix, "历史问题一") {
+		t.Fatalf("cold resumed session exceeded ContextMinTurns=%d:\n%s", ContextMinTurns, resParts.CachePrefix)
 	}
 	// Directly verify mergeTranscriptTurns preserves local p:<ts> IDs on the matching tail
 	// (and keeps current turn when a lagged transcript omits it).
@@ -470,20 +473,23 @@ func TestAudit15_DuplicateTurnContentDoesNotHijackPrefixAnchor(t *testing.T) {
 		stop := store.Record{"kind": "stop", "ts": ts + 5, "sid": "dup-sess", "stop_id": fmt.Sprintf("st-%d", turn), "assistant": aText}
 		parts := buildContextPartsWithIgnored(stop, nil, events, nil, nil, "", nil)
 		if turn == 17 {
-			// Turn 1 has aged out of the 16-turn window; Turn 17 must rebase to contextMinTurns (4),
+			// Turn 1 has aged out of the 16-turn window; Turn 17 must rebase to contextMinTurns (2),
 			// NOT falsely match itself and shrink to 1 turn while carrying day1's stale StyleDay.
 			turnBlocks := 0
+			var turnOnly strings.Builder
 			for _, b := range parts.CacheBlocks {
 				if strings.HasPrefix(b, "<turn>\n") {
 					turnBlocks++
+					turnOnly.WriteString(b)
+					turnOnly.WriteByte('\n')
 				}
 			}
 			if turnBlocks != ContextMinTurns {
 				t.Fatalf("turn 17 got %d turn blocks, want %d (duplicate content hijacked anchor):\n%s",
 					turnBlocks, ContextMinTurns, parts.CachePrefix)
 			}
-			if !strings.Contains(parts.CachePrefix, "第14轮") || !strings.Contains(parts.CachePrefix, "第16轮") {
-				t.Fatalf("turn 17 dropped recent turns 14..16:\n%s", parts.CachePrefix)
+			if !strings.Contains(turnOnly.String(), "第16轮") || strings.Contains(turnOnly.String(), "第14轮") {
+				t.Fatalf("turn 17 expected only last %d turns (16..17):\n%s", ContextMinTurns, turnOnly.String())
 			}
 			if wantDay := localDayStart(ts + 5); parts.StyleDay != wantDay {
 				t.Fatalf("turn 17 kept stale StyleDay %.0f, want %.0f", parts.StyleDay, wantDay)
@@ -495,7 +501,7 @@ func TestAudit15_DuplicateTurnContentDoesNotHijackPrefixAnchor(t *testing.T) {
 		})
 	}
 
-	// Also verify duplicate between Turn 1 and Turn 16 (inside the window!) still rebases to 4 turns on Turn 17.
+	// Also verify duplicate between Turn 1 and Turn 16 (inside the window!) still rebases to ContextMinTurns on Turn 17.
 	var events2 []store.Record
 	for turn := 1; turn <= 17; turn++ {
 		ts := float64(day1.Unix() + int64(turn*60))
@@ -524,5 +530,26 @@ func TestAudit15_DuplicateTurnContentDoesNotHijackPrefixAnchor(t *testing.T) {
 			"kind": "prediction", "ts": ts + 6, "sid": "dup-16", "stop_id": fmt.Sprintf("d16-%d", turn),
 			"prefix_anchor": parts.PrefixAnchor, "prefix_style_day": parts.StyleDay, "text": "继续",
 		})
+	}
+}
+
+func TestFormatGitStatusCap(t *testing.T) {
+	lines := make([]string, 0, 14)
+	lines = append(lines, "## main...origin/main")
+	for i := 1; i < 14; i++ {
+		lines = append(lines, fmt.Sprintf(" M file-%d.go", i))
+	}
+	got := formatGitStatus(lines)
+	parts := strings.Split(got, "\n")
+	if len(parts) != gitStateMaxLines+1 {
+		t.Fatalf("formatGitStatus returned %d lines, want %d:\n%s", len(parts), gitStateMaxLines+1, got)
+	}
+	if parts[0] != "## main...origin/main" || parts[len(parts)-1] != "… 4 more" {
+		t.Fatalf("unexpected head/tail lines: %q / %q", parts[0], parts[len(parts)-1])
+	}
+
+	short := formatGitStatus(lines[:gitStateMaxLines])
+	if strings.Contains(short, "more") {
+		t.Fatalf("expected no truncation at exact limit %d, got:\n%s", gitStateMaxLines, short)
 	}
 }
