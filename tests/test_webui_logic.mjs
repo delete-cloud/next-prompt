@@ -12,6 +12,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const repo = process.argv[2] ? resolvePath(process.argv[2]) : resolvePath(here, "..");
 const webui = join(repo, "cmd", "next-prompt", "webui");
 const logic = await import(pathToFileURL(join(webui, "logic.js")).href);
+const i18n = await import(pathToFileURL(join(webui, "i18n.js")).href);
 const {
   PROVIDER_PRESETS,
   buildSaveRequest,
@@ -186,17 +187,25 @@ test("app.js imports only logic.js exports and only touches ids that exist", () 
   const html = readFileSync(join(webui, "index.html"), "utf8");
   const imported = app.match(/import \{([^}]*)\} from "\.\/logic\.js"/)[1].split(",").map((s) => s.trim()).filter(Boolean);
   for (const name of imported) assert.ok(name in logic, `logic.js does not export ${name}`);
+  const importedI18n = app.match(/import \{([^}]*)\} from "\.\/i18n\.js"/)[1].split(",").map((s) => s.trim()).filter(Boolean);
+  for (const name of importedI18n) assert.ok(name in i18n, `i18n.js does not export ${name}`);
   const ids = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
   for (const [, id] of app.matchAll(/\$\("([^"]+)"\)/g)) assert.ok(ids.has(id), `index.html has no #${id}`);
+  for (const [, key] of html.matchAll(/\bdata-i18n(?:-[a-z-]+)?="([^"]+)"/g)) {
+    assert.ok(key in i18n.MESSAGES.en, `index.html uses unknown i18n key: ${key}`);
+  }
+  for (const [, key] of app.matchAll(/\bt\("([^"]+)"/g)) {
+    assert.ok(key in i18n.MESSAGES.en, `app.js uses unknown i18n key: ${key}`);
+  }
   // The CSP forbids inline script and style; keep the page compatible with it.
   assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)[^>]*>/);
   assert.doesNotMatch(html, /\sstyle=|<style|\son[a-z]+=/i);
 });
 
-test("app.js and logic.js parse as ES modules", () => {
+test("app.js, logic.js and i18n.js parse as ES modules", () => {
   const dir = mkdtempSync(join(tmpdir(), "np-webui-"));
   try {
-    for (const name of ["app.js", "logic.js"]) {
+    for (const name of ["app.js", "logic.js", "i18n.js"]) {
       const target = join(dir, name.replace(/\.js$/, ".mjs"));
       copyFileSync(join(webui, name), target);
       const res = spawnSync(process.execPath, ["--check", target], { encoding: "utf8" });
@@ -391,6 +400,33 @@ test("unified model state handles single, chain, mixed :nothink, dedupe and reor
   assert.equal(composeUnifiedModelValue(unifiedOff), "c:nothink, d:nothink");
   const unifiedOn = setUnifiedReasoningOff(unifiedOff, false);
   assert.equal(composeUnifiedModelValue(unifiedOn), "c, d");
+});
+
+test("webui i18n has full en/zh-CN key & placeholder parity and detects locale", () => {
+  const { DEFAULT_LOCALE, MESSAGES, createTranslator, detectLocale, normalizeLocale } = i18n;
+  assert.equal(DEFAULT_LOCALE, "en");
+  assert.equal(normalizeLocale("zh-CN"), "zh-CN");
+  assert.equal(normalizeLocale("zh-Hans-SG"), "zh-CN");
+  assert.equal(normalizeLocale("en-US"), "en");
+  assert.equal(normalizeLocale(""), "en");
+  assert.equal(detectLocale("zh-CN", "en-US"), "zh-CN");
+  assert.equal(detectLocale("en", "zh-CN"), "en");
+  assert.equal(detectLocale("fr", "zh-TW"), "zh-CN");
+
+  const placeholders = (s) => [...new Set([...s.matchAll(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g)].map((m) => m[1]))].sort();
+  const enKeys = Object.keys(MESSAGES.en).sort();
+  const zhKeys = Object.keys(MESSAGES["zh-CN"]).sort();
+  assert.deepEqual(zhKeys, enKeys);
+  for (const key of enKeys) {
+    assert.ok(typeof MESSAGES.en[key] === "string" && MESSAGES.en[key].length > 0, `empty en key: ${key}`);
+    assert.ok(typeof MESSAGES["zh-CN"][key] === "string" && MESSAGES["zh-CN"][key].length > 0, `empty zh-CN key: ${key}`);
+    assert.deepEqual(placeholders(MESSAGES["zh-CN"][key]), placeholders(MESSAGES.en[key]), `placeholder mismatch: ${key}`);
+  }
+  const tZh = createTranslator("zh-CN");
+  assert.equal(tZh("status.updateAvailable", { current: "v1", latest: "v2" }), "发现新版本：v1 -> v2");
+  const tEn = createTranslator("unknown");
+  assert.equal(tEn("topbar.enabled"), "Enabled");
+  assert.equal(tEn("missing.key"), "missing.key");
 });
 
 console.log(`ok [webui] ${passed} tests`);

@@ -1,24 +1,20 @@
+import { createTranslator, detectLocale } from "./i18n.js";
 import {
   CLAUDE_POLICY_OPTIONS,
   INVALID_URL_SENTINEL,
   PROTOCOL_OPTIONS,
   PROVIDER_PRESETS,
+  REFRESHABLE_DRIFT_STATUSES,
   appendUnifiedModel,
   buildSaveRequest,
   composeUnifiedModelValue,
   deriveUnifiedModelState,
-  describeIntegrationDrift,
-  describeKeyHint,
-  describeKeySource,
-  describeStatusHint,
-  describeUpdateApplyResult,
   describeUpdateCheck,
   filterModelChoices,
   hasOriginChange,
   hasRefreshableDrift,
   initialFormForProvider,
   moveUnifiedModel,
-  presetFor,
   providerInfo,
   readSessionToken,
   reconcileClearApiKey,
@@ -28,14 +24,33 @@ import {
   replaceUnifiedModel,
   selectableModelChoices,
   setUnifiedReasoningOff,
-  slotRoleLabel,
   stripNothinkSuffix,
   stripProviderPrefix,
 } from "./logic.js";
 
 const TOKEN_KEY = "next-prompt-ui-token";
+const LOCALE_KEY = "next-prompt-ui-locale";
 const HEARTBEAT_MS = 20000;
 const $ = (id) => document.getElementById(id);
+
+function readStoredLocale() {
+  try {
+    return localStorage.getItem(LOCALE_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+function writeStoredLocale(locale) {
+  try {
+    localStorage.setItem(LOCALE_KEY, locale);
+  } catch {
+    // Storage may be unavailable in restricted contexts.
+  }
+}
+
+let currentLocale = detectLocale(readStoredLocale(), typeof navigator !== "undefined" ? navigator.language : "");
+let t = createTranslator(currentLocale);
 
 const token = readSessionToken(location.hash, sessionStorage.getItem(TOKEN_KEY));
 if (token) sessionStorage.setItem(TOKEN_KEY, token);
@@ -62,9 +77,166 @@ const state = {
   stopped: false,
   updateCheck: null,
   updateMessage: "",
+  updateMessageSpec: null,
   updateTone: "info",
   forceShowUpgradeCmd: false,
+  fetchingModels: false,
+  copiedTimer: null,
+  copiedActive: false,
 };
+
+function providerLabel(id) {
+  return t(`provider.${id}`);
+}
+
+function roleLabel(index) {
+  return index === 0 ? t("editor.rolePrimary") : t("editor.roleFallbackIndexed", { index });
+}
+
+function saveErrorText(built) {
+  if (built.errorCode === "empty_model") return t("output.emptyModel");
+  if (built.errorCode === "invalid_base_url") return t("output.invalidBaseUrl");
+  if (built.errorCode === "custom_base_url_required") return t("output.customBaseUrlRequired");
+  return built.error;
+}
+
+function localizedKeyHint(info, provider) {
+  if (!info) return t("editor.keyHintDefault");
+  if (info.key_source === "config") return t("editor.keyHintSaved");
+  if (info.key_source.startsWith("env:")) {
+    return t("editor.keyHintEnv", { env: info.key_source.slice(4) });
+  }
+  if (info.key_source === "default") return t("editor.keyHintGateway");
+  if (provider === "ollama") return t("editor.keyHintOllama");
+  if (info.api_key_envs.length > 0) {
+    return t("editor.keyHintMissingEnv", { envs: info.api_key_envs.join(" / ") });
+  }
+  return t("editor.keyHintOptional");
+}
+
+function localizedKeySource(info) {
+  if (!info) return t("providers.keyNone");
+  if (info.key_source === "config") return t("providers.keyConfig");
+  if (info.key_source.startsWith("env:")) {
+    return t("providers.keyEnv", { env: info.key_source.slice(4) });
+  }
+  if (info.key_source === "default") return t("providers.keyDefault");
+  return t("providers.keyNone");
+}
+
+function localizedStatusHint(status) {
+  const parts = [];
+  if (status.models.length > 0) {
+    const models = status.models.join(", ");
+    parts.push(
+      status.models_env
+        ? t("status.modelOverridden", { models, env: status.models_env })
+        : t("status.model", { models }),
+    );
+  } else {
+    parts.push(t("status.noModel"));
+  }
+  if (status.version) parts.push(t("status.cliVersion", { version: status.version }));
+  if (status.cache_24h?.summary) parts.push(t("status.cache24h", { summary: status.cache_24h.summary }));
+  return parts.join(" · ");
+}
+
+function localizedDrift(status) {
+  if (!status || typeof status !== "object") return "";
+  const parts = [];
+  if (REFRESHABLE_DRIFT_STATUSES.includes(status.runtime_status)) {
+    parts.push(t("status.driftRuntime", { status: status.runtime_status }));
+  }
+  if (REFRESHABLE_DRIFT_STATUSES.includes(status.herdr_status)) {
+    parts.push(t("status.driftHerdr", { status: status.herdr_status }));
+  }
+  if (parts.length === 0) return "";
+  return t("status.drift", { parts: parts.join(", ") });
+}
+
+function localizedUpdateCheckMessage(update) {
+  switch (update.status) {
+    case "up_to_date":
+      return t("status.updateUpToDate", { version: update.current || update.latest });
+    case "update_available":
+      return t("status.updateAvailable", { current: update.current, latest: update.latest });
+    case "dev_build":
+      return t("status.updateDev", { current: update.current_raw || update.current, latest: update.latest });
+    case "ahead":
+      return t("status.updateAhead", { current: update.current, latest: update.latest });
+    default:
+      return t("status.updateOther", { status: update.status });
+  }
+}
+
+function localizedUpdateApplyMessage(result) {
+  const parts = [];
+  if (result.updated) {
+    parts.push(t("status.updatedResult", { previous: result.previous, current: result.current }));
+  } else {
+    parts.push(t("status.alreadyUpToDate", { version: result.current || result.previous }));
+  }
+  if (result.restart_note) parts.push(result.restart_note);
+  return parts.join(" ");
+}
+
+function applyStaticI18n() {
+  document.documentElement.lang = currentLocale;
+  document.title = t("page.title");
+  for (const el of document.querySelectorAll("[data-i18n]")) {
+    el.textContent = t(el.dataset.i18n);
+  }
+  for (const el of document.querySelectorAll("[data-i18n-placeholder]")) {
+    el.placeholder = t(el.dataset.i18nPlaceholder);
+  }
+  for (const el of document.querySelectorAll("[data-i18n-aria-label]")) {
+    el.setAttribute("aria-label", t(el.dataset.i18nAriaLabel));
+  }
+  for (const el of document.querySelectorAll("[data-i18n-title]")) {
+    el.title = t(el.dataset.i18nTitle);
+  }
+  $("lang-en").setAttribute("aria-pressed", String(currentLocale === "en"));
+  $("lang-zh").setAttribute("aria-pressed", String(currentLocale === "zh-CN"));
+  $("fetch-models").textContent = state.fetchingModels ? t("editor.fetchingModels") : t("editor.fetchModels");
+  $("copy-upgrade-cmd").textContent = state.copiedActive ? t("status.copied") : t("status.copyCommand");
+}
+
+function fillLocalizedSelects() {
+  const protocolVal = $("protocol").value || "chat";
+  const policyVal = $("claude-policy").value || "default";
+  fillSelect(
+    $("protocol"),
+    PROTOCOL_OPTIONS.map((opt) => ({ value: opt.value, label: t(`protocol.${opt.value}`) })),
+    protocolVal,
+  );
+  fillSelect(
+    $("claude-policy"),
+    CLAUDE_POLICY_OPTIONS.map((opt) => ({ value: opt.value, label: t(`claudePolicy.${opt.value}`) })),
+    policyVal,
+  );
+}
+
+function setLocale(nextLocale) {
+  currentLocale = nextLocale;
+  t = createTranslator(nextLocale);
+  writeStoredLocale(nextLocale);
+  applyStaticI18n();
+  fillLocalizedSelects();
+  if (!token) {
+    banner(t("banner.missingToken"));
+    return;
+  }
+  if (state.status) {
+    $("editor-title").textContent = providerLabel(state.provider);
+    renderStatus();
+    renderModelList();
+    syncVisibility();
+    if ($("model-modal").open && state.modelPickerTarget) {
+      updateModalTitle(state.modelPickerTarget);
+      renderModelModalList();
+    }
+  }
+}
 
 class ServerGone extends Error {}
 
@@ -78,13 +250,13 @@ async function api(path, body = {}, keepalive = false) {
       keepalive,
     });
   } catch {
-    throw new ServerGone("The settings server is no longer running. Run `next-prompt ui` again.");
+    throw new ServerGone(t("banner.serverGone"));
   }
   const data = await res.json().catch(() => ({}));
   if (res.status === 401) {
-    throw new ServerGone("This page belongs to an earlier `next-prompt ui` session. Open the URL it printed most recently.");
+    throw new ServerGone(t("banner.staleSession"));
   }
-  if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+  if (!res.ok) throw new Error(data.error || t("output.requestFailed", { status: res.status }));
   return data;
 }
 
@@ -156,15 +328,15 @@ function syncVisibility() {
   const typed = $("base-url").value;
   $("dual-auth-row").hidden = !custom;
   $("clear-key-row").hidden = !(info?.has_saved_key || hasOriginChange(typed, defUrl));
-  $("key-hint").textContent = describeKeyHint(info, state.provider);
+  $("key-hint").textContent = localizedKeyHint(info, state.provider);
   $("base-url").placeholder = defUrl || "https://api.example.com/v1";
   $("base-url-hint").textContent = custom
-    ? "Required. Full API base URL, for example https://api.example.com/v1."
+    ? t("editor.baseUrlHintCustom")
     : defUrl
-      ? `Optional override. Leave blank to use ${defUrl}.`
-      : "Optional custom endpoint base URL.";
+      ? t("editor.baseUrlHintDefault", { url: defUrl })
+      : t("editor.baseUrlHintOptional");
   if (info?.saved_base_url === INVALID_URL_SENTINEL && !typed) {
-    $("base-url-hint").textContent = "Saved Base URL in config.json is invalid; enter a valid http(s) URL or save to reset.";
+    $("base-url-hint").textContent = t("editor.baseUrlInvalid");
   }
 }
 
@@ -180,17 +352,17 @@ function renderProviders() {
       btn.setAttribute("aria-current", String(preset.id === state.provider));
       const name = document.createElement("span");
       name.className = "name";
-      name.textContent = preset.label;
+      name.textContent = providerLabel(preset.id);
       if (preset.id === active) {
         const badge = document.createElement("span");
         badge.className = "badge";
-        badge.textContent = "active";
+        badge.textContent = t("providers.activeBadge");
         name.append(badge);
       }
       const meta = document.createElement("span");
       meta.className = "meta";
       const url = info?.effective_base_url && info.effective_base_url !== INVALID_URL_SENTINEL ? info.effective_base_url : "";
-      meta.textContent = [describeKeySource(info), url].filter(Boolean).join(" · ");
+      meta.textContent = [localizedKeySource(info), url].filter(Boolean).join(" · ");
       btn.append(name, meta);
       btn.addEventListener("click", () => selectProvider(preset.id));
       li.append(btn);
@@ -203,25 +375,26 @@ function renderStatus() {
   const status = state.status;
   if (!status) return;
   $("version").textContent = status.version ? `v${status.version.replace(/^v/, "")}` : "";
-  $("status-hint").textContent = describeStatusHint(status);
+  $("status-hint").textContent = localizedStatusHint(status);
   $("status-error").textContent = status.config_error || "";
   $("status-error").hidden = !status.config_error;
-  $("data-dir").textContent = `Data directory: ${status.data_dir}`;
+  $("data-dir").textContent = t("status.dataDir", { dir: status.data_dir });
   const enabled = $("enabled");
   enabled.checked = status.enabled;
   enabled.disabled = state.stopped || (!status.enabled && Boolean(status.pause_env));
   $("enabled-label").textContent = status.enabled
-    ? "Enabled"
+    ? t("topbar.enabled")
     : status.pause_env
-      ? `Paused by ${status.pause_env}`
-      : "Paused";
+      ? t("topbar.pausedByEnv", { env: status.pause_env })
+      : t("topbar.paused");
   $("claude-policy").value = status.native_claude || "default";
   renderUpdates();
   renderProviders();
 }
 
-function setUpdateMessage(message, tone = "info") {
+function setUpdateMessage(message, tone = "info", spec = null) {
   state.updateMessage = message;
+  state.updateMessageSpec = spec;
   state.updateTone = tone;
   renderUpdates();
 }
@@ -231,7 +404,14 @@ function renderUpdates() {
   const drift = hasRefreshableDrift(status) || hasRefreshableDrift(state.updateCheck);
   $("refresh-integrations").hidden = !drift;
 
-  let message = state.updateMessage;
+  let message = state.updateMessageSpec?.key
+    ? t(state.updateMessageSpec.key, state.updateMessageSpec.vars)
+    : state.updateMessage;
+  if (state.updateMessageSpec?.kind === "check" && state.updateCheck) {
+    message = localizedUpdateCheckMessage(state.updateCheck);
+  } else if (state.updateMessageSpec?.kind === "apply" && state.updateMessageSpec.result) {
+    message = localizedUpdateApplyMessage(state.updateMessageSpec.result);
+  }
   let tone = state.updateTone;
   let canSelfUpdate = false;
   let showCopyCommand = false;
@@ -241,7 +421,7 @@ function renderUpdates() {
   if (state.updateCheck) {
     const view = describeUpdateCheck(state.updateCheck);
     if (!message) {
-      message = view.message;
+      message = localizedUpdateCheckMessage(state.updateCheck);
       tone = view.tone;
     }
     canSelfUpdate = view.canSelfUpdate;
@@ -249,7 +429,7 @@ function renderUpdates() {
     showCommandText = view.showCommandText;
     upgradeCommand = view.upgradeCommand;
   } else if (!message && drift) {
-    message = describeIntegrationDrift(status);
+    message = localizedDrift(status);
     tone = "info";
   }
 
@@ -306,7 +486,7 @@ function renderModelList() {
 
     const roleSpan = document.createElement("span");
     roleSpan.className = "model-row-role";
-    roleSpan.textContent = idx === 0 ? "Primary" : "Fallback";
+    roleSpan.textContent = idx === 0 ? t("editor.rolePrimary") : t("editor.roleFallback");
 
     mainBtn.append(idxSpan, idSpan, roleSpan);
     row.append(mainBtn);
@@ -319,7 +499,7 @@ function renderModelList() {
       upBtn.type = "button";
       upBtn.className = "icon-btn";
       upBtn.textContent = "↑";
-      upBtn.setAttribute("aria-label", `Move ${entry} up`);
+      upBtn.setAttribute("aria-label", t("editor.a11yMoveUp", { model: entry }));
       upBtn.disabled = state.busy || state.stopped || idx === 0;
       upBtn.addEventListener("click", () => {
         state.modelState = moveUnifiedModel(state.modelState, idx, -1);
@@ -330,7 +510,7 @@ function renderModelList() {
       downBtn.type = "button";
       downBtn.className = "icon-btn";
       downBtn.textContent = "↓";
-      downBtn.setAttribute("aria-label", `Move ${entry} down`);
+      downBtn.setAttribute("aria-label", t("editor.a11yMoveDown", { model: entry }));
       downBtn.disabled = state.busy || state.stopped || idx === models.length - 1;
       downBtn.addEventListener("click", () => {
         state.modelState = moveUnifiedModel(state.modelState, idx, 1);
@@ -341,7 +521,7 @@ function renderModelList() {
       rmBtn.type = "button";
       rmBtn.className = "icon-btn";
       rmBtn.textContent = "×";
-      rmBtn.setAttribute("aria-label", `Remove ${entry}`);
+      rmBtn.setAttribute("aria-label", t("editor.a11yRemove", { model: entry }));
       rmBtn.disabled = state.busy || state.stopped;
       rmBtn.addEventListener("click", () => {
         state.modelState = removeUnifiedModel(state.modelState, idx);
@@ -359,7 +539,7 @@ function renderModelList() {
   addBtn.type = "button";
   addBtn.className = "model-add-btn";
   addBtn.disabled = state.busy || state.stopped;
-  addBtn.textContent = models.length === 0 ? "+ Select model" : "+ Add fallback";
+  addBtn.textContent = models.length === 0 ? t("editor.selectModel") : t("editor.addFallback");
   addBtn.addEventListener("click", () => openModelPicker({ kind: "add" }));
   rows.push(addBtn);
 
@@ -371,20 +551,26 @@ function renderModelList() {
   skipBox.disabled = state.busy || state.stopped;
   $("skip-reasoning-hint").textContent =
     reasoningMode === "mixed"
-      ? "Mixed saved config — toggle to apply :nothink consistently to every model."
-      : "Appends :nothink to every model for lower latency.";
+      ? t("editor.skipReasoningMixedHint")
+      : t("editor.skipReasoningHint");
+}
+
+function updateModalTitle(target) {
+  $("model-modal-title").textContent =
+    target.kind === "replace"
+      ? target.index === 0
+        ? t("modal.primaryTitle")
+        : t("modal.fallbackTitle", { index: target.index })
+      : state.modelState.models.length === 0
+        ? t("modal.primaryTitle")
+        : t("modal.fallbackTitle", { index: state.modelState.models.length });
 }
 
 function openModelPicker(target) {
   if (state.busy || state.stopped) return;
   state.modelPickerTarget = target;
   const modal = $("model-modal");
-  $("model-modal-title").textContent =
-    target.kind === "replace"
-      ? slotRoleLabel(target.index)
-      : state.modelState.models.length === 0
-        ? "Primary model"
-        : `Fallback ${state.modelState.models.length}`;
+  updateModalTitle(target);
   $("model-search").value = "";
   renderModelModalList();
   modal.showModal();
@@ -429,13 +615,13 @@ function renderModelModalList() {
     textWrap.className = "modal-item-text";
     const idEl = document.createElement("span");
     idEl.className = "modal-item-id";
-    idEl.textContent = `Use "${typedId}"`;
+    idEl.textContent = t("modal.useTyped", { id: typedId });
     textWrap.append(idEl);
     customBtn.append(textWrap);
     if (typedUsedAt >= 0) {
       const tag = document.createElement("span");
       tag.className = "modal-item-tag";
-      tag.textContent = slotRoleLabel(typedUsedAt);
+      tag.textContent = roleLabel(typedUsedAt);
       customBtn.append(tag);
     } else {
       const enter = document.createElement("span");
@@ -479,7 +665,7 @@ function renderModelModalList() {
     } else if (isTaken) {
       const tag = document.createElement("span");
       tag.className = "modal-item-tag";
-      tag.textContent = slotRoleLabel(usedAt);
+      tag.textContent = roleLabel(usedAt);
       btn.append(tag);
     }
     if (!isTaken) {
@@ -491,9 +677,7 @@ function renderModelModalList() {
   if (nodes.length === 0) {
     const empty = document.createElement("div");
     empty.className = "modal-empty";
-    empty.textContent = typedId
-      ? "No matching model in the fetched list."
-      : "No fetched models yet. Type a model ID above to use it.";
+    empty.textContent = typedId ? t("modal.emptyNoMatch") : t("modal.emptyNoModels");
     nodes.push(empty);
   }
 
@@ -507,7 +691,7 @@ function loadForm(provider) {
   state.modelState = deriveUnifiedModelState(form.model);
   state.fetchedModels = [];
   closeModelPicker();
-  $("editor-title").textContent = presetFor(provider).label;
+  $("editor-title").textContent = providerLabel(provider);
   $("base-url").value = form.baseUrl;
   $("protocol").value = form.protocol;
   $("dual-auth").checked = form.dualAuth;
@@ -531,6 +715,7 @@ function reconcileUpdateState(status) {
   state.updateCheck = reconcileUpdateCheckWithStatus(state.updateCheck, status);
   if (state.updateCheck?.status !== prevStatus) {
     state.updateMessage = "";
+    state.updateMessageSpec = null;
     state.updateTone = "info";
   }
   if (state.updateCheck?.status !== "update_available") {
@@ -541,7 +726,7 @@ function reconcileUpdateState(status) {
 // Apply a refreshed snapshot without discarding the user's draft, re-pinning the endpoint if it moved.
 function applySnapshot(settings) {
   if (settings.state !== "ready" || !settings.status) {
-    banner(settings.error || "Could not read next-prompt status.");
+    banner(settings.error || t("banner.statusError"));
     return;
   }
   banner("");
@@ -559,7 +744,7 @@ function applySnapshot(settings) {
     state.pinnedBaseUrl = nextEndpoint;
     if ($("api-key").value.trim()) {
       $("api-key").value = "";
-      output("Provider endpoint changed; cleared the unsaved API key draft.", false);
+      output(t("output.endpointChangedClearedKey"), false);
     }
   }
   $("clear-key").checked = reconcileClearApiKeyOnRefresh(
@@ -592,11 +777,11 @@ async function save(skipProbe) {
     skipProbe,
   });
   if (!built.ok) {
-    output(built.error, false);
+    output(saveErrorText(built), false);
     return;
   }
   setBusy(true);
-  output(skipProbe ? "Saving…" : "Saving and testing the model…", true);
+  output(skipProbe ? t("output.saving") : t("output.savingAndTesting"), true);
   try {
     const res = await api("save", built.payload);
     if (res.ok) {
@@ -619,7 +804,7 @@ async function save(skipProbe) {
 async function probe() {
   if (state.busy) return;
   setBusy(true);
-  output("Running a test prediction with the active model…", true);
+  output(t("output.probing"), true);
   try {
     const res = await api("probe", {});
     output(res.output, res.ok);
@@ -635,8 +820,9 @@ async function fetchModels() {
   const gen = ++state.providerGen;
   const provider = state.provider;
   const btn = $("fetch-models");
+  state.fetchingModels = true;
   btn.disabled = true;
-  btn.textContent = "Fetching…";
+  btn.textContent = t("editor.fetchingModels");
   try {
     const res = await api("models", { provider });
     if (gen !== state.providerGen) return;
@@ -648,19 +834,18 @@ async function fetchModels() {
     state.fetchedModels = choices;
     if (choices.length === 0) {
       output(
-        res.models.length > 0
-          ? "Returned model IDs were excluded because they contained credential text; type a model ID manually."
-          : "Provider returned no models.",
+        res.models.length > 0 ? t("output.modelsRedacted") : t("output.modelsEmpty"),
         false,
       );
       return;
     }
-    output(`Loaded ${choices.length} model(s). Click a model row or + Add fallback to choose.`, true);
+    output(t("output.loadedModels", { count: choices.length }), true);
     if ($("model-modal").open) renderModelModalList();
   } catch (error) {
     handleError(error);
   } finally {
-    btn.textContent = "Fetch models";
+    state.fetchingModels = false;
+    btn.textContent = t("editor.fetchModels");
     if (!state.busy && !state.stopped) btn.disabled = false;
   }
 }
@@ -684,16 +869,16 @@ async function checkUpdates() {
   setBusy(true);
   state.updateCheck = null;
   state.forceShowUpgradeCmd = false;
-  setUpdateMessage("Checking for updates…", "info");
+  setUpdateMessage("", "info", { key: "status.checkingUpdates" });
   try {
     const res = await api("update/check", {});
     if (!res.ok) {
-      setUpdateMessage(res.error || "Update check failed.", "err");
+      setUpdateMessage(res.error || "", "err", res.error ? null : { key: "status.updateCheckFailed" });
       return;
     }
     state.updateCheck = res.update;
     const view = describeUpdateCheck(res.update);
-    setUpdateMessage(view.message, view.tone);
+    setUpdateMessage("", view.tone, { kind: "check" });
   } catch (error) {
     if (error instanceof ServerGone) {
       handleError(error);
@@ -708,17 +893,17 @@ async function checkUpdates() {
 async function applyUpdate() {
   if (state.busy || state.stopped) return;
   setBusy(true);
-  setUpdateMessage("Downloading and applying update…", "info");
+  setUpdateMessage("", "info", { key: "status.updating" });
   try {
     const res = await api("update/apply", {});
     if (res.settings) applySnapshot(res.settings);
     if (!res.ok) {
-      setUpdateMessage(res.error || "Update failed.", "err");
+      setUpdateMessage(res.error || "", "err", res.error ? null : { key: "status.updateFailed" });
       return;
     }
     state.updateCheck = null;
     state.forceShowUpgradeCmd = false;
-    setUpdateMessage(describeUpdateApplyResult(res.result), "ok");
+    setUpdateMessage("", "ok", { kind: "apply", result: res.result });
     if (res.result?.refresh_output) {
       output(res.result.refresh_output, true);
     }
@@ -736,7 +921,7 @@ async function applyUpdate() {
 async function refreshIntegrations() {
   if (state.busy || state.stopped) return;
   setBusy(true);
-  setUpdateMessage("Refreshing integrations…", "info");
+  setUpdateMessage("", "info", { key: "status.refreshingIntegrations" });
   try {
     const res = await api("refresh", {});
     if (res.ok && state.updateCheck) {
@@ -744,10 +929,10 @@ async function refreshIntegrations() {
     }
     if (res.settings) applySnapshot(res.settings);
     if (!res.ok) {
-      setUpdateMessage(res.error || "Failed to refresh integrations.", "err");
+      setUpdateMessage(res.error || "", "err", res.error ? null : { key: "status.integrationsRefreshFailed" });
       return;
     }
-    setUpdateMessage(res.output || "Integrations refreshed.", "ok");
+    setUpdateMessage(res.output || "", "ok", res.output ? null : { key: "status.integrationsRefreshed" });
   } catch (error) {
     if (error instanceof ServerGone) {
       handleError(error);
@@ -765,19 +950,24 @@ async function copyUpgradeCommand() {
   const btn = $("copy-upgrade-cmd");
   try {
     await navigator.clipboard.writeText(cmd);
-    btn.textContent = "Copied";
-    setTimeout(() => {
-      btn.textContent = "Copy command";
+    state.copiedActive = true;
+    btn.textContent = t("status.copied");
+    if (state.copiedTimer) clearTimeout(state.copiedTimer);
+    state.copiedTimer = setTimeout(() => {
+      state.copiedActive = false;
+      btn.textContent = t("status.copyCommand");
     }, 1800);
   } catch {
     state.forceShowUpgradeCmd = true;
-    setUpdateMessage("Clipboard unavailable; copy the command shown below.", "info");
+    setUpdateMessage("", "info", { key: "status.clipboardUnavailable" });
   }
 }
 
 function wire() {
-  fillSelect($("protocol"), PROTOCOL_OPTIONS, "chat");
-  fillSelect($("claude-policy"), CLAUDE_POLICY_OPTIONS, "default");
+  applyStaticI18n();
+  fillLocalizedSelects();
+  $("lang-en").addEventListener("click", () => setLocale("en"));
+  $("lang-zh").addEventListener("click", () => setLocale("zh-CN"));
   $("form").addEventListener("submit", (event) => {
     event.preventDefault();
     save(false);
@@ -837,8 +1027,9 @@ function wire() {
 }
 
 async function main() {
+  applyStaticI18n();
   if (!token) {
-    banner("Open the full URL printed by `next-prompt ui` (it carries a one-time session token).");
+    banner(t("banner.missingToken"));
     return;
   }
   wire();

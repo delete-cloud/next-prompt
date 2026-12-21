@@ -242,14 +242,14 @@ export function initialFormForProvider(provider, status) {
 export function buildSaveRequest(input) {
   const model = input.model.trim();
   if (!model) {
-    return { ok: false, error: "Enter a model ID before saving." };
+    return { ok: false, error: "Enter a model ID before saving.", errorCode: "empty_model" };
   }
   const typedBaseUrl = input.baseUrl.trim();
   if (typedBaseUrl === INVALID_URL_SENTINEL) {
-    return { ok: false, error: "Enter a valid Base URL (http:// or https://)." };
+    return { ok: false, error: "Enter a valid Base URL (http:// or https://).", errorCode: "invalid_base_url" };
   }
   if (input.provider === "custom" && !typedBaseUrl) {
-    return { ok: false, error: "Base URL is required for a custom endpoint." };
+    return { ok: false, error: "Base URL is required for a custom endpoint.", errorCode: "custom_base_url_required" };
   }
 
   const info = providerInfo(input.status, input.provider);

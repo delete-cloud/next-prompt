@@ -230,6 +230,10 @@ process.env.NP_STUB_DIR = dir;
 const turnTsUrl = pathToFileURL(join(repo, "paseo-plugin/server/turn.ts")).href;
 const settingsServerTsUrl = pathToFileURL(join(repo, "paseo-plugin/server/settings.ts")).href;
 const settingsLogicTsUrl = pathToFileURL(join(repo, "paseo-plugin/client/settings_logic.ts")).href;
+const i18nTsUrl = pathToFileURL(join(repo, "paseo-plugin/client/i18n.ts")).href;
+const pluginClientVirtualUrl =
+	"data:text/javascript," +
+	encodeURIComponent("export function defineTranslations(def) { return def; }\n");
 const serverTsUrl = pathToFileURL(join(repo, "paseo-plugin/index.server.ts")).href;
 const clientTsxUrl = pathToFileURL(join(repo, "paseo-plugin/index.client.tsx")).href;
 const suggestionsVirtualUrl =
@@ -720,6 +724,9 @@ try {
 			if (context.parentURL === settingsServerTsUrl || context.parentURL === settingsLogicTsUrl) {
 				if (specifier === "./turn") return { url: turnTsUrl, shortCircuit: true };
 				if (specifier === "../shared/settings") return { url: settingsSharedVirtualUrl, shortCircuit: true };
+			}
+			if (context.parentURL === i18nTsUrl && specifier === "@getpaseo/plugin/client") {
+				return { url: pluginClientVirtualUrl, shortCircuit: true };
 			}
 			return nextResolve(specifier, context);
 		},
@@ -1810,6 +1817,46 @@ try {
 					settingsSrc.includes("@getpaseo/plugin/client/ui"),
 				"paseo-plugin/client/settings.tsx uses native Paseo UI with secureTextEntry and zero DOM globals",
 			);
+
+			// Paseo i18n en / zh-CN deep key & placeholder parity + settings.tsx key validation
+			{
+				const { messages: paseoMessages } = await import(i18nTsUrl);
+				const flatten = (obj, prefix = "", out = new Map()) => {
+					for (const [k, v] of Object.entries(obj)) {
+						const path = prefix ? `${prefix}.${k}` : k;
+						if (typeof v === "string") out.set(path, v);
+						else flatten(v, path, out);
+					}
+					return out;
+				};
+				const placeholders = (s) =>
+					[...new Set([...s.matchAll(/\{\{-?\s*([^},\s]+)(?:[^}]*)\}\}/g)].map((m) => m[1]))].sort();
+				const enMap = flatten(paseoMessages.resources.en);
+				const zhMap = flatten(paseoMessages.resources["zh-CN"]);
+				const enKeys = [...enMap.keys()].sort();
+				const zhKeys = [...zhMap.keys()].sort();
+				check(
+					enKeys.length > 0 && JSON.stringify(enKeys) === JSON.stringify(zhKeys),
+					`paseo-plugin/client/i18n.ts has matching en/zh-CN keys (${enKeys.length} keys)`,
+				);
+				let placeholderOk = true;
+				for (const key of enKeys) {
+					const ep = placeholders(enMap.get(key) ?? "");
+					const zp = placeholders(zhMap.get(key) ?? "");
+					if (JSON.stringify(ep) !== JSON.stringify(zp)) {
+						placeholderOk = false;
+						check(false, `paseo i18n placeholder mismatch for ${key}: en=${ep.join(",")} zh-CN=${zp.join(",")}`);
+					}
+				}
+				check(placeholderOk, "paseo-plugin/client/i18n.ts placeholders match between en and zh-CN");
+				const missingKeys = [...settingsSrc.matchAll(/\bt\("([^"]+)"/g)]
+					.map((m) => m[1])
+					.filter((k) => !enMap.has(k));
+				check(
+					missingKeys.length === 0,
+					`all static t(...) keys in settings.tsx exist in i18n.ts (missing: ${missingKeys.join(", ")})`,
+				);
+			}
 
 			// Paseo SDK enforces /^[a-z][a-z0-9._-]*$/ on all defineRpc / defineSubscription names.
 			const rpcNamePattern = /^[a-z][a-z0-9._-]*$/;

@@ -35,7 +35,7 @@ import (
 // Running this binary as a child keeps every credential path identical to the CLI:
 // keys travel over stdin only and are never echoed back to the page.
 
-//go:embed webui/index.html webui/app.css webui/app.js webui/logic.js
+//go:embed webui/index.html webui/app.css webui/app.js webui/logic.js webui/i18n.js
 var webUIFS embed.FS
 
 var webUIFiles = map[string]struct{ name, contentType string }{
@@ -43,6 +43,7 @@ var webUIFiles = map[string]struct{ name, contentType string }{
 	"/app.css":  {"webui/app.css", "text/css; charset=utf-8"},
 	"/app.js":   {"webui/app.js", "text/javascript; charset=utf-8"},
 	"/logic.js": {"webui/logic.js", "text/javascript; charset=utf-8"},
+	"/i18n.js":  {"webui/i18n.js", "text/javascript; charset=utf-8"},
 }
 
 const (
