@@ -42,6 +42,46 @@ export function composeModelValue(base: string, nothink: boolean): string {
   return trimmed.endsWith(":nothink") ? trimmed.slice(0, -":nothink".length).trim() : trimmed;
 }
 
+export function parseModelChain(rawModel: string): string[] {
+  const parts = rawModel
+    .split(",")
+    .map((part) => part.trim())
+    .filter(Boolean);
+  return parts.length > 0 ? parts : [""];
+}
+
+export function composeModelChain(items: readonly string[]): string {
+  return items
+    .flatMap((item) => item.split(","))
+    .map((item) => item.trim())
+    .filter(Boolean)
+    .join(", ");
+}
+
+export function filterModelChoices(
+  choices: readonly ModelChoice[],
+  query: string,
+): ModelChoice[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return [...choices];
+  return choices.filter(
+    (item) =>
+      item.id.toLowerCase().includes(q) ||
+      Boolean(item.display_name && item.display_name.toLowerCase().includes(q)),
+  );
+}
+
+export function moveChainItem<T>(items: readonly T[], index: number, delta: -1 | 1): T[] {
+  const target = index + delta;
+  if (index < 0 || index >= items.length || target < 0 || target >= items.length) {
+    return [...items];
+  }
+  const next = [...items];
+  const [moved] = next.splice(index, 1);
+  next.splice(target, 0, moved);
+  return next;
+}
+
 export function canAutoFetchModels(provider: ProviderId, status: CoreStatus | null): boolean {
   const preset = presetFor(provider);
   const info = status?.providers.find((p) => p.id === provider);
@@ -71,24 +111,24 @@ export function buildModelDropdownState(
   if (hasBase && !options.some((opt) => opt.value === parsed.base)) {
     options.unshift({ label: parsed.base, value: parsed.base });
   }
-  options.push({ label: "Custom / fallback chain...", value: CUSTOM_MODEL_SENTINEL });
+  options.push({ label: "Custom / fallback", value: CUSTOM_MODEL_SENTINEL });
   const selectedValue =
     customMode || parsed.isMulti || !hasBase ? CUSTOM_MODEL_SENTINEL : parsed.base;
   return { options, selectedValue };
 }
 
 export const PROTOCOL_OPTIONS: readonly { label: string; value: ProtocolId }[] = [
-  { label: "OpenAI Chat Completions (chat)", value: "chat" },
-  { label: "Anthropic Messages (messages)", value: "messages" },
-  { label: "OpenAI Responses (responses)", value: "responses" },
-  { label: "Google Gemini (gemini)", value: "gemini" },
+  { label: "OpenAI Chat", value: "chat" },
+  { label: "Anthropic Messages", value: "messages" },
+  { label: "OpenAI Responses", value: "responses" },
+  { label: "Google Gemini", value: "gemini" },
 ];
 
 export const CLAUDE_POLICY_OPTIONS: readonly { label: string; value: ClaudeNativePolicy }[] = [
-  { label: "Default (show in Paseo; respect in Claude CLI)", value: "default" },
-  { label: "Override (show next-prompt everywhere)", value: "override" },
-  { label: "Shadow (predict silently for metrics)", value: "shadow" },
-  { label: "Respect (disable next-prompt for Claude)", value: "respect" },
+  { label: "Default (Paseo on, CLI native)", value: "default" },
+  { label: "Override (always next-prompt)", value: "override" },
+  { label: "Shadow (silent metrics)", value: "shadow" },
+  { label: "Respect (disable for Claude)", value: "respect" },
 ];
 
 export function isProviderId(value: string): value is ProviderId {
@@ -318,6 +358,71 @@ export function describeKeyHint(info: ProviderStatus | undefined, provider: Prov
   return "Optional. Stored in owner-only config.json (0600) on the daemon host.";
 }
 
+export function describeStatusModelSummary(status: CoreStatus): string {
+  if (status.models.length === 0) {
+    return "No model configured yet — choose a provider and API key below.";
+  }
+  const chain = status.models.join(" → ");
+  return status.models_env ? `${chain} (overridden by ${status.models_env})` : chain;
+}
+
+export interface Cache24hSummary {
+  badge: string;
+  detail: string;
+}
+
+export function describeCache24h(cache: CoreStatus["cache_24h"]): Cache24hSummary | null {
+  const summary = cache?.summary?.trim();
+  if (!summary) return null;
+  const match = summary.match(
+    /^([0-9.]+%\s+hit)\s*\(\s*\d+\/\d+\s+tok\s+across\s+(\d+)\s+preds?,\s*avg\s+(\d+)\s+uncached\/pred\s*\)$/i,
+  );
+  if (match) {
+    const [, hitLabel, predsRaw, avgRaw] = match;
+    const preds = Number(predsRaw);
+    const avg = Number(avgRaw);
+    const predWord = preds === 1 ? "prediction" : "predictions";
+    return {
+      badge: hitLabel,
+      detail: `${preds} ${predWord} · avg ${avg.toLocaleString("en-US")} uncached tok`,
+    };
+  }
+  const rateMatch = summary.match(/^([0-9.]+%\s+hit)\b/i);
+  if (rateMatch) {
+    return {
+      badge: rateMatch[1],
+      detail: summary.slice(rateMatch[0].length).replace(/^\s*\(|\)\s*$/g, "").trim() || summary,
+    };
+  }
+  return { badge: summary, detail: "Last 24 hours" };
+}
+
+export function formatProbeOutput(raw: string): string {
+  const lines = raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return "";
+  const formatted: string[] = [];
+  for (const line of lines) {
+    if (/^model\s+ms\s+out-tok\s+answer$/i.test(line)) continue;
+    const row = line.match(/^(\S+)\s+(\d+)\s+(\d+)\s+(.+)$/);
+    if (row) {
+      const [, modelId, ms, outTok, answer] = row;
+      formatted.push(`${modelId} · ${ms} ms · ${outTok} tok · ${answer.trim()}`);
+      continue;
+    }
+    const errRow = line.match(/^(\S+)\s+(\d+)\s+-\s+(.+)$/);
+    if (errRow) {
+      const [, modelId, ms, detail] = errRow;
+      formatted.push(`${modelId} · ${ms} ms · ${detail.trim()}`);
+      continue;
+    }
+    formatted.push(line);
+  }
+  return formatted.join("\n") || raw.trim();
+}
+
 export function describeStatusHint(status: CoreStatus): string {
   const parts: string[] = [];
   if (status.models.length > 0) {
@@ -426,11 +531,9 @@ export function reconcileUpdatePanelState(
   };
 }
 
-export function describeUpdateHint(info: UpdateCheckInfo | null, currentVersion: string): string {
+export function describeUpdateHint(info: UpdateCheckInfo | null, _currentVersion?: string): string {
   if (!info) {
-    return currentVersion
-      ? `Current CLI: ${currentVersion}. Check GitHub releases for a newer version.`
-      : "Check GitHub releases for a newer version.";
+    return "Check GitHub releases for a newer version.";
   }
   switch (info.status) {
     case "up_to_date":
