@@ -34,7 +34,7 @@
 
 - **Tab to insert, never auto-sends.** Accept ghost text or click a suggestion button. Edit the draft, send it yourself or keep typing.
 - **Respects native suggestions.** Claude Code hooks and ACP agents that advertise suggestions keep their own UI by default. Choose `respect`, `shadow` or `override` per source.
-- **Fast, cache-friendly prompts.** Pinning the prompt prefix lets models reuse their KV cache across turns. Use `:nothink` to reduce reasoning latency where supported.
+- **Fast, cache-friendly prompts.** Pinning the prompt prefix for up to 2 hours lets models reuse their KV cache across turns (`68.4%` → `86.1%` hit rate observed on `deepseek/deepseek-flash` after `v0.2.10`, cutting avg uncached input from `1,042` to `744` tok/pred; `n=305` vs `n=21` initial sample). Use `:nothink` to reduce reasoning latency where supported.
 - **One static Go binary.** Releases for macOS, Linux and Windows use `CGO_ENABLED=0`. Plugins and adapters ship inside the binary, and a manifest tracks them for uninstall.
 
 ## Quick Start
@@ -164,7 +164,7 @@ See the **[full reference](docs/REFERENCE.md)** for every command and flag, envi
 
 ## Privacy & Safety
 
-- **Model requests.** Automatic predictions send excerpts of recent turns, short writing samples and up to 25 lines of Git status only after a normal completion. [Historical evaluation](docs/REFERENCE.md#what-goes-to-the-model) is opt-in.
+- **Model requests.** Automatic predictions send excerpts of recent turns, short writing samples and up to 10 lines of Git status only after a normal completion. [Historical evaluation](docs/REFERENCE.md#what-goes-to-the-model) is opt-in.
 - **Credentials.** Config and backups use `0600` on Unix and an owner-only DACL on Windows. A new endpoint origin requires an explicit key choice.
 - **Local files.** Logs, evaluations, style samples, configuration and runtime assets stay under `$NEXT_PROMPT_HOME`.
 - **Control.** `off` pauses predictions immediately. `uninstall` checks the SHA-256 manifest and preserves your edits, configuration and history.
