@@ -15,10 +15,16 @@
       <strong>next-prompt</strong>
       <span id="version" class="muted"></span>
     </div>
-    <label class="switch" title="Pause or resume suggestions">
-      <input id="enabled" type="checkbox" disabled>
-      <span id="enabled-label">…</span>
-    </label>
+    <div class="topbar-controls">
+      <div class="lang-switch" role="group" data-i18n-aria-label="topbar.langAria" aria-label="Language">
+        <button id="lang-en" type="button" class="lang-btn" aria-pressed="true">EN</button>
+        <button id="lang-zh" type="button" class="lang-btn" aria-pressed="false">中文</button>
+      </div>
+      <label class="switch" data-i18n-title="topbar.switchTitle" title="Pause or resume suggestions">
+        <input id="enabled" type="checkbox" disabled>
+        <span id="enabled-label">…</span>
+      </label>
+    </div>
   </header>
 
   <div id="banner" class="banner" hidden></div>
@@ -28,16 +34,16 @@
       <div id="status-hint"></div>
       <div id="status-error" class="error" hidden></div>
       <div class="row">
-        <label for="claude-policy">Claude Code suggestions</label>
+        <label for="claude-policy" data-i18n="status.claudePolicy">Claude Code suggestions</label>
         <select id="claude-policy"></select>
       </div>
       <div class="row updates-row">
-        <span class="row-label">Updates</span>
+        <span class="row-label" data-i18n="status.updates">Updates</span>
         <div class="update-controls">
-          <button id="check-updates" type="button" class="secondary">Check for updates</button>
-          <button id="refresh-integrations" type="button" class="secondary" hidden>Refresh integrations</button>
-          <button id="apply-update" type="button" hidden>Update now</button>
-          <button id="copy-upgrade-cmd" type="button" class="secondary" hidden>Copy command</button>
+          <button id="check-updates" type="button" class="secondary" data-i18n="status.checkUpdates">Check for updates</button>
+          <button id="refresh-integrations" type="button" class="secondary" hidden data-i18n="status.refreshIntegrations">Refresh integrations</button>
+          <button id="apply-update" type="button" hidden data-i18n="status.updateNow">Update now</button>
+          <button id="copy-upgrade-cmd" type="button" class="secondary" hidden data-i18n="status.copyCommand">Copy command</button>
         </div>
       </div>
       <div id="update-status" class="small" hidden></div>
@@ -48,8 +54,8 @@
     </section>
 
     <div class="columns">
-      <nav class="card providers" aria-label="Providers">
-        <h2>Providers</h2>
+      <nav class="card providers" data-i18n-aria-label="providers.navAria" aria-label="Providers">
+        <h2 data-i18n="providers.heading">Providers</h2>
         <ul id="provider-list"></ul>
       </nav>
 
@@ -58,44 +64,44 @@
         <form id="form" autocomplete="off" novalidate>
           <div class="field">
             <div class="field-header">
-              <span class="row-label">Models</span>
-              <button id="fetch-models" type="button" class="secondary small-btn">Fetch models</button>
+              <span class="row-label" data-i18n="editor.models">Models</span>
+              <button id="fetch-models" type="button" class="secondary small-btn" data-i18n="editor.fetchModels">Fetch models</button>
             </div>
-            <p class="hint">Tried top to bottom; the first model that answers is used.</p>
+            <p class="hint" data-i18n="editor.modelsHint">Tried top to bottom; the first model that answers is used.</p>
             <div id="model-list" class="model-list"></div>
             <label class="check" id="skip-reasoning-row">
               <input id="skip-reasoning" type="checkbox">
-              <span>Skip reasoning</span>
+              <span data-i18n="editor.skipReasoning">Skip reasoning</span>
             </label>
-            <p id="skip-reasoning-hint" class="hint">Appends <code>:nothink</code> to every model for lower latency.</p>
+            <p id="skip-reasoning-hint" class="hint" data-i18n="editor.skipReasoningHint">Appends :nothink to every model for lower latency.</p>
           </div>
 
           <div class="field">
-            <label for="base-url">Base URL</label>
+            <label for="base-url" data-i18n="editor.baseUrl">Base URL</label>
             <input id="base-url" type="url" spellcheck="false">
             <p id="base-url-hint" class="hint"></p>
           </div>
 
           <div class="field">
-            <label for="protocol">Protocol</label>
+            <label for="protocol" data-i18n="editor.protocol">Protocol</label>
             <select id="protocol"></select>
           </div>
 
           <div class="field">
-            <label for="api-key">API key</label>
+            <label for="api-key" data-i18n="editor.apiKey">API key</label>
             <input id="api-key" type="password" spellcheck="false" autocomplete="new-password">
             <p id="key-hint" class="hint"></p>
-            <label class="check" id="clear-key-row"><input id="clear-key" type="checkbox"> Clear saved API key</label>
+            <label class="check" id="clear-key-row"><input id="clear-key" type="checkbox"> <span data-i18n="editor.clearKey">Clear saved API key</span></label>
           </div>
 
           <div class="field" id="dual-auth-row" hidden>
-            <label class="check"><input id="dual-auth" type="checkbox"> Send both <code>Authorization</code> and <code>x-api-key</code></label>
+            <label class="check"><input id="dual-auth" type="checkbox"> <span data-i18n="editor.dualAuth">Send both Authorization and x-api-key</span></label>
           </div>
 
           <div class="actions">
-            <button id="save" type="submit">Save &amp; test</button>
-            <button id="save-no-probe" type="button" class="secondary">Save without test</button>
-            <button id="probe" type="button" class="secondary">Test active model</button>
+            <button id="save" type="submit" data-i18n="editor.saveAndTest">Save &amp; test</button>
+            <button id="save-no-probe" type="button" class="secondary" data-i18n="editor.saveWithoutTest">Save without test</button>
+            <button id="probe" type="button" class="secondary" data-i18n="editor.probe">Test active model</button>
           </div>
         </form>
         <pre id="output" class="output" hidden></pre>
@@ -105,11 +111,11 @@
 
   <dialog id="model-modal" class="modal">
     <div class="modal-header">
-      <h3 id="model-modal-title">Select model</h3>
-      <button id="model-modal-close" type="button" class="icon-btn" aria-label="Close">×</button>
+      <h3 id="model-modal-title" data-i18n="modal.title">Select model</h3>
+      <button id="model-modal-close" type="button" class="icon-btn" data-i18n-aria-label="modal.closeAria" aria-label="Close">×</button>
     </div>
     <div class="modal-body">
-      <input id="model-search" type="text" spellcheck="false" autocomplete="off" placeholder="Search or type a model ID...">
+      <input id="model-search" type="text" spellcheck="false" autocomplete="off" data-i18n-placeholder="modal.searchPlaceholder" placeholder="Search or type a model ID...">
       <div id="model-modal-list" class="modal-list"></div>
     </div>
   </dialog>

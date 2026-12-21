@@ -1,4 +1,4 @@
-import { type PluginSurfaceProps, useRpc } from "@getpaseo/plugin/client";
+import { type PluginSurfaceProps, useRpc, useTranslation } from "@getpaseo/plugin/client";
 import {
   copyText,
   FlatList,
@@ -36,6 +36,7 @@ import {
   settingsSave,
   settingsToggle,
 } from "../shared/settings";
+import { messages } from "./i18n";
 import {
   appendUnifiedModel,
   buildSaveRequest,
@@ -43,11 +44,6 @@ import {
   CLAUDE_POLICY_OPTIONS,
   composeUnifiedModelValue,
   deriveUnifiedModelState,
-  describeCache24h,
-  describeDriftHint,
-  describeKeyHint,
-  describeStatusModelSummary,
-  describeUpdateHint,
   filterModelChoices,
   formatProbeOutput,
   hasOriginChange,
@@ -59,15 +55,16 @@ import {
   isProviderId,
   isStaleGeneration,
   moveUnifiedModel,
+  parseCache24h,
   presetFor,
   reconcileClearApiKey,
   reconcileClearApiKeyOnRefresh,
   reconcileUpdatePanelState,
+  REFRESHABLE_DRIFT_STATES,
   removeUnifiedModel,
   replaceUnifiedModel,
   selectableModelChoices,
   setUnifiedReasoningOff,
-  slotRoleLabel,
   stripNothinkSuffix,
   type UnifiedModelState,
   type UpdatePanelState,
@@ -214,6 +211,9 @@ function ModelPickerModal({
   theme,
   onSelectModel,
 }: ModelPickerModalProps) {
+  const { t } = useTranslation(messages);
+  const roleLabel = (idx: number) =>
+    idx === 0 ? t("form.rolePrimary") : t("form.roleFallbackIndexed", { index: idx });
   const [searchFocused, setSearchFocused] = useState(false);
   const typedId = stripNothinkSuffix(query);
   const filtered = useMemo(() => filterModelChoices(choices, typedId), [choices, typedId]);
@@ -243,7 +243,7 @@ function ModelPickerModal({
       >
         <TextInput
           value={query}
-          placeholder="Search or type a model ID..."
+          placeholder={t("picker.placeholder")}
           placeholderTextColor={theme.colors.foregroundMuted}
           autoCapitalize="none"
           autoCorrect={false}
@@ -305,11 +305,11 @@ function ModelPickerModal({
                     style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "500", flex: 1 }}
                     numberOfLines={1}
                   >
-                    {`Use "${typedId}"`}
+                    {t("picker.useTyped", { id: typedId })}
                   </Text>
                   {typedAlreadyUsedAt >= 0 ? (
                     <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                      {slotRoleLabel(typedAlreadyUsedAt)}
+                      {roleLabel(typedAlreadyUsedAt)}
                     </Text>
                   ) : (
                     <Icon name="CornerDownLeft" size={15} color={theme.colors.foregroundMuted} />
@@ -370,7 +370,7 @@ function ModelPickerModal({
                     <Icon name="Check" size={16} color={theme.colors.accent} />
                   ) : isTakenElsewhere ? (
                     <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                      {slotRoleLabel(usedAt)}
+                      {roleLabel(usedAt)}
                     </Text>
                   ) : null}
                 </Pressable>
@@ -380,9 +380,7 @@ function ModelPickerModal({
               typedId && !exactMatch ? null : (
                 <View style={{ paddingHorizontal: 12, paddingVertical: 16 }}>
                   <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
-                    {typedId
-                      ? "No matching model in the fetched list."
-                      : "No fetched models yet. Type a model ID above to use it."}
+                    {typedId ? t("picker.emptyNoMatch") : t("picker.emptyNoModels")}
                   </Text>
                 </View>
               )
@@ -396,6 +394,7 @@ function ModelPickerModal({
 
 export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceProps) {
   const toast = useToast();
+  const { locale, t } = useTranslation(messages);
   const fetchSettings = useRpc(settingsGet);
   const runToggle = useRpc(settingsToggle);
   const runSave = useRpc(settingsSave);
@@ -471,13 +470,11 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
         const selectable = selectableModelChoices(res.models);
         setFetchedModels(selectable);
         if (selectable.length === 0 && !opts.silent) {
-          setModelsError(
-            res.models.length > 0
-              ? "Returned model IDs were excluded because they contained credential text; enter a model ID manually."
-              : "Provider returned no models.",
-          );
+          const msg = res.models.length > 0 ? t("form.modelsRedacted") : t("form.modelsEmpty");
+          setModelsError(msg);
+          toast.error(msg);
         } else if (selectable.length > 0 && !opts.silent) {
-          toast.show(`Loaded ${selectable.length} model(s)`, { variant: "info" });
+          toast.show(t("toast.loadedModels", { count: selectable.length }), { variant: "info" });
         }
       } catch (error) {
         if (isStaleGeneration(hostGenRef.current, hostGen) || isStaleGeneration(providerGenRef.current, providerGen)) {
@@ -494,7 +491,7 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
         }
       }
     },
-    [runListModels, toast],
+    [runListModels, t, toast],
   );
 
   const syncFormForProvider = useCallback(
@@ -583,9 +580,19 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
     [status, provider],
   );
   const providerOptions = useMemo(
-    () => PROVIDER_PRESETS.map((preset) => ({ label: preset.label, value: preset.id })),
-    [],
+    () => PROVIDER_PRESETS.map((preset) => ({ label: t(`provider.${preset.id}`), value: preset.id })),
+    [t],
   );
+  const protocolOptions = useMemo(
+    () => PROTOCOL_OPTIONS.map((opt) => ({ label: t(`protocol.${opt.value}`), value: opt.value })),
+    [t],
+  );
+  const claudePolicyOptions = useMemo(
+    () => CLAUDE_POLICY_OPTIONS.map((opt) => ({ label: t(`claudePolicy.${opt.value}`), value: opt.value })),
+    [t],
+  );
+  const roleLabel = (idx: number) =>
+    idx === 0 ? t("form.rolePrimary") : t("form.roleFallbackIndexed", { index: idx });
   const modelChoices = useMemo<ModelChoice[]>(() => {
     const out: ModelChoice[] = [];
     const seen = new Set<string>();
@@ -612,12 +619,12 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
     async (text: string, label: string) => {
       try {
         await copyText(text);
-        toast.show(`Copied ${label}`, { variant: "success" });
+        toast.show(t("toast.copied", { label }), { variant: "success" });
       } catch {
-        toast.error("Clipboard copy is unavailable on this client.");
+        toast.error(t("error.clipboardUnavailable"));
       }
     },
-    [toast],
+    [t, toast],
   );
 
   const reconcileUpdateWithStatus = useCallback((nextStatus: CoreStatus | null) => {
@@ -650,7 +657,7 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
         setPinnedBaseUrl(nextEndpoint);
         if (hadDraftKey) {
           setApiKey("");
-          toast.show("Provider endpoint changed on this host; cleared unsaved API key draft.", {
+          toast.show(t("toast.endpointChangedClearedKey"), {
             variant: "warning",
           });
         }
@@ -665,7 +672,7 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
         ),
       );
     },
-    [apiKey, baseUrl, pinnedBaseUrl, provider, reconcileUpdateWithStatus, snapshot, toast],
+    [apiKey, baseUrl, pinnedBaseUrl, provider, reconcileUpdateWithStatus, snapshot, t, toast],
   );
 
   const handleToggle = useCallback(
@@ -677,7 +684,7 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
         if (isStaleGeneration(hostGenRef.current, hostGen)) return;
         applyRefreshedSnapshot(res.settings);
         if (res.ok) {
-          toast.show(nextEnabled ? "Next prompt enabled" : "Next prompt paused", { variant: "success" });
+          toast.show(nextEnabled ? t("toast.enabled") : t("toast.paused"), { variant: "success" });
         } else {
           toast.error(res.message);
         }
@@ -688,7 +695,7 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
         if (!isStaleGeneration(hostGenRef.current, hostGen)) setBusy(false);
       }
     },
-    [applyRefreshedSnapshot, runToggle, toast],
+    [applyRefreshedSnapshot, runToggle, t, toast],
   );
 
   const handleProbe = useCallback(async () => {
@@ -702,10 +709,10 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
       if (isStaleGeneration(hostGenRef.current, hostGen)) return;
       if (res.ok) {
         setProbeMessage(formatProbeOutput(res.output));
-        toast.show("Model probe succeeded", { variant: "success" });
+        toast.show(t("toast.probeOk"), { variant: "success" });
       } else {
         setProbeError(formatProbeOutput(res.output));
-        toast.error("Model probe failed");
+        toast.error(t("toast.probeFailed"));
       }
     } catch (error) {
       if (isStaleGeneration(hostGenRef.current, hostGen)) return;
@@ -715,7 +722,7 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
     } finally {
       if (!isStaleGeneration(hostGenRef.current, hostGen)) setBusy(false);
     }
-  }, [runProbe, status, toast]);
+  }, [runProbe, status, t, toast]);
 
   const handleProviderChange = useCallback(
     (nextProvider: ProviderId) => {
@@ -745,8 +752,14 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
         skipProbe,
       });
       if (!built.ok) {
-        setSaveError(built.error);
-        toast.error(built.error);
+        const msg =
+          built.errorCode === "empty_model"
+            ? t("error.emptyModel")
+            : built.errorCode === "invalid_base_url"
+              ? t("error.invalidBaseUrl")
+              : t("error.customBaseUrlRequired");
+        setSaveError(msg);
+        toast.error(msg);
         return;
       }
 
@@ -798,6 +811,7 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
       runSave,
       status,
       syncFormForProvider,
+      t,
       toast,
     ],
   );
@@ -811,7 +825,7 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
         if (isStaleGeneration(hostGenRef.current, hostGen)) return;
         applyRefreshedSnapshot(res.settings);
         if (res.ok) {
-          toast.show("Updated global Claude suggestion policy", { variant: "success" });
+          toast.show(t("toast.claudePolicyUpdated"), { variant: "success" });
         } else {
           toast.error(res.message);
         }
@@ -822,7 +836,7 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
         if (!isStaleGeneration(hostGenRef.current, hostGen)) setBusy(false);
       }
     },
-    [applyRefreshedSnapshot, runNativeClaude, toast],
+    [applyRefreshedSnapshot, runNativeClaude, t, toast],
   );
 
   const handleCheckUpdate = useCallback(async () => {
@@ -836,12 +850,12 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
       if (res.ok && res.update) {
         setUpdatePanel({ info: res.update, message: null });
         if (res.update.status === "update_available") {
-          toast.show(`Update available: ${res.update.latest}`, { variant: "info" });
+          toast.show(t("toast.updateAvailable", { version: res.update.latest }), { variant: "info" });
         } else if (res.update.status === "up_to_date") {
-          toast.show(`Up to date (${res.update.current})`, { variant: "success" });
+          toast.show(t("toast.upToDate", { version: res.update.current }), { variant: "success" });
         }
       } else {
-        const msg = res.error || "Update check failed.";
+        const msg = res.error || t("toast.updateCheckFailed");
         setUpdateError(msg);
         toast.error(msg);
       }
@@ -853,7 +867,7 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
     } finally {
       if (!isStaleGeneration(hostGenRef.current, hostGen)) setCheckingUpdate(false);
     }
-  }, [runCheckUpdate, toast]);
+  }, [runCheckUpdate, t, toast]);
 
   const handleApplyUpdate = useCallback(async () => {
     const hostGen = hostGenRef.current;
@@ -909,7 +923,7 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
       applyRefreshedSnapshot(res.settings);
       if (res.ok) {
         setRefreshMessage(res.message);
-        toast.show("Integrations refreshed", { variant: "success" });
+        toast.show(t("toast.integrationsRefreshed"), { variant: "success" });
       } else {
         setRefreshError(res.message);
         toast.error(res.message);
@@ -925,7 +939,7 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
         setBusy(false);
       }
     }
-  }, [applyRefreshedSnapshot, runRefreshIntegrations, toast]);
+  }, [applyRefreshedSnapshot, runRefreshIntegrations, t, toast]);
 
   if (loading && !snapshot) {
     return <Loading />;
@@ -936,13 +950,13 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
   if (loadError) {
     return (
       <ScrollView contentContainerStyle={{ padding: contentPadding, gap: 16 }}>
-        <SettingsSection title={`Next prompt (${host.label})`}>
+        <SettingsSection title={t("status.pluginSectionTitle", { host: host.label })}>
           <SettingsCard>
             <SettingsAction
-              label="Failed to load settings"
-              hint={`Could not reach the Next prompt plugin on ${host.label}.`}
+              label={t("error.loadTitle")}
+              hint={t("error.loadHint", { host: host.label })}
               error={loadError}
-              actionLabel="Retry"
+              actionLabel={t("common.retry")}
               disabled={loading}
               onPress={() => void loadSnapshot()}
             />
@@ -955,29 +969,29 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
   if (snapshot?.cliState === "missing") {
     return (
       <ScrollView contentContainerStyle={{ padding: contentPadding, gap: 16 }}>
-        <SettingsSection title={`Next prompt (${host.label})`}>
+        <SettingsSection title={t("status.pluginSectionTitle", { host: host.label })}>
           <SettingsCard>
             <SettingsRow
-              label="next-prompt CLI not installed"
-              hint={`This plugin runs the next-prompt CLI on ${host.label}. Install it on that machine, then tap Refresh and configure your API key right here.`}
+              label={t("error.missingTitle")}
+              hint={t("error.missingHint", { host: host.label })}
               error={snapshot.error}
             />
             <SettingsAction
-              label="macOS (Homebrew)"
+              label={t("error.missingHomebrew")}
               hint={HOMEBREW_INSTALL_CMD}
-              actionLabel="Copy"
-              onPress={() => void handleCopy(HOMEBREW_INSTALL_CMD, "Homebrew command")}
+              actionLabel={t("common.copy")}
+              onPress={() => void handleCopy(HOMEBREW_INSTALL_CMD, t("toast.labelHomebrew"))}
             />
             <SettingsAction
-              label="Linux / Windows / Releases"
+              label={t("error.missingReleases")}
               hint={RELEASES_URL}
-              actionLabel="Copy URL"
-              onPress={() => void handleCopy(RELEASES_URL, "Releases URL")}
+              actionLabel={t("common.copyUrl")}
+              onPress={() => void handleCopy(RELEASES_URL, t("toast.labelReleases"))}
             />
             <SettingsAction
-              label="Check again"
-              hint="Re-check after installing next-prompt on this host."
-              actionLabel="Refresh"
+              label={t("error.missingCheckAgain")}
+              hint={t("error.missingCheckAgainHint")}
+              actionLabel={t("common.refresh")}
               disabled={loading}
               onPress={() => void loadSnapshot()}
             />
@@ -990,21 +1004,23 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
   if (snapshot?.cliState === "outdated" || snapshot?.cliState === "error" || !status) {
     return (
       <ScrollView contentContainerStyle={{ padding: contentPadding, gap: 16 }}>
-        <SettingsSection title={`Next prompt (${host.label})`}>
+        <SettingsSection title={t("status.pluginSectionTitle", { host: host.label })}>
           <SettingsCard>
             <SettingsAction
               label={
                 snapshot?.cliState === "outdated"
-                  ? `Upgrade next-prompt CLI (${snapshot.version || "older version"})`
-                  : "Configuration error"
+                  ? t("error.outdatedTitle", {
+                      version: snapshot.version || t("error.outdatedVersionFallback"),
+                    })
+                  : t("error.configTitle")
               }
               hint={
                 snapshot?.cliState === "outdated"
-                  ? "Upgrade next-prompt on this host to configure API keys from Paseo, or run `next-prompt setup` in a terminal."
-                  : `Check config.json on ${host.label} and retry.`
+                  ? t("error.outdatedHint")
+                  : t("error.configHint", { host: host.label })
               }
-              error={snapshot?.error || "Unknown error"}
-              actionLabel="Refresh"
+              error={snapshot?.error || t("error.unknown")}
+              actionLabel={t("common.refresh")}
               disabled={loading}
               onPress={() => void loadSnapshot()}
             />
@@ -1015,10 +1031,77 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
   }
 
   const statusHeadline = !status.configured
-    ? "Not configured"
+    ? t("status.notConfigured")
     : status.paused
-      ? "Paused"
-      : "Ready";
+      ? t("status.paused")
+      : t("status.ready");
+
+  const statusModelSummary =
+    status.models.length === 0
+      ? t("status.noModel")
+      : status.models_env
+        ? t("status.overriddenBy", { chain: status.models.join(" → "), env: status.models_env })
+        : status.models.join(" → ");
+
+  const localizedKeyHint = (() => {
+    if (!providerInfo) return t("form.keyHintDefault");
+    if (providerInfo.key_source === "config") return t("form.keyHintSaved");
+    if (providerInfo.key_source.startsWith("env:")) {
+      return t("form.keyHintEnv", { env: providerInfo.key_source.slice(4) });
+    }
+    if (providerInfo.key_source === "default") return t("form.keyHintGateway");
+    if (provider === "ollama") return t("form.keyHintOllama");
+    if (providerInfo.api_key_envs.length > 0) {
+      return t("form.keyHintMissingEnv", { envs: providerInfo.api_key_envs.join(" / ") });
+    }
+    return t("form.keyHintOptional");
+  })();
+
+  const localizedDriftHint = (() => {
+    const parts: string[] = [];
+    if (status.runtime_status && REFRESHABLE_DRIFT_STATES.has(status.runtime_status)) {
+      parts.push(t("status.refreshPartRuntime", { status: status.runtime_status }));
+    }
+    if (status.herdr_status && REFRESHABLE_DRIFT_STATES.has(status.herdr_status)) {
+      parts.push(t("status.refreshPartHerdr", { status: status.herdr_status }));
+    }
+    if (parts.length > 0) {
+      return t("status.refreshDriftHint", { parts: parts.join(", ") });
+    }
+    return t("status.refreshFallbackHint");
+  })();
+
+  const localizedUpdateHint = (() => {
+    if (!updateInfo) return t("status.updateHintIdle");
+    switch (updateInfo.status) {
+      case "up_to_date":
+        return t("status.updateHintUpToDate", {
+          version: updateInfo.current,
+          origin: updateInfo.install_origin,
+        });
+      case "update_available":
+        return updateInfo.can_self_update
+          ? t("status.updateHintAvailableSelf", {
+              current: updateInfo.current,
+              latest: updateInfo.latest,
+            })
+          : t("status.updateHintAvailableOther", {
+              current: updateInfo.current,
+              latest: updateInfo.latest,
+              origin: updateInfo.install_origin,
+            });
+      case "dev_build":
+        return t("status.updateHintDev", {
+          raw: updateInfo.current_raw,
+          latest: updateInfo.latest,
+        });
+      case "ahead":
+        return t("status.updateHintAhead", {
+          current: updateInfo.current,
+          latest: updateInfo.latest,
+        });
+    }
+  })();
 
   const currentClaudePolicy: ClaudeNativePolicy =
     status.native_claude_origin === "config" && isClaudePolicy(status.native_claude)
@@ -1042,18 +1125,32 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
     (Boolean(baseUrl && baseUrl !== providerInfo?.default_base_url) ||
       Boolean(pinnedBaseUrl && pinnedBaseUrl !== providerInfo?.default_base_url));
 
-  const cache24h = describeCache24h(status.cache_24h);
+  const parsedCache24h = parseCache24h(status.cache_24h);
+  const cache24h = parsedCache24h
+    ? {
+        badge: parsedCache24h.badge,
+        detail:
+          parsedCache24h.preds !== undefined && parsedCache24h.avg !== undefined
+            ? t("status.cacheDetail", {
+                count: parsedCache24h.preds,
+                avg: parsedCache24h.avg.toLocaleString(locale),
+              })
+            : parsedCache24h.rawDetail || t("status.cacheFallbackDetail"),
+      }
+    : null;
   const statusToneColor = !status.configured
     ? theme.colors.statusDanger
     : status.paused
       ? theme.colors.statusWarning
       : theme.colors.statusSuccess;
-  const cliVersionLabel = status.version ? `CLI v${status.version.replace(/^v/, "")}` : null;
+  const cliVersionLabel = status.version
+    ? t("status.cliVersion", { version: status.version.replace(/^v/, "") })
+    : null;
 
   return (
     <ScrollView contentContainerStyle={{ padding: contentPadding, gap: 16 }}>
       <SettingsSection
-        title={`Status (${host.label})`}
+        title={t("status.sectionTitle", { host: host.label })}
         trailing={
           cliVersionLabel ? (
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
@@ -1064,8 +1161,8 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
       >
         <SettingsCard>
           <SettingsRow
-            label="Active model"
-            hint={describeStatusModelSummary(status)}
+            label={t("status.activeModel")}
+            hint={statusModelSummary}
             error={status.config_error || null}
           >
             <StatusPill
@@ -1077,7 +1174,7 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
             />
           </SettingsRow>
           {cache24h ? (
-            <SettingsRow label="Prompt cache (24h)" hint={cache24h.detail}>
+            <SettingsRow label={t("status.cacheTitle")} hint={cache24h.detail}>
               <Text
                 style={{
                   color: theme.colors.foregroundMuted,
@@ -1091,79 +1188,79 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
             </SettingsRow>
           ) : null}
           <SettingsSwitch
-            label="Enable suggestions"
+            label={t("status.enableLabel")}
             hint={
               status.pause_env
-                ? `Paused via environment variable ${status.pause_env} on ${host.label}.`
-                : "Show a one-tap next-prompt suggestion above the composer after each agent turn."
+                ? t("status.pausedEnvHint", { env: status.pause_env, host: host.label })
+                : t("status.enableHint")
             }
             value={status.enabled}
             disabled={busy || Boolean(status.pause_env)}
             onValueChange={(next) => void handleToggle(next)}
           />
           <SettingsAction
-            label="Test current model"
-            hint={probeMessage ?? "Send one short test prediction to verify latency and credentials."}
+            label={t("status.testLabel")}
+            hint={probeMessage ?? t("status.testHint")}
             error={probeError}
-            actionLabel={busy ? "Testing..." : "Test"}
+            actionLabel={busy ? t("common.testing") : t("common.test")}
             disabled={busy || !status.configured}
             onPress={() => void handleProbe()}
           />
           {hasRefreshableDrift(status) ? (
             <SettingsAction
-              label="Refresh integrations"
-              hint={refreshMessage ?? describeDriftHint(status)}
+              label={t("status.refreshLabel")}
+              hint={refreshMessage ?? localizedDriftHint}
               error={refreshError}
-              actionLabel={refreshingIntegrations ? "Refreshing..." : "Refresh"}
+              actionLabel={refreshingIntegrations ? t("common.refreshing") : t("common.refresh")}
               disabled={busy || refreshingIntegrations}
               onPress={() => void handleRefreshIntegrations()}
             />
           ) : null}
           <SettingsAction
-            label="Updates"
-            hint={updateMessage ?? describeUpdateHint(updateInfo, status.version)}
+            label={t("status.updatesLabel")}
+            hint={updateMessage ?? localizedUpdateHint}
             error={updateError}
-            actionLabel={checkingUpdate ? "Checking..." : "Check"}
+            actionLabel={checkingUpdate ? t("common.checking") : t("common.check")}
             disabled={busy || checkingUpdate || applyingUpdate}
             onPress={() => void handleCheckUpdate()}
           />
           {updateInfo?.status === "update_available" ? (
             updateInfo.can_self_update ? (
               <SettingsAction
-                label={`Install ${updateInfo.latest}`}
-                hint="Download verified release binary, replace in place, and refresh installed integrations."
-                actionLabel={applyingUpdate ? "Updating..." : "Update"}
+                label={t("status.installLabel", { version: updateInfo.latest })}
+                hint={t("status.installHint")}
+                actionLabel={applyingUpdate ? t("common.updating") : t("common.update")}
                 disabled={busy || applyingUpdate || checkingUpdate}
                 onPress={() => void handleApplyUpdate()}
               />
             ) : (
               <SettingsAction
-                label="Upgrade command"
+                label={t("status.upgradeCmdLabel")}
                 hint={updateInfo.upgrade_command}
-                actionLabel="Copy"
+                actionLabel={t("common.copy")}
                 disabled={busy}
-                onPress={() => void handleCopy(updateInfo.upgrade_command, "upgrade command")}
+                onPress={() => void handleCopy(updateInfo.upgrade_command, t("toast.labelUpgradeCmd"))}
               />
             )
           ) : null}
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title="Model & API key">
+      <SettingsSection title={t("form.sectionTitle")}>
         <SettingsCard>
           <SettingsSelect
-            label="Provider"
-            hint="Choose where next-prompt sends prediction requests."
+            label={t("form.providerLabel")}
+            hint={t("form.providerHint")}
             value={provider}
             options={providerOptions}
             disabled={busy}
             onValueChange={handleProviderChange}
           />
           <StackedTextField
-            label="API key"
-            hint={describeKeyHint(providerInfo, provider)}
+            label={t("form.apiKeyLabel")}
+            hint={localizedKeyHint}
             value={apiKey}
-            placeholder={preset.needsApiKey ? "Paste API key (sk-...)" : ""}
+            placeholder={preset.needsApiKey ? t("form.apiKeyPlaceholder") : ""}
             secureTextEntry={true}
             disabled={busy || clearApiKey}
             theme={theme}
@@ -1174,11 +1271,9 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
           />
           {providerInfo?.has_saved_key || originChanged ? (
             <SettingsSwitch
-              label={providerInfo?.has_saved_key ? "Clear saved API key" : "Proceed without API key"}
+              label={providerInfo?.has_saved_key ? t("form.clearKeyLabel") : t("form.proceedNoKeyLabel")}
               hint={
-                providerInfo?.has_saved_key
-                  ? "Remove the stored key for this provider when saving."
-                  : "Required when changing to a different host without entering an API key."
+                providerInfo?.has_saved_key ? t("form.clearKeyHint") : t("form.proceedNoKeyHint")
               }
               value={clearApiKey}
               disabled={busy}
@@ -1192,13 +1287,13 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
           ) : null}
           <View style={{ paddingHorizontal: 16, paddingVertical: 16, gap: 12 }}>
             <View style={{ gap: 4 }}>
-              <Text style={{ color: theme.colors.foreground, fontSize: 14 }}>Models</Text>
+              <Text style={{ color: theme.colors.foreground, fontSize: 14 }}>{t("form.modelsLabel")}</Text>
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
                 {status.models_env
-                  ? `Note: ${status.models_env} is set on ${host.label} and overrides the saved model until unset.`
+                  ? t("form.modelsEnvHint", { env: status.models_env, host: host.label })
                   : fetchingModels
-                    ? "Loading models from provider..."
-                    : "Tried top to bottom; the first model that answers is used."}
+                    ? t("form.modelsLoading")
+                    : t("form.modelsHint")}
               </Text>
               {modelsError ? (
                 <Text style={{ color: theme.colors.statusDanger, fontSize: 12, lineHeight: 16 }}>
@@ -1230,7 +1325,7 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
                 >
                   <Pressable
                     accessibilityRole="button"
-                    accessibilityLabel={`Change ${slotRoleLabel(idx)} model`}
+                    accessibilityLabel={t("form.a11yChangeModel", { role: roleLabel(idx) })}
                     disabled={busy}
                     onPress={() => {
                       setModelSearch("");
@@ -1264,14 +1359,14 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
                     <Text
                       style={{ color: theme.colors.foregroundMuted, fontSize: 12, flexShrink: 0 }}
                     >
-                      {idx === 0 ? "Primary" : "Fallback"}
+                      {idx === 0 ? t("form.rolePrimary") : t("form.roleFallback")}
                     </Text>
                   </Pressable>
                   {modelState.models.length > 1 ? (
                     <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
                       <Pressable
                         accessibilityRole="button"
-                        accessibilityLabel={`Move ${entry} up`}
+                        accessibilityLabel={t("form.a11yMoveUp", { model: entry })}
                         disabled={busy || idx === 0}
                         onPress={() => updateModelState(moveUnifiedModel(modelState, idx, -1))}
                         style={({ pressed, hovered }) => ({
@@ -1285,7 +1380,7 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
                       </Pressable>
                       <Pressable
                         accessibilityRole="button"
-                        accessibilityLabel={`Move ${entry} down`}
+                        accessibilityLabel={t("form.a11yMoveDown", { model: entry })}
                         disabled={busy || idx === modelState.models.length - 1}
                         onPress={() => updateModelState(moveUnifiedModel(modelState, idx, 1))}
                         style={({ pressed, hovered }) => ({
@@ -1299,7 +1394,7 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
                       </Pressable>
                       <Pressable
                         accessibilityRole="button"
-                        accessibilityLabel={`Remove ${entry}`}
+                        accessibilityLabel={t("form.a11yRemove", { model: entry })}
                         disabled={busy}
                         onPress={() => updateModelState(removeUnifiedModel(modelState, idx))}
                         style={({ pressed, hovered }) => ({
@@ -1317,7 +1412,7 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
               ))}
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="Add fallback model"
+                accessibilityLabel={t("form.a11yAddFallback")}
                 disabled={busy}
                 onPress={() => {
                   setModelSearch("");
@@ -1337,17 +1432,17 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
               >
                 <Icon name="Plus" size={14} color={theme.colors.accent} />
                 <Text style={{ color: theme.colors.accent, fontSize: 13, fontWeight: "500" }}>
-                  {modelState.models.length === 0 ? "Select model" : "Add fallback"}
+                  {modelState.models.length === 0 ? t("form.selectModel") : t("form.addFallback")}
                 </Text>
               </Pressable>
             </View>
           </View>
           <SettingsSwitch
-            label="Skip reasoning"
+            label={t("form.skipReasoningLabel")}
             hint={
               modelState.reasoningMode === "mixed"
-                ? "Mixed saved config — flip to apply :nothink consistently to every model."
-                : "Appends :nothink to every model for lower latency."
+                ? t("form.skipReasoningMixedHint")
+                : t("form.skipReasoningHint")
             }
             value={modelState.reasoningMode === "off"}
             disabled={busy}
@@ -1355,27 +1450,23 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
           />
           {fetchedModels.length === 0 && !fetchingModels ? (
             <SettingsAction
-              label="Fetch models"
-              hint="Load available model IDs from the provider using saved or environment credentials."
-              actionLabel="Fetch"
+              label={t("form.fetchModelsLabel")}
+              hint={t("form.fetchModelsHint")}
+              actionLabel={t("common.fetch")}
               disabled={busy}
               onPress={() => void handleFetchModels()}
             />
           ) : null}
           <StackedTextField
-            label="Base URL"
+            label={t("form.baseUrlLabel")}
             hint={
               provider === "custom"
-                ? "Required. Full API base URL (for example https://api.example.com/v1)."
+                ? t("form.baseUrlHintCustom")
                 : displayedDefaultUrl
-                  ? "Optional override."
-                  : "Optional custom endpoint base URL."
+                  ? t("form.baseUrlHintOverride")
+                  : t("form.baseUrlHintOptional")
             }
-            error={
-              hasMalformedSavedUrl
-                ? "Saved Base URL in config.json is invalid; enter a valid http(s) URL or save to reset."
-                : null
-            }
+            error={hasMalformedSavedUrl ? t("form.baseUrlInvalid") : null}
             value={baseUrl}
             placeholder={displayedDefaultUrl || "https://api.example.com/v1"}
             disabled={busy}
@@ -1389,9 +1480,9 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
           />
           {canResetBaseUrl && providerInfo?.default_base_url ? (
             <SettingsAction
-              label="Reset Base URL to default"
-              hint={`Restore ${providerInfo.default_base_url} in the Base URL field before saving.`}
-              actionLabel="Reset"
+              label={t("form.resetBaseUrlLabel")}
+              hint={t("form.resetBaseUrlHint", { url: providerInfo.default_base_url })}
+              actionLabel={t("common.reset")}
               disabled={busy}
               onPress={() => {
                 const defUrl = providerInfo.default_base_url;
@@ -1403,10 +1494,10 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
           ) : null}
           {showProtocolSelect ? (
             <SettingsSelect
-              label="Protocol"
-              hint="Wire API format used by this endpoint."
+              label={t("form.protocolLabel")}
+              hint={t("form.protocolHint")}
               value={protocol}
-              options={PROTOCOL_OPTIONS}
+              options={protocolOptions}
               disabled={busy}
               onValueChange={(next) => {
                 if (isProtocolId(next)) setProtocol(next);
@@ -1415,26 +1506,26 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
           ) : null}
           {provider === "custom" ? (
             <SettingsSwitch
-              label="Dual auth headers"
-              hint="Send both Authorization Bearer and x-api-key headers."
+              label={t("form.dualAuthLabel")}
+              hint={t("form.dualAuthHint")}
               value={dualAuth}
               disabled={busy}
               onValueChange={setDualAuth}
             />
           ) : null}
           <SettingsAction
-            label="Save"
-            hint={saveMessage ?? "Tests the model first and saves to owner-only config.json (0600)."}
+            label={t("form.saveLabel")}
+            hint={saveMessage ?? t("form.saveHint")}
             error={saveError}
-            actionLabel={busy ? "Saving..." : "Save"}
+            actionLabel={busy ? t("common.saving") : t("common.save")}
             disabled={busy}
             onPress={() => void handleSave(false)}
           />
           {showSaveWithoutTest ? (
             <SettingsAction
-              label="Save without testing"
-              hint="Write settings even though the live probe failed."
-              actionLabel="Save anyway"
+              label={t("form.saveAnywayLabel")}
+              hint={t("form.saveAnywayHint")}
+              actionLabel={t("common.saveAnyway")}
               disabled={busy}
               onPress={() => void handleSave(true)}
             />
@@ -1442,13 +1533,13 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title={`Native suggestions (global on ${host.label})`}>
+      <SettingsSection title={t("native.sectionTitle", { host: host.label })}>
         <SettingsCard>
           <SettingsSelect
-            label="Claude Code policy (global)"
-            hint="Applies to Claude across Paseo, CLI hooks, and shims on this host (writes native_suggestions.claude). Default shows suggestions in Paseo and respects native suggestions in Claude CLI."
+            label={t("native.claudeLabel")}
+            hint={t("native.claudeHint")}
             value={currentClaudePolicy}
-            options={CLAUDE_POLICY_OPTIONS}
+            options={claudePolicyOptions}
             disabled={busy}
             onValueChange={(next) => void handleClaudePolicyChange(next)}
           />
@@ -1462,11 +1553,11 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
         title={
           modelPickerTarget?.kind === "replace"
             ? modelPickerTarget.index === 0
-              ? "Primary model"
-              : `Fallback ${modelPickerTarget.index}`
+              ? t("form.modalPrimaryTitle")
+              : t("form.modalFallbackTitle", { index: modelPickerTarget.index })
             : modelState.models.length === 0
-              ? "Primary model"
-              : `Fallback ${modelState.models.length}`
+              ? t("form.modalPrimaryTitle")
+              : t("form.modalFallbackTitle", { index: modelState.models.length })
         }
         query={modelSearch}
         onChangeQuery={setModelSearch}
