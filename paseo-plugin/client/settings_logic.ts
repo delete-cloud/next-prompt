@@ -42,6 +42,127 @@ export function composeModelValue(base: string, nothink: boolean): string {
   return trimmed.endsWith(":nothink") ? trimmed.slice(0, -":nothink".length).trim() : trimmed;
 }
 
+export type ReasoningMode = "off" | "on" | "mixed";
+
+export interface UnifiedModelState {
+  models: string[];
+  rawModels: string[];
+  reasoningMode: ReasoningMode;
+}
+
+export function stripNothinkSuffix(rawId: string): string {
+  const trimmed = rawId.trim();
+  if (trimmed.endsWith(":nothink")) {
+    return trimmed.slice(0, -":nothink".length).trim();
+  }
+  return trimmed;
+}
+
+export function deriveUnifiedModelState(rawModel: string): UnifiedModelState {
+  const rawEntries = rawModel
+    .split(",")
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (rawEntries.length === 0) {
+    return { models: [], rawModels: [], reasoningMode: "off" };
+  }
+  const models: string[] = [];
+  const rawModels: string[] = [];
+  const seen = new Set<string>();
+  let withNothink = 0;
+  let withoutNothink = 0;
+  for (const entry of rawEntries) {
+    const bare = stripNothinkSuffix(entry);
+    if (!bare || seen.has(bare)) continue;
+    seen.add(bare);
+    models.push(bare);
+    rawModels.push(entry);
+    if (entry.endsWith(":nothink")) withNothink += 1;
+    else withoutNothink += 1;
+  }
+  const reasoningMode: ReasoningMode =
+    withNothink > 0 && withoutNothink > 0 ? "mixed" : withNothink > 0 ? "off" : "on";
+  return { models, rawModels, reasoningMode };
+}
+
+export function composeUnifiedModelValue(state: UnifiedModelState): string {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < state.models.length; i += 1) {
+    const bare = stripNothinkSuffix(state.models[i] ?? "");
+    if (!bare || seen.has(bare)) continue;
+    seen.add(bare);
+    if (state.reasoningMode === "mixed") {
+      const raw = (state.rawModels[i] ?? "").trim();
+      out.push(raw && stripNothinkSuffix(raw) === bare ? raw : bare);
+    } else if (state.reasoningMode === "off") {
+      out.push(`${bare}:nothink`);
+    } else {
+      out.push(bare);
+    }
+  }
+  return out.join(", ");
+}
+
+export function replaceUnifiedModel(
+  state: UnifiedModelState,
+  index: number,
+  nextId: string,
+): UnifiedModelState {
+  const bare = stripNothinkSuffix(nextId);
+  if (!bare) return state;
+  const models = [...state.models];
+  const rawModels = [...state.rawModels];
+  const prevRaw = rawModels[index] ?? "";
+  const preserveSuffix = state.reasoningMode === "mixed" && prevRaw.endsWith(":nothink");
+  models[index] = bare;
+  rawModels[index] = state.reasoningMode === "off" || preserveSuffix ? `${bare}:nothink` : bare;
+  return { ...state, models, rawModels };
+}
+
+export function appendUnifiedModel(state: UnifiedModelState, nextId: string): UnifiedModelState {
+  const bare = stripNothinkSuffix(nextId);
+  if (!bare || state.models.includes(bare)) return state;
+  const rawEntry = state.reasoningMode === "off" ? `${bare}:nothink` : bare;
+  return {
+    ...state,
+    models: [...state.models, bare],
+    rawModels: [...state.rawModels, rawEntry],
+  };
+}
+
+export function removeUnifiedModel(state: UnifiedModelState, index: number): UnifiedModelState {
+  if (state.models.length <= 1) return state;
+  const models = state.models.filter((_, i) => i !== index);
+  const rawModels = state.rawModels.filter((_, i) => i !== index);
+  return { ...state, models, rawModels };
+}
+
+export function moveUnifiedModel(
+  state: UnifiedModelState,
+  index: number,
+  delta: -1 | 1,
+): UnifiedModelState {
+  return {
+    ...state,
+    models: moveChainItem(state.models, index, delta),
+    rawModels: moveChainItem(state.rawModels, index, delta),
+  };
+}
+
+export function setUnifiedReasoningOff(
+  state: UnifiedModelState,
+  skipReasoning: boolean,
+): UnifiedModelState {
+  const reasoningMode: ReasoningMode = skipReasoning ? "off" : "on";
+  const rawModels = state.models.map((bare) => (skipReasoning ? `${bare}:nothink` : bare));
+  return { ...state, reasoningMode, rawModels };
+}
+
+export function slotRoleLabel(index: number): string {
+  return index === 0 ? "Primary" : `Fallback ${index}`;
+}
+
 export function parseModelChain(rawModel: string): string[] {
   const parts = rawModel
     .split(",")

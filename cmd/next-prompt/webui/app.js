@@ -3,23 +3,33 @@ import {
   INVALID_URL_SENTINEL,
   PROTOCOL_OPTIONS,
   PROVIDER_PRESETS,
+  appendUnifiedModel,
   buildSaveRequest,
+  composeUnifiedModelValue,
+  deriveUnifiedModelState,
   describeIntegrationDrift,
   describeKeyHint,
   describeKeySource,
   describeStatusHint,
   describeUpdateApplyResult,
   describeUpdateCheck,
+  filterModelChoices,
   hasOriginChange,
   hasRefreshableDrift,
   initialFormForProvider,
+  moveUnifiedModel,
   presetFor,
   providerInfo,
   readSessionToken,
   reconcileClearApiKey,
   reconcileClearApiKeyOnRefresh,
   reconcileUpdateCheckWithStatus,
+  removeUnifiedModel,
+  replaceUnifiedModel,
   selectableModelChoices,
+  setUnifiedReasoningOff,
+  slotRoleLabel,
+  stripNothinkSuffix,
   stripProviderPrefix,
 } from "./logic.js";
 
@@ -44,6 +54,9 @@ const state = {
   status: null,
   provider: "deepseek",
   pinnedBaseUrl: "",
+  modelState: deriveUnifiedModelState("deepseek-chat:nothink"),
+  fetchedModels: [],
+  modelPickerTarget: null,
   busy: false,
   providerGen: 0,
   stopped: false,
@@ -107,7 +120,10 @@ function setBusy(busy) {
   )) {
     el.disabled = busy || state.stopped;
   }
-  if (!busy && !state.stopped) syncVisibility();
+  if (!busy && !state.stopped) {
+    renderModelList();
+    syncVisibility();
+  }
 }
 
 function fillSelect(select, options, value) {
@@ -248,18 +264,256 @@ function renderUpdates() {
   el.hidden = !message;
 }
 
+function modelChoices() {
+  const out = [];
+  const seen = new Set();
+  for (const m of state.fetchedModels) {
+    const bare = stripNothinkSuffix(stripProviderPrefix([m.id], state.provider));
+    if (!bare || seen.has(bare)) continue;
+    seen.add(bare);
+    out.push({ id: bare, display_name: m.display_name || "" });
+  }
+  for (const bare of state.modelState.models) {
+    if (!bare || seen.has(bare)) continue;
+    seen.add(bare);
+    out.push({ id: bare, display_name: "" });
+  }
+  return out;
+}
+
+function renderModelList() {
+  const list = $("model-list");
+  const { models, reasoningMode } = state.modelState;
+  const rows = [];
+  for (let idx = 0; idx < models.length; idx += 1) {
+    const entry = models[idx];
+    const row = document.createElement("div");
+    row.className = "model-row";
+
+    const mainBtn = document.createElement("button");
+    mainBtn.type = "button";
+    mainBtn.className = "model-row-main";
+    mainBtn.disabled = state.busy || state.stopped;
+    mainBtn.addEventListener("click", () => openModelPicker({ kind: "replace", index: idx }));
+
+    const idxSpan = document.createElement("span");
+    idxSpan.className = "model-row-idx";
+    idxSpan.textContent = String(idx + 1);
+
+    const idSpan = document.createElement("span");
+    idSpan.className = "model-row-id";
+    idSpan.textContent = entry;
+
+    const roleSpan = document.createElement("span");
+    roleSpan.className = "model-row-role";
+    roleSpan.textContent = idx === 0 ? "Primary" : "Fallback";
+
+    mainBtn.append(idxSpan, idSpan, roleSpan);
+    row.append(mainBtn);
+
+    if (models.length > 1) {
+      const actions = document.createElement("div");
+      actions.className = "model-row-actions";
+
+      const upBtn = document.createElement("button");
+      upBtn.type = "button";
+      upBtn.className = "icon-btn";
+      upBtn.textContent = "↑";
+      upBtn.setAttribute("aria-label", `Move ${entry} up`);
+      upBtn.disabled = state.busy || state.stopped || idx === 0;
+      upBtn.addEventListener("click", () => {
+        state.modelState = moveUnifiedModel(state.modelState, idx, -1);
+        renderModelList();
+      });
+
+      const downBtn = document.createElement("button");
+      downBtn.type = "button";
+      downBtn.className = "icon-btn";
+      downBtn.textContent = "↓";
+      downBtn.setAttribute("aria-label", `Move ${entry} down`);
+      downBtn.disabled = state.busy || state.stopped || idx === models.length - 1;
+      downBtn.addEventListener("click", () => {
+        state.modelState = moveUnifiedModel(state.modelState, idx, 1);
+        renderModelList();
+      });
+
+      const rmBtn = document.createElement("button");
+      rmBtn.type = "button";
+      rmBtn.className = "icon-btn";
+      rmBtn.textContent = "×";
+      rmBtn.setAttribute("aria-label", `Remove ${entry}`);
+      rmBtn.disabled = state.busy || state.stopped;
+      rmBtn.addEventListener("click", () => {
+        state.modelState = removeUnifiedModel(state.modelState, idx);
+        renderModelList();
+      });
+
+      actions.append(upBtn, downBtn, rmBtn);
+      row.append(actions);
+    }
+
+    rows.push(row);
+  }
+
+  const addBtn = document.createElement("button");
+  addBtn.type = "button";
+  addBtn.className = "model-add-btn";
+  addBtn.disabled = state.busy || state.stopped;
+  addBtn.textContent = models.length === 0 ? "+ Select model" : "+ Add fallback";
+  addBtn.addEventListener("click", () => openModelPicker({ kind: "add" }));
+  rows.push(addBtn);
+
+  list.replaceChildren(...rows);
+
+  const skipBox = $("skip-reasoning");
+  skipBox.checked = reasoningMode === "off";
+  skipBox.indeterminate = reasoningMode === "mixed";
+  skipBox.disabled = state.busy || state.stopped;
+  $("skip-reasoning-hint").textContent =
+    reasoningMode === "mixed"
+      ? "Mixed saved config — toggle to apply :nothink consistently to every model."
+      : "Appends :nothink to every model for lower latency.";
+}
+
+function openModelPicker(target) {
+  if (state.busy || state.stopped) return;
+  state.modelPickerTarget = target;
+  const modal = $("model-modal");
+  $("model-modal-title").textContent =
+    target.kind === "replace"
+      ? slotRoleLabel(target.index)
+      : state.modelState.models.length === 0
+        ? "Primary model"
+        : `Fallback ${state.modelState.models.length}`;
+  $("model-search").value = "";
+  renderModelModalList();
+  modal.showModal();
+  $("model-search").focus();
+}
+
+function closeModelPicker() {
+  state.modelPickerTarget = null;
+  const modal = $("model-modal");
+  if (modal.open) modal.close();
+}
+
+function commitModelPick(modelId) {
+  const target = state.modelPickerTarget;
+  if (!target) return;
+  if (target.kind === "replace") {
+    state.modelState = replaceUnifiedModel(state.modelState, target.index, modelId);
+  } else {
+    state.modelState = appendUnifiedModel(state.modelState, modelId);
+  }
+  closeModelPicker();
+  renderModelList();
+}
+
+function renderModelModalList() {
+  const target = state.modelPickerTarget;
+  const targetIndex = target?.kind === "replace" ? target.index : null;
+  const typedId = stripNothinkSuffix($("model-search").value);
+  const filtered = filterModelChoices(modelChoices(), typedId);
+  const exactMatch = Boolean(typedId && filtered.some((item) => item.id.toLowerCase() === typedId.toLowerCase()));
+  const typedUsedAt = typedId
+    ? state.modelState.models.findIndex((id, idx) => id === typedId && idx !== targetIndex)
+    : -1;
+
+  const nodes = [];
+  if (typedId && !exactMatch) {
+    const customBtn = document.createElement("button");
+    customBtn.type = "button";
+    customBtn.className = "modal-item is-custom";
+    customBtn.disabled = typedUsedAt >= 0;
+    const textWrap = document.createElement("span");
+    textWrap.className = "modal-item-text";
+    const idEl = document.createElement("span");
+    idEl.className = "modal-item-id";
+    idEl.textContent = `Use "${typedId}"`;
+    textWrap.append(idEl);
+    customBtn.append(textWrap);
+    if (typedUsedAt >= 0) {
+      const tag = document.createElement("span");
+      tag.className = "modal-item-tag";
+      tag.textContent = slotRoleLabel(typedUsedAt);
+      customBtn.append(tag);
+    } else {
+      const enter = document.createElement("span");
+      enter.className = "modal-item-tag";
+      enter.textContent = "↵";
+      customBtn.append(enter);
+      customBtn.addEventListener("click", () => commitModelPick(typedId));
+    }
+    nodes.push(customBtn);
+  }
+
+  for (const item of filtered) {
+    const usedAt = state.modelState.models.indexOf(item.id);
+    const isCurrent = targetIndex !== null && usedAt === targetIndex;
+    const isTaken = usedAt >= 0 && !isCurrent;
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = isCurrent ? "modal-item is-selected" : "modal-item";
+    btn.disabled = isTaken;
+
+    const textWrap = document.createElement("span");
+    textWrap.className = "modal-item-text";
+    const idEl = document.createElement("span");
+    idEl.className = "modal-item-id";
+    idEl.textContent = item.id;
+    textWrap.append(idEl);
+    if (item.display_name && item.display_name !== item.id) {
+      const subEl = document.createElement("span");
+      subEl.className = "modal-item-sub";
+      subEl.textContent = item.display_name;
+      textWrap.append(subEl);
+    }
+    btn.append(textWrap);
+
+    if (isCurrent) {
+      const chk = document.createElement("span");
+      chk.className = "modal-item-check";
+      chk.textContent = "✓";
+      btn.append(chk);
+    } else if (isTaken) {
+      const tag = document.createElement("span");
+      tag.className = "modal-item-tag";
+      tag.textContent = slotRoleLabel(usedAt);
+      btn.append(tag);
+    }
+    if (!isTaken) {
+      btn.addEventListener("click", () => commitModelPick(item.id));
+    }
+    nodes.push(btn);
+  }
+
+  if (nodes.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "modal-empty";
+    empty.textContent = typedId
+      ? "No matching model in the fetched list."
+      : "No fetched models yet. Type a model ID above to use it.";
+    nodes.push(empty);
+  }
+
+  $("model-modal-list").replaceChildren(...nodes);
+}
+
 function loadForm(provider) {
   const form = initialFormForProvider(provider, state.status);
   state.provider = provider;
   state.pinnedBaseUrl = form.pinnedBaseUrl;
+  state.modelState = deriveUnifiedModelState(form.model);
+  state.fetchedModels = [];
+  closeModelPicker();
   $("editor-title").textContent = presetFor(provider).label;
-  $("model").value = form.model;
   $("base-url").value = form.baseUrl;
   $("protocol").value = form.protocol;
   $("dual-auth").checked = form.dualAuth;
   $("api-key").value = "";
   $("clear-key").checked = false;
-  $("model-picker").hidden = true;
+  renderModelList();
   syncVisibility();
 }
 
@@ -328,7 +582,7 @@ async function save(skipProbe) {
   const built = buildSaveRequest({
     provider: state.provider,
     status: state.status,
-    model: $("model").value,
+    model: composeUnifiedModelValue(state.modelState),
     baseUrl: $("base-url").value,
     pinnedBaseUrl: state.pinnedBaseUrl,
     protocol: $("protocol").value,
@@ -391,20 +645,18 @@ async function fetchModels() {
       return;
     }
     const choices = selectableModelChoices(res.models);
-    const picker = $("model-picker");
-    fillSelect(
-      picker,
-      [
-        { value: "", label: choices.length ? `Pick one of ${choices.length} models…` : "No models returned" },
-        ...choices.map((m) => {
-          // Same form as the model field: this provider's prefix is implied, setup re-qualifies it.
-          const id = stripProviderPrefix([m.id], provider);
-          return { value: id, label: m.display_name && m.display_name !== id ? `${id} — ${m.display_name}` : id };
-        }),
-      ],
-      "",
-    );
-    picker.hidden = false;
+    state.fetchedModels = choices;
+    if (choices.length === 0) {
+      output(
+        res.models.length > 0
+          ? "Returned model IDs were excluded because they contained credential text; type a model ID manually."
+          : "Provider returned no models.",
+        false,
+      );
+      return;
+    }
+    output(`Loaded ${choices.length} model(s). Click a model row or + Add fallback to choose.`, true);
+    if ($("model-modal").open) renderModelModalList();
   } catch (error) {
     handleError(error);
   } finally {
@@ -533,8 +785,26 @@ function wire() {
   $("save-no-probe").addEventListener("click", () => save(true));
   $("probe").addEventListener("click", probe);
   $("fetch-models").addEventListener("click", fetchModels);
-  $("model-picker").addEventListener("change", (event) => {
-    if (event.target.value) $("model").value = event.target.value;
+  $("skip-reasoning").addEventListener("change", (event) => {
+    state.modelState = setUnifiedReasoningOff(state.modelState, event.target.checked);
+    renderModelList();
+  });
+  $("model-modal-close").addEventListener("click", closeModelPicker);
+  $("model-modal").addEventListener("click", (event) => {
+    if (event.target === $("model-modal")) closeModelPicker();
+  });
+  $("model-search").addEventListener("input", renderModelModalList);
+  $("model-search").addEventListener("keydown", (event) => {
+    if (event.key !== "Enter") return;
+    event.preventDefault();
+    const targetIndex = state.modelPickerTarget?.kind === "replace" ? state.modelPickerTarget.index : null;
+    const typedId = stripNothinkSuffix($("model-search").value);
+    if (!typedId) return;
+    const usedAt = state.modelState.models.findIndex((id, idx) => id === typedId && idx !== targetIndex);
+    if (usedAt >= 0) return;
+    const filtered = filterModelChoices(modelChoices(), typedId);
+    const matched = filtered.find((item) => item.id.toLowerCase() === typedId.toLowerCase());
+    commitModelPick(matched ? matched.id : typedId);
   });
   $("base-url").addEventListener("input", () => {
     $("clear-key").checked = reconcileClearApiKey(
