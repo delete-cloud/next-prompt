@@ -81,6 +81,8 @@ function StatusPill({ label, color, backgroundColor, borderColor, showDot = fals
       style={{
         flexDirection: "row",
         alignItems: "center",
+        flexShrink: 1,
+        maxWidth: "100%",
         gap: 6,
         paddingHorizontal: 10,
         paddingVertical: 4,
@@ -91,9 +93,9 @@ function StatusPill({ label, color, backgroundColor, borderColor, showDot = fals
       }}
     >
       {showDot ? (
-        <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: color }} />
+        <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: color, flexShrink: 0 }} />
       ) : null}
-      <Text style={{ color, fontSize: 12, fontWeight: "600" }} numberOfLines={1}>
+      <Text style={{ color, fontSize: 12, fontWeight: "600", flexShrink: 1 }} numberOfLines={1}>
         {label}
       </Text>
     </View>
@@ -123,10 +125,17 @@ function StackedTextField({
   error = null,
   theme,
 }: StackedTextFieldProps) {
+  const [focused, setFocused] = useState(false);
+  const borderColor = error
+    ? theme.colors.statusDanger
+    : focused
+      ? theme.colors.accent
+      : theme.colors.border;
+
   return (
-    <View style={{ paddingHorizontal: 16, paddingVertical: 12, gap: 6 }}>
-      <View style={{ gap: 2 }}>
-        <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "500" }}>
+    <View style={{ paddingHorizontal: 16, paddingVertical: 16, gap: 12 }}>
+      <View style={{ gap: 4 }}>
+        <Text style={{ color: theme.colors.foreground, fontSize: 14 }}>
           {label}
         </Text>
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
@@ -142,18 +151,20 @@ function StackedTextField({
         autoCapitalize="none"
         autoCorrect={false}
         spellCheck={false}
+        onFocus={() => setFocused(true)}
+        onBlur={() => setFocused(false)}
         onChangeText={onChangeText}
         style={{
           width: "100%",
-          minHeight: 36,
+          minHeight: 34,
           paddingHorizontal: 12,
-          paddingVertical: 8,
+          paddingVertical: 6,
           borderRadius: 8,
           borderWidth: 1,
-          borderColor: error ? theme.colors.statusDanger : theme.colors.border,
-          backgroundColor: theme.colors.surface2,
+          borderColor,
+          backgroundColor: theme.colors.surface0,
           color: theme.colors.foreground,
-          fontSize: 13,
+          fontSize: 14,
           opacity: disabled ? 0.55 : 1,
         }}
       />
@@ -768,11 +779,9 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
   }
 
   const statusHeadline = !status.configured
-    ? "Setup required"
+    ? "Not configured"
     : status.paused
-      ? status.pause_env
-        ? `Paused by ${status.pause_env}`
-        : "Paused"
+      ? "Paused"
       : "Ready";
 
   const currentClaudePolicy: ClaudeNativePolicy =
@@ -819,7 +828,7 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
       >
         <SettingsCard>
           <SettingsRow
-            label={status.configured ? "Active model" : "Setup required"}
+            label="Active model"
             hint={describeStatusModelSummary(status)}
             error={status.config_error || null}
           >
@@ -833,12 +842,16 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
           </SettingsRow>
           {cache24h ? (
             <SettingsRow label="Prompt cache (24h)" hint={cache24h.detail}>
-              <StatusPill
-                label={cache24h.badge}
-                color={theme.colors.foreground}
-                backgroundColor={theme.colors.surface2}
-                borderColor={theme.colors.border}
-              />
+              <Text
+                style={{
+                  color: theme.colors.foregroundMuted,
+                  fontSize: 13,
+                  fontWeight: "500",
+                  fontVariant: ["tabular-nums"],
+                }}
+              >
+                {cache24h.badge}
+              </Text>
             </SettingsRow>
           ) : null}
           <SettingsSwitch
@@ -914,7 +927,7 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
             label="API key"
             hint={describeKeyHint(providerInfo, provider)}
             value={apiKey}
-            placeholder={preset.needsApiKey ? "Paste API key (sk-...)" : "Optional"}
+            placeholder={preset.needsApiKey ? "Paste API key (sk-...)" : ""}
             secureTextEntry={true}
             disabled={busy || clearApiKey}
             theme={theme}
@@ -983,7 +996,7 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
           {showCustomModelInput ? (
             <StackedTextField
               label="Custom model"
-              hint="Model ID (append :nothink to skip reasoning, or separate fallback models with commas)."
+              hint="Separate fallbacks with commas; append :nothink to skip reasoning."
               value={model}
               placeholder={preset.suggestedModel}
               disabled={busy}
@@ -1010,7 +1023,7 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
               provider === "custom"
                 ? "Required. Full API base URL (for example https://api.example.com/v1)."
                 : displayedDefaultUrl
-                  ? `Optional override. Leave blank to use ${displayedDefaultUrl}.`
+                  ? "Optional override."
                   : "Optional custom endpoint base URL."
             }
             error={

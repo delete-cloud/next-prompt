@@ -1512,7 +1512,7 @@ try {
 						"0.3.0",
 					);
 					check(
-						hintInitial.includes("0.2.3") &&
+						hintInitial === "Check GitHub releases for a newer version." &&
 							hintUpToDate.includes("Up to date (v0.2.4, homebrew)") &&
 							hintStandalone.includes("v0.2.3 -> v0.2.4 (standalone binary)") &&
 							hintHomebrew.includes("v0.2.3 -> v0.2.4 (homebrew)") &&

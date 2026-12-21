@@ -491,11 +491,9 @@ export function reconcileUpdatePanelState(
   };
 }
 
-export function describeUpdateHint(info: UpdateCheckInfo | null, currentVersion: string): string {
+export function describeUpdateHint(info: UpdateCheckInfo | null, _currentVersion?: string): string {
   if (!info) {
-    return currentVersion
-      ? `Current CLI: ${currentVersion}. Check GitHub releases for a newer version.`
-      : "Check GitHub releases for a newer version.";
+    return "Check GitHub releases for a newer version.";
   }
   switch (info.status) {
     case "up_to_date":

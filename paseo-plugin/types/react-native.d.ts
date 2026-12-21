@@ -45,6 +45,7 @@ declare module "react-native" {
     lineHeight?: number;
     fontWeight?: "normal" | "bold" | "100" | "200" | "300" | "400" | "500" | "600" | "700" | "800" | "900";
     fontFamily?: string;
+    fontVariant?: ("small-caps" | "oldstyle-nums" | "lining-nums" | "tabular-nums" | "proportional-nums")[];
     textAlign?: "auto" | "left" | "right" | "center" | "justify";
   }
 
@@ -74,6 +75,8 @@ declare module "react-native" {
     autoCorrect?: boolean;
     spellCheck?: boolean;
     onChangeText?: (text: string) => void;
+    onFocus?: () => void;
+    onBlur?: () => void;
     style?: StyleProp<TextStyle>;
     testID?: string;
   }
