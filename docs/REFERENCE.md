@@ -132,7 +132,7 @@ Integrations normally invoke these commands for you. See the [wire protocol](ARC
 
 ### What goes to the model
 
-Automatic predictions run only on eligible, normally completed turns (`completed`). Cancelled, failed and continuation turns do not trigger a request. The configured model receives truncated conversation excerpts, recent short messages as writing samples and up to 25 lines of `git status --short --branch` from the turn's working directory. If a model fails, the next model in the configured chain can receive the same context.
+Automatic predictions run only on eligible, normally completed turns (`completed`). Cancelled, failed and continuation turns do not trigger a request. The configured model receives truncated conversation excerpts, recent short messages as writing samples and up to 10 lines of `git status --short --branch` from the turn's working directory. If a model fails, the next model in the configured chain can receive the same context.
 
 Historical evaluation sends turn data only when you request it with `replay --models a,b`, `report --judge` or `replay --judge`. Setup and probe commands can also make live test requests.
 

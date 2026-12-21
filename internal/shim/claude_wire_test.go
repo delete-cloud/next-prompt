@@ -582,8 +582,8 @@ func TestV018RuntimeClaudeShimTurn1To2AnchorAndTranscriptScan(t *testing.T) {
 	if err := json.Unmarshal([]byte(gotBodies[0]), &decoded); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(gotBodies[0], "恢复前问题A") || !strings.Contains(gotBodies[0], "恢复前问题B") {
-		t.Fatalf("resumed claude-np Turn 1 did not load prior transcript prompts: %s", gotBodies[0])
+	if !strings.Contains(gotBodies[0], "恢复前问题B") || strings.Contains(gotBodies[0], "恢复前问题A") {
+		t.Fatalf("resumed claude-np Turn 1 should load only last ContextMinTurns-1 prior prompt (恢复前问题B): %s", gotBodies[0])
 	}
 }
 
@@ -711,11 +711,11 @@ func TestV019ResumedClaudeShimPreservesPrefixAnchorAcrossTurns(t *testing.T) {
 		`{"type":"user","uuid":"p1","message":{"content":"恢复前问题A"}}`,
 		`{"type":"user","uuid":"p2","message":{"content":"恢复前问题B"}}`,
 		`{"type":"user","uuid":"r1","message":{"content":"恢复后第一问"}}`,
-	}, threeTurns, []string{"恢复前问题A", "恢复前问题B"})
+	}, threeTurns, []string{"恢复前问题B"})
 	runCase(t, "lagged_transcript_omits_turn1", []string{
 		`{"type":"user","uuid":"p1","message":{"content":"恢复前问题A"}}`,
 		`{"type":"user","uuid":"p2","message":{"content":"恢复前问题B"}}`,
-	}, threeTurns, []string{"恢复前问题A", "恢复前问题B"})
+	}, threeTurns, []string{"恢复前问题B"})
 	runCase(t, "repeated_prompt_resumed_keeps_prior_on_turn2_and_turn3", []string{
 		`{"type":"user","message":{"content":"继续"}}`,
 		`{"type":"user","message":{"content":"继续"}}`,
@@ -839,17 +839,18 @@ func TestV019ClaudeShimOverlappingTurnDoesNotLeakFuturePrompt(t *testing.T) {
 			if strings.Contains(turn1Content, "FUTURE_D") || strings.Contains(gotBodies[0], "FUTURE_D") {
 				t.Fatalf("future Turn 2 prompt leaked into Turn 1 model request:\n%s", turn1Content)
 			}
-			for _, want := range []string{"USER: 历史A", "USER: 历史B", "USER: 当前C"} {
+			for _, want := range []string{"USER: 历史B", "USER: 当前C"} {
 				if !strings.Contains(turn1Content, want) {
 					t.Errorf("Turn 1 request missing %q:\n%s", want, turn1Content)
 				}
 			}
-			// Cached prefix must be strictly [历史A, 历史B], never contaminated by 当前C or FUTURE_D.
+			// Cached prefix must be strictly the last ContextMinTurns-1 pre-session prompt ([历史B]),
+			// never contaminated by 历史A (outside window), 当前C, or FUTURE_D.
 			f.shim.transcriptMu.Lock()
 			cached := append([]string(nil), f.shim.transcriptPrefix["S-overlap"]...)
 			f.shim.transcriptMu.Unlock()
-			if len(cached) != 2 || cached[0] != "历史A" || cached[1] != "历史B" {
-				t.Fatalf("cached pre-session prefix contaminated: got %v, want [历史A 历史B]", cached)
+			if len(cached) != 1 || cached[0] != "历史B" {
+				t.Fatalf("cached pre-session prefix contaminated: got %v, want [历史B]", cached)
 			}
 			// Turn 1 and Turn 2 predictions must share the exact same prefix_anchor.
 			events, err := f.app.Events(0)

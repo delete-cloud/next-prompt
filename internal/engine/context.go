@@ -181,8 +181,12 @@ func gitState(parent context.Context, cwd string) string {
 		return ""
 	}
 	lines := lineBreak.Split(strings.TrimSuffix(string(output), "\n"), -1)
-	if len(lines) > 25 {
-		return strings.Join(lines[:25], "\n") + fmt.Sprintf("\n… %d more", len(lines)-25)
+	return formatGitStatus(lines)
+}
+
+func formatGitStatus(lines []string) string {
+	if len(lines) > gitStateMaxLines {
+		return strings.Join(lines[:gitStateMaxLines], "\n") + fmt.Sprintf("\n… %d more", len(lines)-gitStateMaxLines)
 	}
 	return strings.Join(lines, "\n")
 }
@@ -331,8 +335,9 @@ const (
 	// multi-turn KV-cache runway. Rebase also triggers after contextColdResetTTL of
 	// same-session inactivity, when the upstream KV cache is cold anyway.
 	ContextMaxTurns     = 16
-	ContextMinTurns     = 4
-	contextColdResetTTL = 45 * time.Minute
+	ContextMinTurns     = 2
+	contextColdResetTTL = 2 * time.Hour
+	gitStateMaxLines    = 10
 	// maxRecallMessages caps memory/CPU for very long recall sessions while staying far above
 	// contextMaxTurns so head-drop immunity preserves prefix stability.
 	maxRecallMessages = 64

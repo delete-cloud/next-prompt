@@ -79,7 +79,7 @@
   - `<style_samples>`：最多 25 条去重短消息（不足时由 `style_seed.json` 补齐）；在存在至少 5 条当日零点前的样本时按本地自然日冻结，使同一天内跨会话共享全局前缀；处于热锚点跑道内的活跃会话通过 `prefix_style_day` 跨午夜延续同一份快照，避免深夜打穿 KV 缓存。
   - `<turn>`：统一格式的会话轮次列表（**含本轮刚结束的对话**；`USER` 经 `engine.CleanPrompt` 剥离宿主标签后头尾截断 300/200，`AGENT` 头尾截断 200/1000），使第 `t` 轮落缓存后在第 `t+1` 轮最大化复用前缀 KV 缓存。历史轮次按优先级合并宿主主动传入的 `history`（`turn.go`）、可选外部 `recall`（由 `next-prompt history [recall|none]` 控制）、transcript 补全（`hook.go` / `claude_wire.go`）以及 hooks 自身日志 `events.jsonl`。每次有效预测把首块 `<turn>` 的回合身份与渲染哈希记入 `events.jsonl` 的 `prefix_anchor`，后续轮次钉住同一首块单调追加至最多 16 轮（免疫 4 MB `store.EventTail` 头部丢弃及重复回合内容误锚定）；`np-claude`（`claude-shim`）对恢复会话按会话缓存一次初始 transcript 前缀，避免 Turn 2+ 重复扫盘或丢锚。冷启动、超出 16 轮或同会话空闲超过 45 分钟（上游 KV 已冷）时重置为最近 4 轮，开启新一轮长跑道。
 - **动态尾段（`Dynamic`）**：
-  - `<git_status>`：回合 `cwd` 下的 `git status --short --branch`（最多 25 行，3 秒超时）。
+  - `<git_status>`：回合 `cwd` 下的 `git status --short --branch`（最多 10 行 + 省略计数，3 秒超时）。
   - 末尾单行输出约束 `Reply with <next>…</next> only.`。
 - OpenAI / Magpie 的 `chat` 与 `responses` 请求附带按会话 ID 生成的 `prompt_cache_key` 以提升集群路由粘性。
 
