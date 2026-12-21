@@ -20,6 +20,7 @@ declare module "react-native" {
     maxWidth?: number | `${number}%`;
     height?: number | `${number}%` | "auto";
     minHeight?: number | `${number}%`;
+    maxHeight?: number | `${number}%`;
     padding?: number;
     paddingHorizontal?: number;
     paddingVertical?: number;
@@ -35,8 +36,10 @@ declare module "react-native" {
     borderBottomWidth?: number;
     borderColor?: string;
     borderRadius?: number;
+    borderStyle?: "solid" | "dotted" | "dashed";
     backgroundColor?: string;
     opacity?: number;
+    overflow?: "visible" | "hidden" | "scroll";
   }
 
   export interface TextStyle extends ViewStyle {
@@ -85,17 +88,38 @@ declare module "react-native" {
     contentContainerStyle?: StyleProp<ViewStyle>;
   }
 
+  export interface PressableStateCallbackType {
+    readonly pressed: boolean;
+    readonly hovered?: boolean;
+  }
+
+  export interface PressableProps {
+    style?: StyleProp<ViewStyle> | ((state: PressableStateCallbackType) => StyleProp<ViewStyle>);
+    onPress?: () => void;
+    disabled?: boolean;
+    accessibilityRole?: "button" | "link" | "none" | "switch" | "checkbox" | "radio";
+    accessibilityLabel?: string;
+    accessibilityState?: { disabled?: boolean; selected?: boolean; checked?: boolean };
+    children?: ReactNode | ((state: PressableStateCallbackType) => ReactNode);
+    testID?: string;
+  }
+
   export interface FlatListProps<ItemT = unknown> extends ViewProps {
     data: readonly ItemT[] | null | undefined;
     renderItem: (info: { item: ItemT; index: number }) => ReactNode;
     keyExtractor?: (item: ItemT, index: number) => string;
+    keyboardShouldPersistTaps?: "always" | "never" | "handled";
+    ItemSeparatorComponent?: ComponentType | null;
+    ListEmptyComponent?: ReactNode;
+    contentContainerStyle?: StyleProp<ViewStyle>;
   }
 
   export const View: ComponentType<ViewProps>;
   export const Text: ComponentType<TextProps>;
   export const TextInput: ComponentType<TextInputProps>;
+  export const Pressable: ComponentType<PressableProps>;
   export const ScrollView: ComponentType<ScrollViewProps>;
-  export const FlatList: ComponentType<FlatListProps<unknown>>;
+  export function FlatList<ItemT>(props: FlatListProps<ItemT>): ReactNode;
   export type ScrollView = unknown;
   export type FlatList<ItemT = unknown> = unknown;
   export type TextInput = unknown;

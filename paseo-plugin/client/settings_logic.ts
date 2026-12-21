@@ -42,6 +42,46 @@ export function composeModelValue(base: string, nothink: boolean): string {
   return trimmed.endsWith(":nothink") ? trimmed.slice(0, -":nothink".length).trim() : trimmed;
 }
 
+export function parseModelChain(rawModel: string): string[] {
+  const parts = rawModel
+    .split(",")
+    .map((part) => part.trim())
+    .filter(Boolean);
+  return parts.length > 0 ? parts : [""];
+}
+
+export function composeModelChain(items: readonly string[]): string {
+  return items
+    .flatMap((item) => item.split(","))
+    .map((item) => item.trim())
+    .filter(Boolean)
+    .join(", ");
+}
+
+export function filterModelChoices(
+  choices: readonly ModelChoice[],
+  query: string,
+): ModelChoice[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return [...choices];
+  return choices.filter(
+    (item) =>
+      item.id.toLowerCase().includes(q) ||
+      Boolean(item.display_name && item.display_name.toLowerCase().includes(q)),
+  );
+}
+
+export function moveChainItem<T>(items: readonly T[], index: number, delta: -1 | 1): T[] {
+  const target = index + delta;
+  if (index < 0 || index >= items.length || target < 0 || target >= items.length) {
+    return [...items];
+  }
+  const next = [...items];
+  const [moved] = next.splice(index, 1);
+  next.splice(target, 0, moved);
+  return next;
+}
+
 export function canAutoFetchModels(provider: ProviderId, status: CoreStatus | null): boolean {
   const preset = presetFor(provider);
   const info = status?.providers.find((p) => p.id === provider);

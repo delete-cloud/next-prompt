@@ -1592,6 +1592,27 @@ try {
 							formattedProbe === "magpie:deepseek/deepseek-flash:nothink · 1678 ms · 9 tok · '也改了吧'",
 						"settings_logic formats active model chain, 24h cache summary, and probe output cleanly",
 					);
+					{
+						const cardChain = settingsLogic.parseModelChain("deepseek/deepseek-flash:nothink, auto/gpt-6-luna:nothink");
+						const composedChain = settingsLogic.composeModelChain(["a:nothink", "  ", "b", "c, d"]);
+						const movedChain = settingsLogic.moveChainItem(["a", "b", "c"], 1, -1);
+						const filteredChoices = settingsLogic.filterModelChoices(
+							[
+								{ id: "auto/gpt-6-luna", display_name: "GPT-6 Luna" },
+								{ id: "auto/claude-opus-5-5", display_name: "Claude Opus" },
+							],
+							"luna",
+						);
+						check(
+							JSON.stringify(cardChain) === JSON.stringify(["deepseek/deepseek-flash:nothink", "auto/gpt-6-luna:nothink"]) &&
+								JSON.stringify(settingsLogic.parseModelChain("  ")) === JSON.stringify([""]) &&
+								composedChain === "a:nothink, b, c, d" &&
+								JSON.stringify(movedChain) === JSON.stringify(["b", "a", "c"]) &&
+								filteredChoices.length === 1 &&
+								filteredChoices[0].id === "auto/gpt-6-luna",
+							"settings_logic parses/composes/reorders model chain cards and filters searchable model choices",
+						);
+					}
 
 					// 5. Delayed async RPC completion is rejected after host generation increments
 					let currentHostGen = 1;

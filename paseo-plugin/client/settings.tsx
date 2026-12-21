@@ -1,7 +1,10 @@
 import { type PluginSurfaceProps, useRpc } from "@getpaseo/plugin/client";
 import {
   copyText,
+  FlatList,
+  Icon,
   Loading,
+  Modal,
   ScrollView,
   SettingsAction,
   SettingsCard,
@@ -13,7 +16,7 @@ import {
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Text, View } from "react-native";
+import { Pressable, Text, View } from "react-native";
 import {
   type ClaudeNativePolicy,
   type CoreStatus,
@@ -38,6 +41,7 @@ import {
   buildSaveRequest,
   canAutoFetchModels,
   CLAUDE_POLICY_OPTIONS,
+  composeModelChain,
   composeModelValue,
   CUSTOM_MODEL_SENTINEL,
   describeCache24h,
@@ -45,6 +49,7 @@ import {
   describeKeyHint,
   describeStatusModelSummary,
   describeUpdateHint,
+  filterModelChoices,
   formatProbeOutput,
   hasOriginChange,
   hasRefreshableDrift,
@@ -54,6 +59,8 @@ import {
   isProtocolId,
   isProviderId,
   isStaleGeneration,
+  moveChainItem,
+  parseModelChain,
   presetFor,
   reconcileUpdatePanelState,
   type UpdatePanelState,
@@ -177,6 +184,363 @@ function StackedTextField({
   );
 }
 
+type ModelPickerTarget = { kind: "primary" } | { kind: "chain"; index: number } | null;
+
+interface ModelPickerModalProps {
+  open: boolean;
+  onOpenChange(open: boolean): void;
+  title: string;
+  query: string;
+  onChangeQuery(next: string): void;
+  choices: readonly ModelChoice[];
+  selectedId: string;
+  allowCustomFallback: boolean;
+  compact: boolean;
+  theme: PluginSurfaceProps["theme"];
+  onSelectModel(modelId: string): void;
+  onSelectCustomFallback(): void;
+}
+
+function ModelPickerModal({
+  open,
+  onOpenChange,
+  title,
+  query,
+  onChangeQuery,
+  choices,
+  selectedId,
+  allowCustomFallback,
+  compact,
+  theme,
+  onSelectModel,
+  onSelectCustomFallback,
+}: ModelPickerModalProps) {
+  const [searchFocused, setSearchFocused] = useState(false);
+  const trimmedQuery = query.trim();
+  const filtered = useMemo(() => filterModelChoices(choices, query), [choices, query]);
+  const exactMatch = filtered.some((item) => item.id.toLowerCase() === trimmedQuery.toLowerCase());
+  const listMaxHeight = compact ? 280 : 340;
+
+  return (
+    <Modal title={title} open={open} onOpenChange={onOpenChange}>
+      <Modal.Content scrollable={false} contentContainerStyle={{ padding: 16, gap: 12 }}>
+        <TextInput
+          value={query}
+          placeholder="Search or type a model ID..."
+          placeholderTextColor={theme.colors.foregroundMuted}
+          autoCapitalize="none"
+          autoCorrect={false}
+          spellCheck={false}
+          onFocus={() => setSearchFocused(true)}
+          onBlur={() => setSearchFocused(false)}
+          onChangeText={onChangeQuery}
+          style={{
+            width: "100%",
+            minHeight: 36,
+            paddingHorizontal: 12,
+            paddingVertical: 6,
+            borderRadius: 8,
+            borderWidth: 1,
+            borderColor: searchFocused ? theme.colors.accent : theme.colors.border,
+            backgroundColor: theme.colors.surface0,
+            color: theme.colors.foreground,
+            fontSize: 14,
+          }}
+        />
+        <View
+          style={{
+            maxHeight: listMaxHeight,
+            borderRadius: 10,
+            borderWidth: 1,
+            borderColor: theme.colors.border,
+            backgroundColor: theme.colors.surface0,
+            overflow: "hidden",
+          }}
+        >
+          <FlatList
+            data={filtered}
+            keyExtractor={(item) => item.id}
+            keyboardShouldPersistTaps="handled"
+            style={{ maxHeight: listMaxHeight }}
+            ItemSeparatorComponent={() => (
+              <View style={{ height: 1, backgroundColor: theme.colors.border, opacity: 0.6 }} />
+            )}
+            renderItem={({ item }) => {
+              const selected = item.id === selectedId;
+              const subtitle = item.display_name && item.display_name !== item.id ? item.display_name : null;
+              return (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ selected }}
+                  onPress={() => onSelectModel(item.id)}
+                  style={({ pressed, hovered }) => ({
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 10,
+                    paddingHorizontal: 12,
+                    paddingVertical: 10,
+                    backgroundColor: pressed
+                      ? theme.colors.surface2
+                      : hovered || selected
+                        ? theme.colors.surface1
+                        : "transparent",
+                  })}
+                >
+                  <View style={{ flex: 1, gap: 2 }}>
+                    <Text
+                      style={{
+                        color: theme.colors.foreground,
+                        fontSize: 13,
+                        fontWeight: selected ? "600" : "400",
+                      }}
+                      numberOfLines={1}
+                    >
+                      {item.id}
+                    </Text>
+                    {subtitle ? (
+                      <Text
+                        style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}
+                        numberOfLines={1}
+                      >
+                        {subtitle}
+                      </Text>
+                    ) : null}
+                  </View>
+                  {selected ? <Icon name="Check" size={16} color={theme.colors.accent} /> : null}
+                </Pressable>
+              );
+            }}
+            ListEmptyComponent={
+              <View style={{ paddingHorizontal: 12, paddingVertical: 16 }}>
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
+                  {trimmedQuery
+                    ? "No matching model in the fetched list."
+                    : "No fetched models yet. Type a model ID above to use it."}
+                </Text>
+              </View>
+            }
+          />
+        </View>
+        {trimmedQuery && !exactMatch ? (
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => onSelectModel(trimmedQuery)}
+            style={({ pressed, hovered }) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              paddingHorizontal: 12,
+              paddingVertical: 10,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: pressed || hovered ? theme.colors.surface2 : theme.colors.surface1,
+            })}
+          >
+            <Text style={{ color: theme.colors.foreground, fontSize: 13, flex: 1 }} numberOfLines={1}>
+              {`Use "${trimmedQuery}"`}
+            </Text>
+            <Icon name="CornerDownLeft" size={15} color={theme.colors.foregroundMuted} />
+          </Pressable>
+        ) : null}
+        {allowCustomFallback ? (
+          <Pressable
+            accessibilityRole="button"
+            onPress={onSelectCustomFallback}
+            style={({ pressed, hovered }) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              paddingHorizontal: 12,
+              paddingVertical: 10,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: pressed || hovered ? theme.colors.surface2 : theme.colors.surface1,
+            })}
+          >
+            <View style={{ gap: 2, flex: 1 }}>
+              <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "500" }}>
+                Custom / fallback chain
+              </Text>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                Configure one or more models in individual cards.
+              </Text>
+            </View>
+            <Icon name="Layers" size={16} color={theme.colors.foregroundMuted} />
+          </Pressable>
+        ) : null}
+      </Modal.Content>
+    </Modal>
+  );
+}
+
+interface ModelCardInputProps {
+  index: number;
+  total: number;
+  rawValue: string;
+  placeholder: string;
+  disabled: boolean;
+  canPick: boolean;
+  theme: PluginSurfaceProps["theme"];
+  onChange(nextRaw: string): void;
+  onPick(): void;
+  onMove(delta: -1 | 1): void;
+  onRemove(): void;
+}
+
+function ModelCardInput({
+  index,
+  total,
+  rawValue,
+  placeholder,
+  disabled,
+  canPick,
+  theme,
+  onChange,
+  onPick,
+  onMove,
+  onRemove,
+}: ModelCardInputProps) {
+  const [focused, setFocused] = useState(false);
+  const parsed = splitNothink(rawValue);
+  const roleLabel = index === 0 ? "Primary" : `Fallback ${index}`;
+  const borderColor = focused ? theme.colors.accent : theme.colors.border;
+
+  const chipStyle = (active: boolean, isDisabled: boolean) => ({
+    flexDirection: "row" as const,
+    alignItems: "center" as const,
+    justifyContent: "center" as const,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: active ? theme.colors.accent : theme.colors.border,
+    backgroundColor: active ? theme.colors.surface1 : theme.colors.surface0,
+    opacity: isDisabled ? 0.4 : 1,
+  });
+
+  return (
+    <View
+      style={{
+        padding: 12,
+        borderRadius: 10,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface1,
+        gap: 8,
+      }}
+    >
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+          flexWrap: "wrap",
+        }}
+      >
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "500" }}>
+          {roleLabel}
+        </Text>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`Toggle nothink for ${roleLabel}`}
+            accessibilityState={{ selected: parsed.nothink, disabled }}
+            disabled={disabled}
+            onPress={() => {
+              if (!parsed.base) return;
+              onChange(composeModelValue(parsed.base, !parsed.nothink));
+            }}
+            style={chipStyle(parsed.nothink, disabled || !parsed.base)}
+          >
+            <Text
+              style={{
+                color: parsed.nothink ? theme.colors.accent : theme.colors.foregroundMuted,
+                fontSize: 11,
+                fontWeight: "500",
+              }}
+            >
+              :nothink
+            </Text>
+          </Pressable>
+          {canPick ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`Choose model for ${roleLabel}`}
+              disabled={disabled}
+              onPress={onPick}
+              style={chipStyle(false, disabled)}
+            >
+              <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>Pick</Text>
+            </Pressable>
+          ) : null}
+          {total > 1 ? (
+            <>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`Move ${roleLabel} up`}
+                disabled={disabled || index === 0}
+                onPress={() => onMove(-1)}
+                style={chipStyle(false, disabled || index === 0)}
+              >
+                <Icon name="ChevronUp" size={13} color={theme.colors.foregroundMuted} />
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`Move ${roleLabel} down`}
+                disabled={disabled || index === total - 1}
+                onPress={() => onMove(1)}
+                style={chipStyle(false, disabled || index === total - 1)}
+              >
+                <Icon name="ChevronDown" size={13} color={theme.colors.foregroundMuted} />
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`Remove ${roleLabel}`}
+                disabled={disabled}
+                onPress={onRemove}
+                style={chipStyle(false, disabled)}
+              >
+                <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
+              </Pressable>
+            </>
+          ) : null}
+        </View>
+      </View>
+      <TextInput
+        value={rawValue}
+        placeholder={placeholder}
+        placeholderTextColor={theme.colors.foregroundMuted}
+        editable={!disabled}
+        autoCapitalize="none"
+        autoCorrect={false}
+        spellCheck={false}
+        onFocus={() => setFocused(true)}
+        onBlur={() => setFocused(false)}
+        onChangeText={onChange}
+        style={{
+          width: "100%",
+          minHeight: 34,
+          paddingHorizontal: 12,
+          paddingVertical: 6,
+          borderRadius: 8,
+          borderWidth: 1,
+          borderColor,
+          backgroundColor: theme.colors.surface0,
+          color: theme.colors.foreground,
+          fontSize: 14,
+          opacity: disabled ? 0.55 : 1,
+        }}
+      />
+    </View>
+  );
+}
+
 export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceProps) {
   const toast = useToast();
   const fetchSettings = useRpc(settingsGet);
@@ -216,7 +580,10 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
   const [clearApiKey, setClearApiKey] = useState(false);
   const [dualAuth, setDualAuth] = useState(false);
   const [model, setModel] = useState("deepseek-chat");
+  const [modelChain, setModelChain] = useState<string[]>(["deepseek-chat"]);
   const [customModelMode, setCustomModelMode] = useState(false);
+  const [modelPickerTarget, setModelPickerTarget] = useState<ModelPickerTarget>(null);
+  const [modelSearch, setModelSearch] = useState("");
   const [fetchedModels, setFetchedModels] = useState<ModelChoice[]>([]);
   const [modelsError, setModelsError] = useState<string | null>(null);
   const [fetchingModels, setFetchingModels] = useState(false);
@@ -291,7 +658,10 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
       setClearApiKey(false);
       setDualAuth(form.dualAuth);
       setModel(form.model);
+      setModelChain(parseModelChain(form.model));
       setCustomModelMode(parsed.isMulti);
+      setModelPickerTarget(null);
+      setModelSearch("");
       setFetchedModels([]);
       setModelsError(null);
       setFetchingModels(false);
@@ -353,6 +723,8 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
     setRefreshError(null);
     setShowSaveWithoutTest(false);
     setCustomModelMode(false);
+    setModelPickerTarget(null);
+    setModelSearch("");
     void loadSnapshot();
   }, [host.id, loadSnapshot]);
 
@@ -371,6 +743,20 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
     [model, fetchedModels, customModelMode],
   );
   const showCustomModelInput = customModelMode || parsedModel.isMulti || !parsedModel.base;
+  const activeChainModel =
+    modelPickerTarget?.kind === "chain"
+      ? splitNothink(modelChain[modelPickerTarget.index] ?? "").base
+      : parsedModel.base;
+  const modelTriggerLabel = showCustomModelInput
+    ? "Custom / fallback"
+    : parsedModel.base || "Select model";
+  const updateModelChain = useCallback((nextChain: string[]) => {
+    const normalized = nextChain.length > 0 ? nextChain : [""];
+    setModelChain(normalized);
+    setModel(composeModelChain(normalized));
+    setSaveError(null);
+    setShowSaveWithoutTest(false);
+  }, []);
 
   const handleCopy = useCallback(
     async (text: string, label: string) => {
@@ -954,7 +1340,7 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
               }}
             />
           ) : null}
-          <SettingsSelect
+          <SettingsRow
             label="Model"
             hint={
               status.models_env
@@ -964,21 +1350,39 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
                   : "Choose a fast model, or select Custom / fallback."
             }
             error={modelsError}
-            value={modelDropdown.selectedValue}
-            options={modelDropdown.options}
-            disabled={busy}
-            onValueChange={(picked) => {
-              setSaveError(null);
-              setShowSaveWithoutTest(false);
-              if (picked === CUSTOM_MODEL_SENTINEL) {
-                setCustomModelMode(true);
-                return;
-              }
-              const nextModel = composeModelValue(picked, parsedModel.nothink);
-              setCustomModelMode(false);
-              setModel(nextModel);
-            }}
-          />
+          >
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Select model"
+              disabled={busy}
+              onPress={() => {
+                setModelSearch("");
+                setModelPickerTarget({ kind: "primary" });
+              }}
+              style={({ pressed, hovered }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 6,
+                maxWidth: layout.compact ? 180 : 280,
+                minHeight: 34,
+                paddingHorizontal: 12,
+                paddingVertical: 6,
+                borderRadius: 999,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                backgroundColor: pressed || hovered ? theme.colors.surface2 : theme.colors.surface0,
+                opacity: busy ? 0.55 : 1,
+              })}
+            >
+              <Text
+                style={{ color: theme.colors.foreground, fontSize: 14, flexShrink: 1 }}
+                numberOfLines={1}
+              >
+                {modelTriggerLabel}
+              </Text>
+              <Icon name="ChevronDown" size={14} color={theme.colors.foregroundMuted} />
+            </Pressable>
+          </SettingsRow>
           {!showCustomModelInput && parsedModel.base ? (
             <SettingsSwitch
               label="Disable reasoning (:nothink)"
@@ -988,25 +1392,77 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
               onValueChange={(next) => {
                 const nextModel = composeModelValue(parsedModel.base, next);
                 setModel(nextModel);
+                setModelChain([nextModel]);
                 setSaveError(null);
                 setShowSaveWithoutTest(false);
               }}
             />
           ) : null}
           {showCustomModelInput ? (
-            <StackedTextField
-              label="Custom model"
-              hint="Separate fallbacks with commas; append :nothink to skip reasoning."
-              value={model}
-              placeholder={preset.suggestedModel}
-              disabled={busy}
-              theme={theme}
-              onChangeText={(text) => {
-                setModel(text);
-                setSaveError(null);
-                setShowSaveWithoutTest(false);
-              }}
-            />
+            <View style={{ paddingHorizontal: 16, paddingVertical: 16, gap: 12 }}>
+              <View style={{ gap: 4 }}>
+                <Text style={{ color: theme.colors.foreground, fontSize: 14 }}>
+                  Models (fallback chain)
+                </Text>
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
+                  Tried in order from top to bottom. Add one model per card.
+                </Text>
+              </View>
+              <View style={{ gap: 8 }}>
+                {modelChain.map((entry, idx) => (
+                  <ModelCardInput
+                    key={`model-slot-${idx}`}
+                    index={idx}
+                    total={modelChain.length}
+                    rawValue={entry}
+                    placeholder={idx === 0 ? preset.suggestedModel : "Fallback model ID"}
+                    disabled={busy}
+                    canPick={fetchedModels.length > 0}
+                    theme={theme}
+                    onChange={(nextRaw) => {
+                      const next = [...modelChain];
+                      next[idx] = nextRaw;
+                      updateModelChain(next);
+                    }}
+                    onPick={() => {
+                      setModelSearch("");
+                      setModelPickerTarget({ kind: "chain", index: idx });
+                    }}
+                    onMove={(delta) => updateModelChain(moveChainItem(modelChain, idx, delta))}
+                    onRemove={() => {
+                      const next = modelChain.filter((_, i) => i !== idx);
+                      updateModelChain(next);
+                    }}
+                  />
+                ))}
+              </View>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Add fallback model"
+                disabled={busy}
+                onPress={() => setModelChain((prev) => [...prev, ""])}
+                style={({ pressed, hovered }) => ({
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: 6,
+                  minHeight: 36,
+                  paddingHorizontal: 12,
+                  paddingVertical: 8,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderStyle: "dashed",
+                  borderColor: theme.colors.border,
+                  backgroundColor: pressed || hovered ? theme.colors.surface2 : theme.colors.surface0,
+                  opacity: busy ? 0.55 : 1,
+                })}
+              >
+                <Icon name="Plus" size={14} color={theme.colors.foreground} />
+                <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "500" }}>
+                  Add fallback model
+                </Text>
+              </Pressable>
+            </View>
           ) : null}
           {fetchedModels.length === 0 && !fetchingModels ? (
             <SettingsAction
@@ -1109,6 +1565,53 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
           />
         </SettingsCard>
       </SettingsSection>
+      <ModelPickerModal
+        open={modelPickerTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setModelPickerTarget(null);
+        }}
+        title={
+          modelPickerTarget?.kind === "chain"
+            ? modelPickerTarget.index === 0
+              ? "Select primary model"
+              : `Select fallback ${modelPickerTarget.index}`
+            : "Select model"
+        }
+        query={modelSearch}
+        onChangeQuery={setModelSearch}
+        choices={modelDropdown.options
+          .filter((opt) => opt.value !== CUSTOM_MODEL_SENTINEL)
+          .map((opt) => {
+            const fetched = fetchedModels.find((m) => m.id === opt.value);
+            return fetched ?? { id: opt.value, display_id: opt.value, display_name: "" };
+          })}
+        selectedId={activeChainModel}
+        allowCustomFallback={modelPickerTarget?.kind === "primary"}
+        compact={layout.compact}
+        theme={theme}
+        onSelectModel={(picked) => {
+          setSaveError(null);
+          setShowSaveWithoutTest(false);
+          if (modelPickerTarget?.kind === "chain") {
+            const idx = modelPickerTarget.index;
+            const currentNothink = splitNothink(modelChain[idx] ?? "").nothink;
+            const next = [...modelChain];
+            next[idx] = composeModelValue(picked, currentNothink);
+            updateModelChain(next);
+          } else {
+            const nextModel = composeModelValue(picked, parsedModel.nothink);
+            setCustomModelMode(false);
+            setModel(nextModel);
+            setModelChain([nextModel]);
+          }
+          setModelPickerTarget(null);
+        }}
+        onSelectCustomFallback={() => {
+          setCustomModelMode(true);
+          setModelChain((prev) => (prev.some((s) => s.trim()) ? prev : parseModelChain(model)));
+          setModelPickerTarget(null);
+        }}
+      />
     </ScrollView>
   );
 }
