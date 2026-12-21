@@ -396,19 +396,21 @@ export interface SaveRequestPayload {
   skipProbe: boolean;
 }
 
+export type SaveErrorCode = "empty_model" | "invalid_base_url" | "custom_base_url_required";
+
 export function buildSaveRequest(
   input: SaveFormInput,
-): { ok: true; payload: SaveRequestPayload } | { ok: false; error: string } {
+): { ok: true; payload: SaveRequestPayload } | { ok: false; error: string; errorCode: SaveErrorCode } {
   const model = input.model.trim();
   if (!model) {
-    return { ok: false, error: "Enter a model ID before saving." };
+    return { ok: false, error: "Enter a model ID before saving.", errorCode: "empty_model" };
   }
   const typedBaseUrl = input.baseUrl.trim();
   if (typedBaseUrl === INVALID_URL_SENTINEL) {
-    return { ok: false, error: "Enter a valid Base URL (http:// or https://)." };
+    return { ok: false, error: "Enter a valid Base URL (http:// or https://).", errorCode: "invalid_base_url" };
   }
   if (input.provider === "custom" && !typedBaseUrl) {
-    return { ok: false, error: "Base URL is required for a custom endpoint." };
+    return { ok: false, error: "Base URL is required for a custom endpoint.", errorCode: "custom_base_url_required" };
   }
 
   const info = input.status?.providers.find((p) => p.id === input.provider);
@@ -492,30 +494,46 @@ export interface Cache24hSummary {
   detail: string;
 }
 
-export function describeCache24h(cache: CoreStatus["cache_24h"]): Cache24hSummary | null {
+export interface ParsedCache24h {
+  badge: string;
+  preds?: number;
+  avg?: number;
+  rawDetail?: string;
+}
+
+export function parseCache24h(cache: CoreStatus["cache_24h"]): ParsedCache24h | null {
   const summary = cache?.summary?.trim();
   if (!summary) return null;
   const match = summary.match(
     /^([0-9.]+%\s+hit)\s*\(\s*\d+\/\d+\s+tok\s+across\s+(\d+)\s+preds?,\s*avg\s+(\d+)\s+uncached\/pred\s*\)$/i,
   );
   if (match) {
-    const [, hitLabel, predsRaw, avgRaw] = match;
-    const preds = Number(predsRaw);
-    const avg = Number(avgRaw);
-    const predWord = preds === 1 ? "prediction" : "predictions";
-    return {
-      badge: hitLabel,
-      detail: `${preds} ${predWord} · avg ${avg.toLocaleString("en-US")} uncached tok`,
-    };
+    return { badge: match[1], preds: Number(match[2]), avg: Number(match[3]) };
   }
   const rateMatch = summary.match(/^([0-9.]+%\s+hit)\b/i);
   if (rateMatch) {
     return {
       badge: rateMatch[1],
-      detail: summary.slice(rateMatch[0].length).replace(/^\s*\(|\)\s*$/g, "").trim() || summary,
+      rawDetail: summary.slice(rateMatch[0].length).replace(/^\s*\(|\)\s*$/g, "").trim() || summary,
     };
   }
-  return { badge: summary, detail: "Last 24 hours" };
+  return { badge: summary };
+}
+
+export function describeCache24h(cache: CoreStatus["cache_24h"]): Cache24hSummary | null {
+  const parsed = parseCache24h(cache);
+  if (!parsed) return null;
+  if (parsed.preds !== undefined && parsed.avg !== undefined) {
+    const predWord = parsed.preds === 1 ? "prediction" : "predictions";
+    return {
+      badge: parsed.badge,
+      detail: `${parsed.preds} ${predWord} · avg ${parsed.avg.toLocaleString("en-US")} uncached tok`,
+    };
+  }
+  if (parsed.rawDetail) {
+    return { badge: parsed.badge, detail: parsed.rawDetail };
+  }
+  return { badge: parsed.badge, detail: "Last 24 hours" };
 }
 
 export function formatProbeOutput(raw: string): string {
@@ -567,7 +585,7 @@ export function isStaleGeneration(currentGen: number, capturedGen: number): bool
   return currentGen !== capturedGen;
 }
 
-const REFRESHABLE_DRIFT_STATES = new Set(["outdated", "exe_mismatch", "incomplete"]);
+export const REFRESHABLE_DRIFT_STATES = new Set(["outdated", "exe_mismatch", "incomplete"]);
 
 export function hasRefreshableDrift(status: CoreStatus | null): boolean {
   if (!status) return false;

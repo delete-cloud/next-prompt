@@ -115,7 +115,7 @@ func TestUIServerRejectsUntrustedRequests(t *testing.T) {
 
 func TestUIServerServesOnlyEmbeddedAssetsWithCSP(t *testing.T) {
 	s, _ := newStubUI(nil)
-	for path, wantType := range map[string]string{"/": "text/html", "/app.js": "text/javascript", "/logic.js": "text/javascript", "/app.css": "text/css"} {
+	for path, wantType := range map[string]string{"/": "text/html", "/app.js": "text/javascript", "/logic.js": "text/javascript", "/i18n.js": "text/javascript", "/app.css": "text/css"} {
 		w := httptest.NewRecorder()
 		r := uiRequest("GET", path, "", func(r *http.Request) { r.Header.Del(uiTokenHeader) })
 		s.ServeHTTP(w, r)
