@@ -110,14 +110,15 @@ func payloadEventID(payload store.Record) string {
 //     collides with the previous turn's prompt)
 //   - promptAnchor: the latest non-late prompt/start identity (so a stop after a new prompt
 //     never collides with the previous turn's stop even with identical reply text)
-func latestHookBoundaries(a store.App, source, sid string) (stopAnchor, promptAnchor string) {
+//   - almaTurn: the ACP message seen at an as-yet unmatched prompt
+func latestHookBoundaries(a store.App, source, sid string) (stopAnchor, promptAnchor, almaTurn string) {
 	sessionKey := SessionKey(source, sid)
 	if sessionKey == "" {
-		return "", ""
+		return "", "", ""
 	}
 	events, err := a.Events(store.StaleTail)
 	if err != nil {
-		return "", ""
+		return "", "", ""
 	}
 	for i := len(events) - 1; i >= 0 && (stopAnchor == "" || promptAnchor == ""); i-- {
 		e := events[i]
@@ -136,6 +137,9 @@ func latestHookBoundaries(a store.App, source, sid string) (stopAnchor, promptAn
 		case "prompt":
 			if promptAnchor == "" && !store.Truthy(e["late"]) {
 				promptAnchor = fmt.Sprintf("p:%.9f", store.Number(e["ts"], 0))
+				if stopAnchor == "" {
+					almaTurn = store.Str(store.Object(e["host"])["alma_turn"])
+				}
 			}
 		case "start":
 			if promptAnchor == "" {
@@ -143,7 +147,47 @@ func latestHookBoundaries(a store.App, source, sid string) (stopAnchor, promptAn
 			}
 		}
 	}
-	return stopAnchor, promptAnchor
+	return stopAnchor, promptAnchor, almaTurn
+}
+
+// Alma's bash tool also sets ALMA_THREAD_ID. Only ACP agents get a turn
+// file, whose messageId is the storage ID "<threadId>--<UI message id>".
+// Alma clears messageId when the ACP request settles, but keeps threadId.
+func almaACPMessage(host store.Record) (thread, message string) {
+	thread = os.Getenv("ALMA_THREAD_ID")
+	path := os.Getenv("ALMA_TURN_FILE")
+	if thread == "" || path == "" || !filepath.IsAbs(path) {
+		return "", ""
+	}
+	switch host["host"] {
+	case "herdr", "lody", "paseo", "t3code":
+		return "", ""
+	}
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 4096 {
+		return "", ""
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", ""
+	}
+	defer f.Close()
+	state, err := store.ReadObject(io.LimitReader(f, 4096), false)
+	if err != nil || state["threadId"] != thread {
+		return "", ""
+	}
+	if _, ok := state["messageId"]; !ok {
+		return thread, ""
+	}
+	message = store.Str(state["messageId"])
+	if !strings.HasPrefix(message, thread+"--") || len(message) == len(thread)+2 {
+		return "", ""
+	}
+	return thread, message
+}
+
+func duplicateAlmaTurn(a store.App, message string) bool {
+	return duplicate(a, "alma", message, "acp", "", "")
 }
 
 func duplicate(a store.App, source, sid, event, scope, content string) bool {
@@ -287,6 +331,7 @@ func handleHook(a store.App, source, requestedEvent string, input *os.File) erro
 		_, _ = io.Copy(io.Discard, input)
 		return nil
 	}
+	almaThread, almaMessage := almaACPMessage(host)
 	if err := a.EnsureDirs(); err != nil {
 		return err
 	}
@@ -319,12 +364,21 @@ func handleHook(a store.App, source, requestedEvent string, input *os.File) erro
 	turn := store.Record{"source": source, "sid": sid, "cwd": cwd, "host": host, "ts": now}
 	eventID := payloadEventID(payload)
 	var boundariesLoaded bool
-	var stopAnchor, promptAnchor string
+	var stopAnchor, promptAnchor, promptAlmaTurn string
 	loadBoundaries := func() {
 		if !boundariesLoaded {
-			stopAnchor, promptAnchor = latestHookBoundaries(a, source, sid)
+			stopAnchor, promptAnchor, promptAlmaTurn = latestHookBoundaries(a, source, sid)
 			boundariesLoaded = true
 		}
+	}
+	if almaThread != "" && almaMessage == "" && event == "stop" {
+		loadBoundaries()
+		if strings.HasPrefix(promptAlmaTurn, almaThread+"--") {
+			almaMessage = promptAlmaTurn
+		}
+	}
+	if almaMessage != "" {
+		host["alma_turn"] = almaMessage
 	}
 	promptDuplicate := func(text string) bool {
 		if eventID != "" {
@@ -469,8 +523,12 @@ func Worker(a store.App, path string) {
 	if err := RunJob(a, path); err != nil {
 		a.LogError("worker", err)
 	}
+	cleanupWorkerFiles(a, "dedupe", "jobs")
+}
+
+func cleanupWorkerFiles(a store.App, dirs ...string) {
 	cutoff := time.Now().Add(-time.Hour)
-	for _, dir := range []string{"dedupe", "jobs"} {
+	for _, dir := range dirs {
 		files, _ := os.ReadDir(a.Path(dir))
 		for _, file := range files {
 			if dir == "jobs" && !strings.HasSuffix(file.Name(), ".json") {
@@ -484,6 +542,10 @@ func Worker(a store.App, path string) {
 }
 
 func RunJob(a store.App, path string) error {
+	return runJob(a, path, 1500*time.Millisecond)
+}
+
+func runJob(a store.App, path string, almaGrace time.Duration) error {
 	absolute, err := filepath.Abs(path)
 	if err != nil || filepath.Dir(absolute) != a.Path("jobs") || filepath.Ext(absolute) != ".json" {
 		return fmt.Errorf("worker job must be a .json file in the jobs directory")
@@ -509,6 +571,15 @@ func RunJob(a store.App, path string) error {
 	}
 	if store.Str(j.Stop["stop_id"]) == "" || store.Str(j.Stop["sid"]) == "" {
 		return errors.New("invalid worker stop")
+	}
+	// ACP can wait for the stop hook before Alma fires didReceive. Give
+	// the plugin first choice here, never on the synchronous hook path.
+	host := store.Object(j.Stop["host"])
+	if message := store.Str(host["alma_turn"]); message != "" && host["adapter"] != true {
+		time.Sleep(almaGrace)
+		if a.Paused() || duplicateAlmaTurn(a, message) {
+			return nil
+		}
 	}
 	mode := DeliveryHook
 	if j.Shadow {

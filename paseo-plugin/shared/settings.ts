@@ -80,6 +80,7 @@ export const CoreStatusSchema = z.object({
     .optional(),
   runtime_status: z.string().optional(),
   herdr_status: z.string().optional(),
+  alma_status: z.string().optional(),
 });
 export type CoreStatus = z.infer<typeof CoreStatusSchema>;
 
@@ -181,6 +182,7 @@ export const UpdateCheckInfoSchema = z.object({
   release_url: z.string(),
   runtime_status: z.string().optional(),
   herdr_status: z.string().optional(),
+  alma_status: z.string().optional(),
 });
 export type UpdateCheckInfo = z.infer<typeof UpdateCheckInfoSchema>;
 

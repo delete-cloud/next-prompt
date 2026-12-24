@@ -252,10 +252,10 @@ func TestUpdateCheckAgainstLocalServer(t *testing.T) {
 		if got := formatRuntimeDriftHint(install.RuntimeInfo{Status: install.RuntimeUnmanaged, Path: "/tmp/rt"}); strings.Contains(got, "install --refresh") || !strings.Contains(got, "move or remove") {
 			t.Fatalf("unexpected unmanaged runtime hint: %q", got)
 		}
-		if got := formatHerdrDriftHint(install.HerdrModInfo{Status: install.HerdrModModified, Path: "/tmp/hm"}); !strings.Contains(got, "move or remove modified files") || !strings.Contains(got, "--only herdr") {
+		if got := formatModDriftHint("herdr mod", "herdr", "Herdr", install.ModInfo{Status: install.HerdrModModified, Path: "/tmp/hm"}); !strings.Contains(got, "move or remove modified files") || !strings.Contains(got, "--only herdr") {
 			t.Fatalf("unexpected modified herdr hint: %q", got)
 		}
-		if got := formatHerdrDriftHint(install.HerdrModInfo{Status: install.HerdrModUnmanaged, Path: "/tmp/hm"}); strings.Contains(got, "install --refresh") || !strings.Contains(got, "move or remove") {
+		if got := formatModDriftHint("herdr mod", "herdr", "Herdr", install.ModInfo{Status: install.HerdrModUnmanaged, Path: "/tmp/hm"}); strings.Contains(got, "install --refresh") || !strings.Contains(got, "move or remove") {
 			t.Fatalf("unexpected unmanaged herdr hint: %q", got)
 		}
 	})

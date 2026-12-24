@@ -25,7 +25,7 @@ const runtimeManifestName = ".manifest.json"
 var beforeRuntimeFileWrite func(name, target string)
 
 // BuildVersion is populated by cmd/next-prompt so installer manifests record which binary
-// version materialized runtime/ and herdr-mod/.
+// version materialized runtime/, the Herdr mod and the Alma plugin.
 var BuildVersion = "dev"
 
 type runtimeManifest struct {

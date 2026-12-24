@@ -59,7 +59,7 @@ func setupCommand(flags *flag.FlagSet) invocation {
 }
 
 func installCommand(f *flag.FlagSet) invocation {
-	only := f.String("only", "", "comma-separated install targets (claude,codex,devin,agy,lody,paseo,herdr,t3,runtime)")
+	only := f.String("only", "", "comma-separated install targets (claude,codex,devin,agy,lody,paseo,herdr,alma,t3,runtime)")
 	isUninstall := f.Name() == "uninstall"
 	var refresh *bool
 	if !isUninstall {

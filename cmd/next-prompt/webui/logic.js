@@ -355,7 +355,8 @@ export function hasRefreshableDrift(status) {
   if (!status || typeof status !== "object") return false;
   return (
     REFRESHABLE_DRIFT_STATUSES.includes(status.runtime_status) ||
-    REFRESHABLE_DRIFT_STATUSES.includes(status.herdr_status)
+    REFRESHABLE_DRIFT_STATUSES.includes(status.herdr_status) ||
+    REFRESHABLE_DRIFT_STATUSES.includes(status.alma_status)
   );
 }
 
@@ -367,6 +368,9 @@ export function describeIntegrationDrift(status) {
   }
   if (REFRESHABLE_DRIFT_STATUSES.includes(status.herdr_status)) {
     parts.push(`herdr: ${status.herdr_status}`);
+  }
+  if (REFRESHABLE_DRIFT_STATUSES.includes(status.alma_status)) {
+    parts.push(`alma: ${status.alma_status}`);
   }
   if (parts.length === 0) return "";
   return `Integrations need refresh (${parts.join(", ")}).`;
@@ -394,6 +398,7 @@ export function reconcileUpdateCheckWithStatus(updateCheck, status) {
     ...updateCheck,
     runtime_status: typeof status.runtime_status === "string" ? status.runtime_status : updateCheck.runtime_status,
     herdr_status: typeof status.herdr_status === "string" ? status.herdr_status : updateCheck.herdr_status,
+    alma_status: typeof status.alma_status === "string" ? status.alma_status : updateCheck.alma_status,
   };
   if (next.status !== "update_available") return next;
   const current = parseStableSemver(status.version);

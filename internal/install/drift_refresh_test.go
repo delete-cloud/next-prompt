@@ -273,7 +273,7 @@ func TestRefreshDoesNotAdoptEmptyManifestDirectories(t *testing.T) {
 	if err := os.MkdirAll(herdrDir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	writeManifestFile(t, filepath.Join(herdrDir, herdrModManifestName), map[string]any{"files": map[string]string{}})
+	writeManifestFile(t, filepath.Join(herdrDir, managedDirManifestName), map[string]any{"files": map[string]string{}})
 
 	out, err := testutil.CaptureStdout(t, func() error {
 		return Refresh(a, "")
@@ -314,10 +314,10 @@ func TestRefreshDoesNotResurrectConcurrentlyUninstalledIntegrations(t *testing.T
 
 	// Simulate concurrent uninstall completing right after Refresh's pre-check and before each lock.
 	prevHookHook := beforeHookRefreshLock
-	prevHerdrHook := beforeHerdrRefreshLock
+	prevHerdrHook := beforeManagedRefreshLock
 	t.Cleanup(func() {
 		beforeHookRefreshLock = prevHookHook
-		beforeHerdrRefreshLock = prevHerdrHook
+		beforeManagedRefreshLock = prevHerdrHook
 	})
 	beforeHookRefreshLock = func(path string) {
 		if path == codexHooks {
@@ -326,7 +326,7 @@ func TestRefreshDoesNotResurrectConcurrentlyUninstalledIntegrations(t *testing.T
 			})
 		}
 	}
-	beforeHerdrRefreshLock = func(string) {
+	beforeManagedRefreshLock = func(string) {
 		_, _ = testutil.CaptureStdout(t, func() error {
 			return Install(a, "herdr", true)
 		})
@@ -531,13 +531,13 @@ func TestCaseOnlyAssetRenameDoesNotDeletePlannedAsset(t *testing.T) {
 	}
 
 	// Simulate an old manifest that recorded "Main.js" with identical bytes to planned "main.js".
-	_, manifest, _, err := readHerdrManifestWithState(a)
+	_, manifest, _, err := herdrMod.readManifest(a)
 	if err != nil || manifest == nil {
 		t.Fatalf("readHerdrManifestWithState = (%v, %v)", manifest, err)
 	}
 	manifest.Files["Main.js"] = manifest.Files["main.js"]
 	delete(manifest.Files, "main.js")
-	writeManifestFile(t, filepath.Join(modDir, herdrModManifestName), manifest)
+	writeManifestFile(t, filepath.Join(modDir, managedDirManifestName), manifest)
 
 	if _, err := installHerdrMod(a, true); err != nil {
 		t.Fatalf("installHerdrMod failed on case-only rename: %v", err)
@@ -556,13 +556,13 @@ func TestCaseOnlyAssetRenameDoesNotDeletePlannedAsset(t *testing.T) {
 	if err := os.WriteFile(lowerPath, oldBytes, 0644); err != nil {
 		t.Fatal(err)
 	}
-	_, manifest, _, err = readHerdrManifestWithState(a)
+	_, manifest, _, err = herdrMod.readManifest(a)
 	if err != nil || manifest == nil {
 		t.Fatalf("readHerdrManifestWithState = (%v, %v)", manifest, err)
 	}
 	manifest.Files["Main.js"] = store.SHA256Hex(oldBytes)
 	delete(manifest.Files, "main.js")
-	writeManifestFile(t, filepath.Join(modDir, herdrModManifestName), manifest)
+	writeManifestFile(t, filepath.Join(modDir, managedDirManifestName), manifest)
 
 	if info, err := InspectHerdrMod(a); err != nil || info.Status != HerdrModOutdated {
 		t.Fatalf("InspectHerdrMod for case-only rename + content update = (%+v, %v), want outdated", info, err)
@@ -591,7 +591,7 @@ func TestInspectHerdrModOutdatedVsIncompleteAndModified(t *testing.T) {
 	}
 
 	// Simulate older version: file on disk matches manifest hash, differs from embedded.
-	_, manifest, _, err := readHerdrManifestWithState(a)
+	_, manifest, _, err := herdrMod.readManifest(a)
 	if err != nil || manifest == nil {
 		t.Fatalf("readHerdrManifestWithState = (%v, %v)", manifest, err)
 	}
@@ -833,7 +833,7 @@ func TestRefreshAndInstallUpToDateWordingAndNoOp(t *testing.T) {
 	rtSample := filepath.Join(a.Path("runtime"), "paseo-plugin", "paseo-plugin.json")
 	rtManifest := filepath.Join(a.Path("runtime"), runtimeManifestName)
 	herdrSample := filepath.Join(HerdrModDir(a), "main.js")
-	herdrManifest := filepath.Join(HerdrModDir(a), herdrModManifestName)
+	herdrManifest := filepath.Join(HerdrModDir(a), managedDirManifestName)
 	tracked := []string{codexPath, devinPath, agyPath, claudePath, rtSample, rtManifest, herdrSample, herdrManifest}
 	beforeBytes := make(map[string][]byte, len(tracked))
 	beforeInfos := make(map[string]os.FileInfo, len(tracked))
@@ -966,7 +966,7 @@ func TestRefreshAndInstallUpToDateWordingAndNoOp(t *testing.T) {
 	}
 
 	// 6. Outdated herdr mod asset triggers refreshed on Refresh, then up to date on next Refresh.
-	_, hManifest, _, err := readHerdrManifestWithState(a)
+	_, hManifest, _, err := herdrMod.readManifest(a)
 	if err != nil || hManifest == nil {
 		t.Fatalf("readHerdrManifestWithState = (%v, %v)", hManifest, err)
 	}

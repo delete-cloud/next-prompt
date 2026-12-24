@@ -130,7 +130,7 @@ func TestHerdrInstallAutoDetectAndIdempotentReinstall(t *testing.T) {
 			t.Fatal(err)
 		}
 		modDir := HerdrModDir(a)
-		for _, name := range []string{"mod.json", "main.js", "logic.js", "OVERVIEW.md", herdrModManifestName} {
+		for _, name := range []string{"mod.json", "main.js", "logic.js", "OVERVIEW.md", managedDirManifestName} {
 			if _, err := os.Stat(filepath.Join(modDir, name)); err != nil {
 				t.Fatalf("missing installed file %s: %v", name, err)
 			}
@@ -158,7 +158,7 @@ func TestHerdrInstallAutoDetectAndIdempotentReinstall(t *testing.T) {
 		if err := os.WriteFile(mainPath, oldContent, 0644); err != nil {
 			t.Fatal(err)
 		}
-		manifestPath := filepath.Join(modDir, herdrModManifestName)
+		manifestPath := filepath.Join(modDir, managedDirManifestName)
 		var m runtimeManifest
 		if err := json.Unmarshal(testutil.MustReadRuntimeFile(t, manifestPath), &m); err != nil {
 			t.Fatal(err)
@@ -309,14 +309,14 @@ func TestHerdrInstallRefusesSymlinksAndTOCTOU(t *testing.T) {
 		}
 		mainPath := filepath.Join(HerdrModDir(a), "main.js")
 		const concurrentEdit = "// concurrent user edit\n"
-		beforeHerdrFileWrite = func(name, target string) {
+		beforeManagedFileWrite = func(name, target string) {
 			if name == "main.js" {
 				if err := os.WriteFile(target, []byte(concurrentEdit), 0644); err != nil {
 					t.Errorf("inject concurrent edit: %v", err)
 				}
 			}
 		}
-		t.Cleanup(func() { beforeHerdrFileWrite = nil })
+		t.Cleanup(func() { beforeManagedFileWrite = nil })
 
 		if _, err := installHerdrMod(a, true); err == nil || !strings.Contains(err.Error(), "changed concurrently") {
 			t.Fatalf("expected concurrent modification error, got %v", err)
@@ -329,7 +329,7 @@ func TestHerdrInstallRefusesSymlinksAndTOCTOU(t *testing.T) {
 	t.Run("catches TOCTOU concurrent creation of previously missing file", func(t *testing.T) {
 		a := testutil.RuntimeCLIApp(t)
 		const concurrentCreate = "// created concurrently\n"
-		beforeHerdrFileWrite = func(name, target string) {
+		beforeManagedFileWrite = func(name, target string) {
 			if name == "logic.js" {
 				if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
 					t.Errorf("mkdir: %v", err)
@@ -340,7 +340,7 @@ func TestHerdrInstallRefusesSymlinksAndTOCTOU(t *testing.T) {
 				}
 			}
 		}
-		t.Cleanup(func() { beforeHerdrFileWrite = nil })
+		t.Cleanup(func() { beforeManagedFileWrite = nil })
 
 		if _, err := installHerdrMod(a, true); err == nil || !strings.Contains(err.Error(), "appeared concurrently") {
 			t.Fatalf("expected concurrent creation error, got %v", err)
@@ -421,7 +421,7 @@ func TestHerdrUninstallCleansGeneratedPreservesUserFilesAndUnmanaged(t *testing.
 		if got := string(testutil.MustReadRuntimeFile(t, mainFile)); got != userMain {
 			t.Fatalf("user-modified main.js altered: %q", got)
 		}
-		for _, gone := range []string{"mod.json", "logic.js", "OVERVIEW.md", "jsconfig.json", herdrModManifestName} {
+		for _, gone := range []string{"mod.json", "logic.js", "OVERVIEW.md", "jsconfig.json", managedDirManifestName} {
 			if _, err := os.Lstat(filepath.Join(modDir, gone)); !os.IsNotExist(err) {
 				t.Errorf("expected %s to be removed: %v", gone, err)
 			}
@@ -505,7 +505,7 @@ func TestInspectHerdrModStates(t *testing.T) {
 	}
 
 	// Corrupt manifest returns an error.
-	if err := os.WriteFile(filepath.Join(HerdrModDir(a), herdrModManifestName), []byte("{corrupt"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(HerdrModDir(a), managedDirManifestName), []byte("{corrupt"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := InspectHerdrMod(a); err == nil {

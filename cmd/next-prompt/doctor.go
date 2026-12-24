@@ -122,16 +122,12 @@ func doctor(a store.App, days float64, runProbe bool) (int, error) {
 	if herdrErr != nil {
 		hardErrors = append(hardErrors, fmt.Sprintf("herdr mod invalid: %v", herdrErr))
 	} else {
-		switch herdr.Status {
-		case install.HerdrModOutdated:
-			warnings = append(warnings, fmt.Sprintf("herdr mod is outdated (%s); run 'next-prompt install --refresh' and restart Herdr", herdr.Path))
-		case install.HerdrModModified:
-			warnings = append(warnings, fmt.Sprintf("herdr mod has local modifications (%s); move or remove modified files before running 'next-prompt install --only herdr'", herdr.Path))
-		case install.HerdrModIncomplete:
-			warnings = append(warnings, fmt.Sprintf("herdr mod is incomplete (%s); run 'next-prompt install --only herdr' to repair", herdr.Path))
-		case install.HerdrModUnmanaged:
-			warnings = append(warnings, fmt.Sprintf("herdr mod directory is unmanaged (%s); move or remove it if you want next-prompt to manage it", herdr.Path))
-		}
+		warnings = append(warnings, modWarnings("herdr mod", "herdr", "Herdr", herdr)...)
+	}
+	if alma, almaErr := install.InspectAlmaPlugin(a); almaErr != nil {
+		hardErrors = append(hardErrors, fmt.Sprintf("alma plugin invalid: %v", almaErr))
+	} else {
+		warnings = append(warnings, modWarnings("alma plugin", "alma", "Alma", alma)...)
 	}
 
 	if state := t3PatchState(a); strings.HasPrefix(state, "NOT APPLIED") || strings.HasPrefix(state, "ERROR") {
@@ -321,4 +317,20 @@ func claudeHookCompat(a store.App, seen map[string]bool) bool {
 		}
 	}
 	return false
+}
+
+// modWarnings describes a managed plugin directory that needs attention; app is the host to restart.
+func modWarnings(label, target, app string, info install.ModInfo) []string {
+	switch info.Status {
+	case install.ModOutdated:
+		return []string{fmt.Sprintf("%s is outdated (%s); run 'next-prompt install --refresh' and restart %s", label, info.Path, app)}
+	case install.ModModified:
+		return []string{fmt.Sprintf("%s has local modifications (%s); move or remove modified files before running 'next-prompt install --only %s'", label, info.Path, target)}
+	case install.ModIncomplete:
+		return []string{fmt.Sprintf("%s is incomplete (%s); run 'next-prompt install --only %s' to repair", label, info.Path, target)}
+	case install.ModUnmanaged:
+		return []string{fmt.Sprintf("%s directory is unmanaged (%s); move or remove it if you want next-prompt to manage it", label, info.Path)}
+	default:
+		return nil
+	}
 }

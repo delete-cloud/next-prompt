@@ -179,7 +179,14 @@ func status(a store.App) error {
 		fmt.Printf("  runtime assets %s  (%s)\n", runtimeStatusLabel(rtInfo.Status), rtInfo.Path)
 	}
 	if herdr.Status != install.HerdrModNotInstalled || install.HerdrDetected(a) {
-		fmt.Printf("  herdr mod      %s  (%s)\n", herdrStatusLabel(herdr.Status), herdr.Path)
+		fmt.Printf("  herdr mod      %s  (%s)\n", modStatusLabel(herdr.Status), herdr.Path)
+	}
+	alma, err := install.InspectAlmaPlugin(a)
+	if err != nil {
+		return err
+	}
+	if alma.Status != install.ModNotInstalled || install.AlmaDetected(a) {
+		fmt.Printf("  alma plugin    %s  (%s)\n", modStatusLabel(alma.Status), alma.Path)
 	}
 	if install.LodyEnabled(cfg) {
 		rt, reg := install.LodyRoots(a)
@@ -342,6 +349,7 @@ type statusPayloadJSON struct {
 	NativeClaudeBy string               `json:"native_claude_origin"`
 	RuntimeStatus  string               `json:"runtime_status,omitempty"`
 	HerdrStatus    string               `json:"herdr_status,omitempty"`
+	AlmaStatus     string               `json:"alma_status,omitempty"`
 	Cache24h       *statusCache24hJSON  `json:"cache_24h,omitempty"`
 }
 
@@ -461,6 +469,9 @@ func statusJSON(a store.App) error {
 	if hInfo, hErr := install.InspectHerdrMod(a); hErr == nil && hInfo.Status != install.HerdrModNotInstalled {
 		payload.HerdrStatus = string(hInfo.Status)
 	}
+	if info, err := install.InspectAlmaPlugin(a); err == nil && info.Status != install.ModNotInstalled {
+		payload.AlmaStatus = string(info.Status)
+	}
 	if _, events, err := a.EventsWithEval(); err == nil {
 		var dayCache eval.CacheTotals
 		day := store.Timestamp(time.Now().Add(-24 * time.Hour))
@@ -482,11 +493,11 @@ func statusJSON(a store.App) error {
 	return enc.Encode(payload)
 }
 
-func herdrStatusLabel(status install.HerdrModStatus) string {
+func modStatusLabel(status install.ModStatus) string {
 	switch status {
-	case install.HerdrModNotInstalled:
+	case install.ModNotInstalled:
 		return "not installed"
-	case install.HerdrModOutdated:
+	case install.ModOutdated:
 		return "outdated (run 'next-prompt install --refresh')"
 	default:
 		return string(status)

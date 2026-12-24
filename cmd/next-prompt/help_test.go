@@ -75,8 +75,8 @@ func TestCommandHelpAllForms(t *testing.T) {
 	}
 	for _, cmd := range []string{"install", "uninstall"} {
 		code, out := runRuntimeCLI(t, cmd, "--help")
-		if code != 0 || !strings.Contains(out, "herdr") {
-			t.Errorf("%s --help missing herdr target (code=%d):\n%s", cmd, code, out)
+		if code != 0 || !strings.Contains(out, "herdr,alma") {
+			t.Errorf("%s --help missing herdr or alma target (code=%d):\n%s", cmd, code, out)
 		}
 	}
 }

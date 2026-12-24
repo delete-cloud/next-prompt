@@ -451,3 +451,46 @@ func TestHerdrInstallAndUninstallCLI(t *testing.T) {
 		t.Fatalf("herdr mod dir survived uninstall: %v", err)
 	}
 }
+
+func TestAlmaInstallAndUninstallCLI(t *testing.T) {
+	a := testutil.RuntimeCLIApp(t)
+	t.Setenv("ALMA_PLUGINS_DIR", filepath.Join(a.Home, "alma override", "plugins"))
+	dir := filepath.Join(install.AlmaPluginsDir(a), "next-prompt")
+
+	code, out := runRuntimeCLI(t, "install", "--only", "alma")
+	if code != 0 || !strings.Contains(out, "alma    installed in: "+dir) {
+		t.Fatalf("install --only alma exited %d:\n%s", code, out)
+	}
+	for _, name := range []string{"manifest.json", "main.ts", "turn.ts", ".manifest.json"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Fatalf("missing installed Alma plugin file %s: %v", name, err)
+		}
+	}
+	code, out = runRuntimeCLI(t, "status")
+	if code != 0 || !strings.Contains(out, "alma plugin    installed  ("+dir+")") {
+		t.Fatalf("status after alma install exited %d:\n%s", code, out)
+	}
+	code, out = runRuntimeCLI(t, "status", "--json")
+	if code != 0 || !strings.Contains(out, `"alma_status":"installed"`) {
+		t.Fatalf("status --json after alma install exited %d:\n%s", code, out)
+	}
+
+	if err := os.Remove(filepath.Join(dir, "turn.ts")); err != nil {
+		t.Fatal(err)
+	}
+	if _, out = runRuntimeCLI(t, "doctor"); !strings.Contains(out, "alma plugin is incomplete") {
+		t.Fatalf("doctor does not report the missing file:\n%s", out)
+	}
+	code, out = runRuntimeCLI(t, "install", "--refresh")
+	if code != 0 || !strings.Contains(out, "alma    refreshed: "+dir) {
+		t.Fatalf("install --refresh exited %d:\n%s", code, out)
+	}
+
+	code, out = runRuntimeCLI(t, "uninstall", "--only", "alma")
+	if code != 0 || !strings.Contains(out, "alma    removed: "+dir) {
+		t.Fatalf("uninstall --only alma exited %d:\n%s", code, out)
+	}
+	if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+		t.Fatalf("Alma plugin dir survived uninstall: %v", err)
+	}
+}
