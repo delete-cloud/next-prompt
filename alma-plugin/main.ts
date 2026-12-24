@@ -24,6 +24,7 @@ interface WillSend {
 }
 interface DidReceive {
 	threadId: string;
+	message?: { id: string };
 	model?: string;
 	providerId?: string;
 	response: { content: string; finishReason?: string; finishReasonNormalized?: string };
@@ -170,7 +171,7 @@ export function activate(alma: AlmaContext, copy: (text: string) => Promise<bool
 
 	const turnOf = (threadId: string) => ({ source: "alma", sid: threadId, host: { host: "alma" } });
 
-	const predict = async ({ threadId, model, providerId, response }: DidReceive) => {
+	const predict = async ({ threadId, message: assistant, model, providerId, response }: DidReceive) => {
 		const startedAt = running.get(threadId)?.startedAt;
 		reset(threadId);
 		const turn = { abort: new AbortController() };
@@ -181,7 +182,7 @@ export function activate(alma: AlmaContext, copy: (text: string) => Promise<bool
 			const message = await turnEnded(
 				{
 					...turnOf(threadId),
-					host: { host: "alma", provider: providerId, model },
+					host: { host: "alma", provider: providerId, model, message_id: assistant?.id },
 					outcome: outcomeOf(response),
 					reason: response.finishReason,
 					assistant: text?.reply || response.content,

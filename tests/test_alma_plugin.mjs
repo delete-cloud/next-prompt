@@ -64,7 +64,7 @@ function fakeAlma(messages = [user("fix it"), assistant(text("Fixed."))]) {
 		click: () => commands.get(alma.item.command.replace(/^next-prompt\./, "")).handler(),
 		open: (threadId) => alma.fire("thread.activated", { threadId }),
 		finish: (threadId, response = {}) =>
-			alma.fire("chat.message.didReceive", { threadId, model: "m1", providerId: "p1", response: { content: "Fixed.", ...response } }),
+			alma.fire("chat.message.didReceive", { threadId, message: { id: "a1" }, model: "m1", providerId: "p1", response: { content: "Fixed.", ...response } }),
 	};
 	const disposable = () => ({ dispose: () => alma.disposed++ });
 	alma.item = {
@@ -161,7 +161,7 @@ try {
 		const { turn } = calls("turn").at(-1);
 		assert.equal(turn.source, "alma");
 		assert.equal(turn.sid, "t1");
-		assert.deepEqual(turn.host, { host: "alma", provider: "p1", model: "m1" });
+		assert.deepEqual(turn.host, { host: "alma", provider: "p1", model: "m1", message_id: "a1" });
 		assert.equal(turn.outcome, "completed");
 		assert.equal(turn.prompt, "fix it");
 		assert.equal(turn.assistant, "Fixed.");
@@ -248,8 +248,11 @@ try {
 		assert.equal(alma.shown, false);
 
 		before = calls("turn").length;
+		const starts = calls("turn-start").length;
+		alma.fire("chat.message.willSend", { threadId: "telegram" });
 		alma.finish("telegram");
 		await sleep(300);
+		assert.equal(calls("turn-start").length, starts);
 		assert.equal(calls("turn").length, before);
 		plugin.dispose();
 	});

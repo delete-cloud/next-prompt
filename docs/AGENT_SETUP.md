@@ -214,7 +214,7 @@ Available `--only` targets: `runtime`, `lody`, `paseo`, `herdr`, `alma`, `claude
    next-prompt install --only alma
    ```
 2. Tell the user what to expect: the suggestion shows in the tools row under the composer, and a click copies it. There is no ghost text or Tab in Alma.
-3. If the user runs an ACP agent in Alma that also has next-prompt CLI hooks, suggest adding `NEXT_PROMPT_SHIM=1` to that agent's environment variables in Alma, so its turns are not predicted twice.
+3. Leave ACP agent settings alone. The plugin and CLI hook automatically deduplicate by assistant message ID. If the plugin is inactive or skips the thread, the hook keeps its normal policy. Older Alma builds without ACP turn IDs may still predict twice. See [Alma](HOSTS.md#alma) for limits.
 4. Clean rollback: `next-prompt uninstall --only alma`.
 
 ### CLI Hooks (macOS / Linux / Windows)

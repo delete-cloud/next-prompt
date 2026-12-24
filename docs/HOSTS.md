@@ -97,9 +97,12 @@ See the [Herdr mod overview](../herdr-mod/OVERVIEW.md) for palette commands, sta
 
 1. Run `next-prompt install` (adds the plugin when `~/.config/alma` exists) or `next-prompt install --only alma`. It writes `next-prompt/` into `~/.config/alma/plugins`, or into `ALMA_PLUGINS_DIR` if set, and touches nothing else in Alma.
 2. Restart Alma, then complete a turn. The plugin is listed under Alma's plugin settings, where you can disable it.
-3. **ACP agents such as Claude Code**: if you also installed next-prompt's CLI hooks for that agent, its turns in Alma are predicted twice, once by the hook and once by the plugin. To keep only the plugin's, open that agent in Alma's provider settings and add the environment variable `NEXT_PROMPT_SHIM=1`.
 
-Only conversations you have opened in Alma are predicted, so bot channels and scheduled runs cost nothing. Alma's Herdr chats do not go through its plugin hooks and are not covered.
+**ACP agents with CLI hooks** need no extra setup. When Alma supplies the same assistant message ID to both paths, the hook's background worker gives the plugin 1.5 seconds to take the turn. If the plugin is missing, disabled, fails to load or skips the conversation, the hook follows its usual policy. Claude Code hooks still defer to native suggestions by default.
+
+The plugin skips unopened conversations once Alma reports an active thread. Separate CLI hooks can still run there and in commands launched by Alma's bash tool. Alma's Herdr chats bypass the plugin.
+
+Older Alma builds without ACP turn IDs can still produce two predictions. The same can happen if the IDs differ, the two paths use different next-prompt data directories or they reach the predictor more than 20 seconds apart.
 
 Uninstall with `next-prompt uninstall --only alma`. It removes the files it wrote and keeps any you edited.
 

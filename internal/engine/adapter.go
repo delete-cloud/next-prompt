@@ -117,6 +117,17 @@ func handleAdapterEnd(a store.App, input io.Reader, sid *any, deliver DeliverMes
 	if err != nil {
 		return err
 	}
+	// Claim only a prediction-ready didReceive. A turn-start alone cannot
+	// tell us whether the plugin will still be active when the turn ends.
+	if source == "alma" && !store.Truthy(stop["skip"]) {
+		if id := store.Str(host["message_id"]); id != "" && store.Str(turn["sid"]) != "" {
+			defer cleanupWorkerFiles(a, "dedupe") // plugin-only installs may never run a worker
+			if duplicateAlmaTurn(a, store.Str(turn["sid"])+"--"+id) {
+				_, err := deliver(clear(*sid, "duplicate"))
+				return err
+			}
+		}
+	}
 	var transcript []string
 	for _, prompt := range store.List(turn["transcript_prompts"]) {
 		if text := store.Str(prompt); text != "" {

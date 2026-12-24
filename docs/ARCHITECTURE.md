@@ -157,7 +157,10 @@
 - **安装**：与 Herdr GUI Mod 共用 `internal/install/managed_dir.go`（清单、哈希校验、刷新与只删自己文件的卸载）；两者各自只保留检测逻辑、目标目录和提示。检测到 `~/.config/alma` 时自动安装，目录可由 Alma 自己的 `ALMA_PLUGINS_DIR` 覆盖。
 - **通信**：安装时把 `paseo-plugin/server/turn.ts` 一并写入插件目录，两个插件共用同一份核心协议代码。`alma-plugin/main.ts` 只负责把 Alma 的 hook（`willSend` / `didReceive` / `thread.activated` / `thread.deleted`）翻译成协议消息。
 - **显示**：Alma 没有让插件写输入框的接口，因此建议显示在输入框下方的工具行，点击后复制并上报 `accepted --via alma`。不改 Alma 源码，不写它的数据库，也不修改它的进程环境变量。
-- **范围**：只预测在 Alma 里打开过的会话，机器人频道和定时任务不触发模型调用。
+- **范围**：首次收到 `thread.activated` 后，插件只处理打开过的会话。此前为兼容旧版，所有会话都视为已打开。插件跳过的会话仍可走 CLI hook。
+- **ACP 消息匹配**：插件在 `didReceive` 将 `message.id` 放入 `host.message_id`，核心用 `threadId--message.id` 对应 ACP 的存储 ID。hook 只读 `ALMA_TURN_FILE`，校验其中的 `threadId` 与 `ALMA_THREAD_ID` 一致。若 Alma 已清空文件中的 `messageId`，则从同一 agent 会话尚未结束的 prompt 找回同线程的 ID。Alma 自带 bash 工具只传线程和消息环境变量，嵌套 CLI 照常工作。
+- **预测去重**：两路各自记录回合。hook 返回后，后台 worker 等 1.5 秒，让插件优先预测。可预测的 `turn` 和 worker 按消息 ID 复用 `dedupe/` 的原子占位，20 秒内只有先到的一方调用预测逻辑。异步 `turn-start` 不占位，因此插件未加载、停用或只报告了开始时，hook 仍按原策略执行。
+- **限制**：旧版缺少 ACP 消息 ID、两端 ID 不同、数据目录不同或间隔超过 20 秒时可能重复。插件迟到时可能只有 hook 的结果，Alma 工具行没有建议。占位后进程异常退出也不会自动补预测。
 
 ### 7.7 T3 Code 加载时补丁（macOS Experimental，`t3-adapter/` + `bin/np-t3`）
 
