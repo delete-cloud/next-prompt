@@ -21,6 +21,7 @@ Before changing anything, inspect the target machine (without printing any secre
    - **Lody**: `~/.lody` (or `$LODY_DATA_DIR`), and whether `lody` is running.
    - **Paseo**: `$PASEO_HOME/config.json` (default `~/.paseo/config.json`) and installed Paseo version (must be **`>= 0.18.1`** for plugins).
    - **Herdr GUI**: `$HERDR_APP_HOME` (default `~/.config/herdr-app`), `herdr-app` on `PATH`, or `/Applications/Herdr.app` (`~/Applications/Herdr.app` on macOS).
+   - **Alma**: `~/.config/alma` (plugins in `~/.config/alma/plugins`, or `$ALMA_PLUGINS_DIR`).
    - **CLI hooks**: `~/.claude/settings.json`, `~/.codex/hooks.json`, `~/.config/devin/config.json` (or `%APPDATA%\devin\config.json` on Windows), `~/.gemini/config/hooks.json`.
 4. **Available model endpoints** (check existence/names only—never echo key values):
    - **Magpie**: local `GET http://127.0.0.1:3425/v1/models` (2 s timeout), or env vars `MAGPIE_BASE_URL` / `MAGPIE_API_KEY` for a custom-port or remote Magpie gateway.
@@ -172,7 +173,7 @@ Keep `setup`'s default live probe enabled (do not pass `--no-probe` or `--force`
 
 ## Step 3: Install Host Integrations (`next-prompt install`)
 
-Available `--only` targets: `runtime`, `lody`, `paseo`, `herdr`, `claude`, `codex`, `devin`, `agy`, `t3`. Always include `runtime` alongside `lody`, `paseo`, or `t3` on first install.
+Available `--only` targets: `runtime`, `lody`, `paseo`, `herdr`, `alma`, `claude`, `codex`, `devin`, `agy`, `t3`. Always include `runtime` alongside `lody`, `paseo`, or `t3` on first install.
 
 ### Paseo (`>= 0.18.1`, macOS / Linux / Windows)
 1. **Check Paseo version and home directory first**. Resolve `$PASEO_HOME` (default `~/.paseo`). If Paseo is `< 0.18.1`, plugins are not supported—ask the user to upgrade Paseo first (on Windows, `winget upgrade --id Paseo.Paseo -e` upgrades cleanly when installed via winget).
@@ -207,6 +208,15 @@ Available `--only` targets: `runtime`, `lody`, `paseo`, `herdr`, `claude`, `code
 2. Remind the user to enable the floating card once in Herdr via the command palette (**Next Prompt: Toggle floating card**, or `herdr-app do mod.open --name next-prompt`); Herdr keeps it enabled across restarts (`keep: true`) without modifying the built-in `main` layout, and hides it completely when idle or paused. Optionally mention the `keys.json` binding `"alt-p": "next-prompt.insert"`.
 3. Clean rollback: `next-prompt uninstall --only herdr` verifies `.manifest.json`, removes unmodified managed files and Herdr's generated `gpui-kit.d.ts` / `jsconfig.json`, and preserves any user-edited or extra files.
 
+### Alma (macOS / Linux / Windows)
+1. Install the bundled plugin (a bare `next-prompt install` also does this when Alma is detected), then ask the user to restart Alma:
+   ```sh
+   next-prompt install --only alma
+   ```
+2. Tell the user what to expect: the suggestion shows in the tools row under the composer, and a click copies it. There is no ghost text or Tab in Alma.
+3. If the user runs an ACP agent in Alma that also has next-prompt CLI hooks, suggest adding `NEXT_PROMPT_SHIM=1` to that agent's environment variables in Alma, so its turns are not predicted twice.
+4. Clean rollback: `next-prompt uninstall --only alma`.
+
 ### CLI Hooks (macOS / Linux / Windows)
 Install only the CLIs the user actually uses, e.g.:
 ```sh
@@ -239,6 +249,7 @@ Confirm all of the following before reporting done:
    - Auto-wrapped Lody agents show `Lody <agent> ... (launcher)` (manual Lody Custom ACP and Claude Code overrides do not print a `Lody ... (launcher)` row—verify those by running a fresh turn).
    - Paseo shows `paseo plugin configured` (note: `status` checks disk config only; confirm runtime loading via `$PASEO_HOME/daemon.log` and a fresh turn).
    - Herdr GUI shows `herdr mod installed` (and `doctor` reports no `modified`, `incomplete`, or `unmanaged` Herdr mod warnings).
+   - Alma shows `alma plugin installed`.
    - CLI hooks show `installed` (not `MISSING` or `BROKEN`). For Claude Code under the default policy, `native (respect)` (no hook) or `installed (native=respect; idle for claude)` (kept for Grok compat) is expected; the `native policy:` line shows each source's effective policy.
 3. `provider:` shows the expected provider/base URL with key redacted (`key=default`, `key=config`, `key=env:...`, or `key=none` for keyless local endpoints such as Ollama), and `model:` shows the configured chain.
 4. On Windows, optionally confirm `icacls "<resolved-data-dir>\config.json"` (default `%USERPROFILE%\.local\share\next-prompt\config.json`) lists only the current user account.

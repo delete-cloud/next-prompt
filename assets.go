@@ -13,3 +13,8 @@ var PaseoPluginFS embed.FS
 
 //go:embed herdr-mod/mod.json herdr-mod/main.js herdr-mod/logic.js herdr-mod/OVERVIEW.md
 var HerdrModFS embed.FS
+
+// AlmaPluginFS is installed together with paseo-plugin/server/turn.ts, the wire both plugins share.
+//
+//go:embed alma-plugin/manifest.json alma-plugin/main.ts
+var AlmaPluginFS embed.FS

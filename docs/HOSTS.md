@@ -1,6 +1,6 @@
 # Host setup
 
-[Quick start](../README.md#quick-start) · [Lody](#lody) · [Paseo](#paseo) · [Herdr GUI](#herdr-gui-herdr-app) · [T3 Code](#t3-code) · [CLI hooks](#cli-hooks-and-terminal-fallback) · [Launcher paths](#launcher-paths-and-compatibility-aliases)
+[Quick start](../README.md#quick-start) · [Lody](#lody) · [Paseo](#paseo) · [Herdr GUI](#herdr-gui-herdr-app) · [Alma](#alma) · [T3 Code](#t3-code) · [CLI hooks](#cli-hooks-and-terminal-fallback) · [Launcher paths](#launcher-paths-and-compatibility-aliases)
 
 After `next-prompt setup`, run `next-prompt install` to configure all detected hosts. To limit changes, pass a comma-separated list of targets to `install` or `uninstall`.
 
@@ -10,7 +10,7 @@ next-prompt status
 next-prompt doctor
 ```
 
-The full target list is `--only claude,codex,devin,agy,lody,paseo,herdr,t3,runtime`. Installing `lody`, `paseo` or `t3` also writes the shared runtime. For launchers alone, use `next-prompt install --only runtime`.
+The full target list is `--only claude,codex,devin,agy,lody,paseo,herdr,alma,t3,runtime`. Installing `lody`, `paseo` or `t3` also writes the shared runtime. For launchers alone, use `next-prompt install --only runtime`.
 
 Paths starting with `runtime/` are relative to [the data directory](REFERENCE.md#local-files), which defaults to `~/.local/share/next-prompt` on Unix and `%USERPROFILE%\.local\share\next-prompt` on Windows. Use absolute paths in host settings.
 
@@ -90,6 +90,18 @@ See the [Paseo plugin overview](../paseo-plugin/OVERVIEW.md) for binary lookup o
 Uninstall with `next-prompt uninstall --only herdr`. If Herdr is running with the floating card open, uninstall closes the card first, then checks the SHA-256 `.manifest.json` inside `mods/next-prompt`, removes unmodified managed files and Herdr's generated `gpui-kit.d.ts` / `jsconfig.json`, and preserves any user-edited or extra files.
 
 See the [Herdr mod overview](../herdr-mod/OVERVIEW.md) for palette commands, state file path and clipboard behavior.
+
+## Alma
+
+**macOS, Linux and Windows** · The suggestion appears in the tools row under the composer of the conversation it belongs to. Hover to read all of it, click to copy it, then paste. Alma gives plugins no way to write into the composer, so there is no ghost text or Tab.
+
+1. Run `next-prompt install` (adds the plugin when `~/.config/alma` exists) or `next-prompt install --only alma`. It writes `next-prompt/` into `~/.config/alma/plugins`, or into `ALMA_PLUGINS_DIR` if set, and touches nothing else in Alma.
+2. Restart Alma, then complete a turn. The plugin is listed under Alma's plugin settings, where you can disable it.
+3. **ACP agents such as Claude Code**: if you also installed next-prompt's CLI hooks for that agent, its turns in Alma are predicted twice, once by the hook and once by the plugin. To keep only the plugin's, open that agent in Alma's provider settings and add the environment variable `NEXT_PROMPT_SHIM=1`.
+
+Only conversations you have opened in Alma are predicted, so bot channels and scheduled runs cost nothing. Alma's Herdr chats do not go through its plugin hooks and are not covered.
+
+Uninstall with `next-prompt uninstall --only alma`. It removes the files it wrote and keeps any you edited.
 
 ## T3 Code
 

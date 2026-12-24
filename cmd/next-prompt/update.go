@@ -267,6 +267,7 @@ type updateCheckResult struct {
 	ReleaseURL     string        `json:"release_url"`
 	RuntimeStatus  string        `json:"runtime_status,omitempty"`
 	HerdrStatus    string        `json:"herdr_status,omitempty"`
+	AlmaStatus     string        `json:"alma_status,omitempty"`
 }
 
 type updateApplyResult struct {
@@ -279,13 +280,13 @@ type updateApplyResult struct {
 	RestartNote    string        `json:"restart_note,omitempty"`
 }
 
-func inspectUpdateStatus(ctx context.Context, includeDrift bool) (updateCheckResult, string, install.RuntimeInfo, install.HerdrModInfo, error) {
+func inspectUpdateStatus(ctx context.Context, includeDrift bool) (updateCheckResult, string, install.RuntimeInfo, install.ModInfo, install.ModInfo, error) {
 	currentRaw := resolveVersion()
 	currentVer, isRelease := parseStableSemver(currentRaw)
 
 	latestTag, latestVer, err := fetchLatestRelease(ctx)
 	if err != nil {
-		return updateCheckResult{}, "", install.RuntimeInfo{}, install.HerdrModInfo{}, err
+		return updateCheckResult{}, "", install.RuntimeInfo{}, install.ModInfo{}, install.ModInfo{}, err
 	}
 
 	// Always inspect the currently running binary (ignoring NEXT_PROMPT_BIN) so
@@ -318,7 +319,7 @@ func inspectUpdateStatus(ctx context.Context, includeDrift bool) (updateCheckRes
 	}
 
 	var rtInfo install.RuntimeInfo
-	var hInfo install.HerdrModInfo
+	var hInfo, almaInfo install.ModInfo
 	if includeDrift {
 		if a, appErr := store.NewApp(); appErr == nil {
 			if info, rtErr := install.InspectRuntime(a); rtErr == nil {
@@ -333,9 +334,15 @@ func inspectUpdateStatus(ctx context.Context, includeDrift bool) (updateCheckRes
 					res.HerdrStatus = string(info.Status)
 				}
 			}
+			if info, almaErr := install.InspectAlmaPlugin(a); almaErr == nil {
+				almaInfo = info
+				if info.Status != install.ModNotInstalled && info.Status != install.ModInstalled {
+					res.AlmaStatus = string(info.Status)
+				}
+			}
 		}
 	}
-	return res, exePath, rtInfo, hInfo, nil
+	return res, exePath, rtInfo, hInfo, almaInfo, nil
 }
 
 func runUpdateCheck(out io.Writer, includeDrift bool) error {
@@ -346,7 +353,7 @@ func runUpdateCheckWithFormat(out io.Writer, includeDrift, jsonOut bool) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 
-	res, _, rtInfo, hInfo, err := inspectUpdateStatus(ctx, includeDrift)
+	res, _, rtInfo, hInfo, almaInfo, err := inspectUpdateStatus(ctx, includeDrift)
 	if err != nil {
 		return err
 	}
@@ -377,7 +384,10 @@ func runUpdateCheckWithFormat(out io.Writer, includeDrift, jsonOut bool) error {
 		if line := formatRuntimeDriftHint(rtInfo); line != "" {
 			fmt.Fprintln(out, line)
 		}
-		if line := formatHerdrDriftHint(hInfo); line != "" {
+		if line := formatModDriftHint("herdr mod", "herdr", "Herdr", hInfo); line != "" {
+			fmt.Fprintln(out, line)
+		}
+		if line := formatModDriftHint("alma plugin", "alma", "Alma", almaInfo); line != "" {
 			fmt.Fprintln(out, line)
 		}
 	}
@@ -837,7 +847,7 @@ func runUpdateApply(out io.Writer, jsonOut bool) error {
 	}
 
 	checkCtx, checkCancel := context.WithTimeout(overallCtx, 10*time.Second)
-	status, exePath, _, _, err := inspectUpdateStatus(checkCtx, false)
+	status, exePath, _, _, _, err := inspectUpdateStatus(checkCtx, false)
 	checkCancel()
 	if err != nil {
 		return err
@@ -928,7 +938,7 @@ func runUpdateApply(out io.Writer, jsonOut bool) error {
 		InstallOrigin:  status.InstallOrigin,
 		ExecutablePath: realPath,
 		RefreshOutput:  refreshOut,
-		RestartNote:    "Restart next-prompt ui / Herdr / T3 or reload the Paseo plugin if active.",
+		RestartNote:    "Restart next-prompt ui / Herdr / Alma / T3 or reload the Paseo plugin if active.",
 	}
 	if jsonOut {
 		enc := json.NewEncoder(out)
@@ -956,16 +966,16 @@ func formatRuntimeDriftHint(info install.RuntimeInfo) string {
 	}
 }
 
-func formatHerdrDriftHint(info install.HerdrModInfo) string {
+func formatModDriftHint(label, target, app string, info install.ModInfo) string {
 	switch info.Status {
-	case install.HerdrModOutdated:
-		return "herdr mod: outdated (run 'next-prompt install --refresh' and restart Herdr)"
-	case install.HerdrModIncomplete:
-		return "herdr mod: incomplete (run 'next-prompt install --only herdr' to repair)"
-	case install.HerdrModModified:
-		return fmt.Sprintf("herdr mod: modified (%s; move or remove modified files before running 'next-prompt install --only herdr')", info.Path)
-	case install.HerdrModUnmanaged:
-		return fmt.Sprintf("herdr mod: unmanaged (%s; move or remove it if you want next-prompt to manage it)", info.Path)
+	case install.ModOutdated:
+		return fmt.Sprintf("%s: outdated (run 'next-prompt install --refresh' and restart %s)", label, app)
+	case install.ModIncomplete:
+		return fmt.Sprintf("%s: incomplete (run 'next-prompt install --only %s' to repair)", label, target)
+	case install.ModModified:
+		return fmt.Sprintf("%s: modified (%s; move or remove modified files before running 'next-prompt install --only %s')", label, info.Path, target)
+	case install.ModUnmanaged:
+		return fmt.Sprintf("%s: unmanaged (%s; move or remove it if you want next-prompt to manage it)", label, info.Path)
 	default:
 		return ""
 	}

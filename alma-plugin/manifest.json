@@ -1,0 +1,12 @@
+{
+	"id": "next-prompt",
+	"name": "Next Prompt",
+	"version": "1.0.0",
+	"description": "Shows a predicted next message under the composer. Click it to copy; nothing is ever sent for you.",
+	"author": { "name": "next-prompt", "url": "https://github.com/delete-cloud/next-prompt" },
+	"main": "main.ts",
+	"engines": { "alma": "^0.1.0" },
+	"type": "ui",
+	"permissions": ["chat:read", "notifications"],
+	"activationEvents": ["onStartup"]
+}

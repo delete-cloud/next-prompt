@@ -149,6 +149,10 @@ jobs:
         shell: pwsh
         run: node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON tests/test_herdr_mod.mjs .
 
+      - name: Test Alma plugin on Windows
+        shell: pwsh
+        run: node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON tests/test_alma_plugin.mjs .
+
       - name: Test settings web UI logic on Windows
         shell: pwsh
         run: node tests/test_webui_logic.mjs .

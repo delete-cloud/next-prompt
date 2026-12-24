@@ -1065,6 +1065,9 @@ export function NextPromptSettingsScreen({ host, layout, theme }: PluginSurfaceP
     if (status.herdr_status && REFRESHABLE_DRIFT_STATES.has(status.herdr_status)) {
       parts.push(t("status.refreshPartHerdr", { status: status.herdr_status }));
     }
+    if (status.alma_status && REFRESHABLE_DRIFT_STATES.has(status.alma_status)) {
+      parts.push(t("status.refreshPartAlma", { status: status.alma_status }));
+    }
     if (parts.length > 0) {
       return t("status.refreshDriftHint", { parts: parts.join(", ") });
     }

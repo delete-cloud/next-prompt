@@ -150,6 +150,9 @@ function localizedDrift(status) {
   if (REFRESHABLE_DRIFT_STATUSES.includes(status.herdr_status)) {
     parts.push(t("status.driftHerdr", { status: status.herdr_status }));
   }
+  if (REFRESHABLE_DRIFT_STATUSES.includes(status.alma_status)) {
+    parts.push(t("status.driftAlma", { status: status.alma_status }));
+  }
   if (parts.length === 0) return "";
   return t("status.drift", { parts: parts.join(", ") });
 }
@@ -925,7 +928,7 @@ async function refreshIntegrations() {
   try {
     const res = await api("refresh", {});
     if (res.ok && state.updateCheck) {
-      state.updateCheck = { ...state.updateCheck, runtime_status: "", herdr_status: "" };
+      state.updateCheck = { ...state.updateCheck, runtime_status: "", herdr_status: "", alma_status: "" };
     }
     if (res.settings) applySnapshot(res.settings);
     if (!res.ok) {

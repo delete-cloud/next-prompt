@@ -325,10 +325,10 @@ export function turnEnded(turn: TurnEnded, timeoutMs = 20000, signal?: AbortSign
 }
 
 /** `accepted`: the suggestion's id is all the core needs. It logs each one once. */
-export function accepted(id: string): void {
+export function accepted(id: string, via = "paseo"): void {
   let command: [string, string[]];
   try {
-    command = coreCommand(["accepted", id, "--via", "paseo"]);
+    command = coreCommand(["accepted", id, "--via", via]);
   } catch (error) {
     console.error("could not report an accepted suggestion", error);
     return;

@@ -591,7 +591,8 @@ export function hasRefreshableDrift(status: CoreStatus | null): boolean {
   if (!status) return false;
   return (
     Boolean(status.runtime_status && REFRESHABLE_DRIFT_STATES.has(status.runtime_status)) ||
-    Boolean(status.herdr_status && REFRESHABLE_DRIFT_STATES.has(status.herdr_status))
+    Boolean(status.herdr_status && REFRESHABLE_DRIFT_STATES.has(status.herdr_status)) ||
+    Boolean(status.alma_status && REFRESHABLE_DRIFT_STATES.has(status.alma_status))
   );
 }
 
@@ -602,6 +603,9 @@ export function describeDriftHint(status: CoreStatus): string {
   }
   if (status.herdr_status && REFRESHABLE_DRIFT_STATES.has(status.herdr_status)) {
     parts.push(`Herdr mod (${status.herdr_status})`);
+  }
+  if (status.alma_status && REFRESHABLE_DRIFT_STATES.has(status.alma_status)) {
+    parts.push(`Alma plugin (${status.alma_status})`);
   }
   if (parts.length > 0) {
     return `Installed integrations need refresh: ${parts.join(", ")}.`;
@@ -632,6 +636,7 @@ export function reconcileUpdateInfoWithStatus(
     ...info,
     runtime_status: status.runtime_status ?? info.runtime_status,
     herdr_status: status.herdr_status ?? info.herdr_status,
+    alma_status: status.alma_status ?? info.alma_status,
   };
   if (next.status !== "update_available") return next;
   const current = parseStableSemver(status.version);

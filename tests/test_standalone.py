@@ -51,7 +51,7 @@ for directory in (home / ".claude", home / ".codex", paseo, lody):
 (paseo / "config.json").write_text(json.dumps({"pluginsEnabled": True, "plugins": {"other": {"enabled": True}}}, indent=2) + "\n")
 
 env = {k: v for k, v in os.environ.items()
-       if not k.startswith(("NEXT_PROMPT", "NP_SHADOW", "PASEO", "LODY", "T3CODE", "NP_T3", "NP_TEST", "HERDR"))}
+       if not k.startswith(("NEXT_PROMPT", "NP_SHADOW", "PASEO", "LODY", "T3CODE", "NP_T3", "NP_TEST", "HERDR", "ALMA"))}
 env.update(HOME=str(home), NEXT_PROMPT_HOME=str(data), PASEO_HOME=str(paseo), LODY_DATA_DIR=str(lody),
            PATH="/usr/bin:/bin:/usr/sbin:/sbin", LANG="C.UTF-8", NEXT_PROMPT_NOTIFIER=shutil.which("true", path="/usr/bin:/bin"))
 check(bool(env["NEXT_PROMPT_NOTIFIER"]), "a `true` binary exists in /usr/bin or /bin for the notifier", env["NEXT_PROMPT_NOTIFIER"])

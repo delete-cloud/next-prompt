@@ -612,7 +612,7 @@ func Install(a store.App, only string, remove bool) error {
 		return fmt.Errorf("--only requires at least one target")
 	}
 	for _, name := range wanted {
-		if !slices.Contains([]string{"claude", "codex", "devin", "agy", "lody", "paseo", "herdr", "t3", "runtime"}, name) {
+		if !slices.Contains([]string{"claude", "codex", "devin", "agy", "lody", "paseo", "herdr", "alma", "t3", "runtime"}, name) {
 			return fmt.Errorf("unknown install target %q", name)
 		}
 	}
@@ -632,6 +632,7 @@ func Install(a store.App, only string, remove bool) error {
 	wantMaterialize := !remove && (wantRuntime || slices.Contains(wanted, "lody") || slices.Contains(wanted, "paseo") || slices.Contains(wanted, "t3"))
 	wantPaseo := len(wanted) == 0 || slices.Contains(wanted, "paseo")
 	wantHerdr := len(wanted) == 0 || slices.Contains(wanted, "herdr")
+	wantAlma := len(wanted) == 0 || slices.Contains(wanted, "alma")
 	wantHooks := len(wanted) == 0 || slices.Contains(wanted, "claude") || slices.Contains(wanted, "codex") || slices.Contains(wanted, "devin") || slices.Contains(wanted, "agy")
 	rtApp := bindRuntimeApp(a)
 	var runtimeLock *os.File
@@ -703,6 +704,19 @@ func Install(a store.App, only string, remove bool) error {
 		}
 		fmt.Printf("%-7s %s\n", "herdr", message)
 	}
+	if wantAlma {
+		var message string
+		var err error
+		if remove {
+			message, err = uninstallAlmaPlugin(a)
+		} else {
+			message, err = installAlmaPlugin(a, slices.Contains(wanted, "alma"))
+		}
+		if err != nil {
+			return installErrWithBackup("alma", backup, err)
+		}
+		fmt.Printf("%-7s %s\n", "alma", message)
+	}
 	if remove && slices.Contains(wanted, "t3") {
 		if wantRuntime {
 			fmt.Printf("%-7s shares runtime/ (removed below); unload and remove any user LaunchAgent at ~/Library/LaunchAgents/local.next-prompt.t3.plist manually\n", "t3")
@@ -745,7 +759,7 @@ func Refresh(a store.App, only string) error {
 		return fmt.Errorf("--only requires at least one target")
 	}
 	for _, name := range wanted {
-		if !slices.Contains([]string{"claude", "codex", "devin", "agy", "lody", "paseo", "herdr", "t3", "runtime"}, name) {
+		if !slices.Contains([]string{"claude", "codex", "devin", "agy", "lody", "paseo", "herdr", "alma", "t3", "runtime"}, name) {
 			return fmt.Errorf("unknown install target %q", name)
 		}
 	}
@@ -762,6 +776,7 @@ func Refresh(a store.App, only string) error {
 	wantHooks := len(wanted) == 0 || slices.Contains(wanted, "claude") || slices.Contains(wanted, "codex") || slices.Contains(wanted, "devin") || slices.Contains(wanted, "agy")
 	wantLody := len(wanted) == 0 || slices.Contains(wanted, "lody")
 	wantHerdr := len(wanted) == 0 || slices.Contains(wanted, "herdr")
+	wantAlma := len(wanted) == 0 || slices.Contains(wanted, "alma")
 
 	refreshed := false
 
@@ -852,6 +867,17 @@ func Refresh(a store.App, only string) error {
 		}
 		if didRefresh {
 			fmt.Printf("%-7s %s\n", "herdr", message)
+			refreshed = true
+		}
+	}
+
+	if wantAlma {
+		message, didRefresh, err := refreshAlmaPlugin(a)
+		if err != nil {
+			return installErrWithBackup("alma", backup, err)
+		}
+		if didRefresh {
+			fmt.Printf("%-7s %s\n", "alma", message)
 			refreshed = true
 		}
 	}

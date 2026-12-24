@@ -18,6 +18,7 @@ $managedEnvVars = @(
     'PASEO_HOME',
     'LODY_DATA_DIR',
     'HERDR_APP_HOME',
+    'ALMA_PLUGINS_DIR',
     'NEXT_PROMPT_T3_STATE',
     'NEXT_PROMPT_BIN',
     'NEXT_PROMPT_REPO',
@@ -51,8 +52,9 @@ try {
     $paseoDir = Join-Path $root 'paseo'
     $lodyDir = Join-Path $root 'lody'
     $herdrDir = Join-Path $root 'herdr'
+    $almaPluginsDir = Join-Path $root 'alma\plugins'
 
-    New-Item -ItemType Directory -Force -Path $spaceDir, (Join-Path $homeDir '.claude'), (Join-Path $homeDir '.codex'), $devinDir, $localAppDataDir, $paseoDir, $lodyDir, $herdrDir | Out-Null
+    New-Item -ItemType Directory -Force -Path $spaceDir, (Join-Path $homeDir '.claude'), (Join-Path $homeDir '.codex'), $devinDir, $localAppDataDir, $paseoDir, $lodyDir, $herdrDir, $almaPluginsDir | Out-Null
 
     $npPlain = Join-Path $root 'next-prompt.exe'
     $npSpace = Join-Path $spaceDir 'next-prompt.exe'
@@ -72,6 +74,7 @@ try {
     $env:PASEO_HOME = $paseoDir
     $env:LODY_DATA_DIR = $lodyDir
     $env:HERDR_APP_HOME = $herdrDir
+    $env:ALMA_PLUGINS_DIR = $almaPluginsDir
     Remove-Item Env:NP_SHADOW_HOME -ErrorAction SilentlyContinue
     Remove-Item Env:NEXT_PROMPT_T3_STATE -ErrorAction SilentlyContinue
     Remove-Item Env:NEXT_PROMPT_BIN -ErrorAction SilentlyContinue
@@ -172,6 +175,11 @@ try {
     if (-not (Test-Path (Join-Path $herdrDir 'mods\next-prompt\mod.json'))) {
         throw "Herdr GUI mod was not installed into isolated HERDR_APP_HOME"
     }
+    foreach ($name in @('manifest.json', 'main.ts', 'turn.ts')) {
+        if (-not (Test-Path (Join-Path $almaPluginsDir "next-prompt\$name"))) {
+            throw "Alma plugin file was not installed into isolated ALMA_PLUGINS_DIR: $name"
+        }
+    }
 
     $paseoCfg = Get-Content (Join-Path $paseoDir 'config.json') -Raw | ConvertFrom-Json
     if ($paseoCfg.plugins.'next-prompt'.path -ne (Join-Path $dataDir 'runtime\paseo-plugin')) {
@@ -207,6 +215,9 @@ try {
     }
     if (Test-Path (Join-Path $herdrDir 'mods\next-prompt')) {
         throw "Herdr GUI mod directory still exists after uninstall"
+    }
+    if (Test-Path (Join-Path $almaPluginsDir 'next-prompt')) {
+        throw "Alma plugin directory still exists after uninstall"
     }
     if (-not (Test-Path $eventsPath)) {
         throw "events.jsonl was deleted by uninstall"
