@@ -109,7 +109,7 @@ next-prompt seed       # Optional. Learn your style from recent Claude Code sess
 next-prompt status     # Check integrations, model chain and recent events
 ```
 
-For a single host, use `next-prompt install --only lody` or another [install target](docs/HOSTS.md). Complete a turn in a fresh session to check the result. Paseo needs plugins enabled and a restart.
+For a single host, use `next-prompt install --only lody` or another [install target](docs/HOSTS.md). Complete a turn in a fresh session to check the result. Paseo needs plugins enabled and a restart. Alma needs a restart.
 
 ## Supported Hosts
 
