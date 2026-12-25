@@ -2,6 +2,18 @@
 
 All notable changes to `next-prompt` are documented in this file.
 
+## [v0.3.0] - 2026-12-25
+
+### New Features
+- **[Alma](https://github.com/yetone/alma) support on macOS, Linux and Windows (#34, #35)**: After each reply, the suggestion appears in the tools row under the composer. Click it to copy, then paste. Alma gives plugins no way to write into the composer, so there is no ghost text or Tab.
+  - **Install**: Run `next-prompt install` (when `~/.config/alma` exists) or `next-prompt install --only alma`, then restart Alma. `install --refresh` and `update --apply` do not add new hosts, so run this once after upgrading. `status`, `doctor`, `uninstall`, the Web UI and Paseo Settings also cover the plugin.
+  - **What it reads**: The branch on screen, without subagent transcripts or messages Alma sends by itself, plus the Git status of local projects. It needs Alma's `chat:read` permission. The plugin makes no predictions in incognito conversations, but an ACP agent's own CLI hook still can.
+  - **One prediction per turn**: If an ACP agent in Alma also has next-prompt's CLI hooks, the plugin goes first and the hook takes over when the plugin is missing, disabled or skips the conversation. Older Alma builds without ACP turn IDs can still predict twice.
+  - See [Alma in the host guide](docs/HOSTS.md#alma) for all limits.
+
+### Tests
+- **Paseo turn tests (#24)**: Removed stub file and timing races that made `test_paseo_turn.mjs` fail intermittently.
+
 ## [v0.2.10] - 2026-12-21
 
 ### New Features
