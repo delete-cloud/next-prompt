@@ -102,6 +102,10 @@ See the [Herdr mod overview](../herdr-mod/OVERVIEW.md) for palette commands, sta
 
 The plugin skips unopened conversations once Alma reports an active thread. Separate CLI hooks can still run there and in commands launched by Alma's bash tool. Alma's Herdr chats bypass the plugin.
 
+With Alma's `chat:read` permission, the plugin reads the finished turn from Alma's local API: the branch on screen, without subagent transcripts or messages Alma sends by itself (background tasks, goals, scheduled runs), plus the project folder for its git state. If that read fails, the turn gets no suggestion. The plugin reports no text from incognito conversations to next-prompt, though a CLI hook you installed for an ACP agent still runs in them.
+
+Stopping a turn shows no suggestion, and neither does an error. Switching a reply to another version keeps the current suggestion until your next message, because Alma does not tell plugins. A click copies on the machine that runs Alma's server, so it does not reach the clipboard of a phone or a remote browser. Alma's own reply choices are separate and can show at the same time.
+
 Older Alma builds without ACP turn IDs can still produce two predictions. The same can happen if the IDs differ, the two paths use different next-prompt data directories or they reach the predictor more than 20 seconds apart.
 
 Uninstall with `next-prompt uninstall --only alma`. It removes the files it wrote and keeps any you edited.

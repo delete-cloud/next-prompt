@@ -1,10 +1,11 @@
 // The Alma plugin (alma-plugin/main.ts) as installed, next to paseo-plugin/server/turn.ts: what it reports to
 // the core for a finished turn, where and when it shows the answer, what a click does, and what makes it drop
-// a suggestion. Alma is a stub; the plugin and its child processes are real.
+// a suggestion. Alma and its local API are stubs; the plugin and its child processes are real.
 // Imports the .ts source directly, which needs Node's built-in type stripping (Node 22.18+ / 23.6+).
 // Runs on macOS, Linux and Windows; the core stub is a Node script, so no shell is needed.
 import assert from "node:assert/strict";
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -48,16 +49,33 @@ const reply = (message, delay = 0) => writeFileSync(join(dir, "reply.json"), JSO
 const suggest = (text, id, delay) => reply({ type: "suggestion", session: "s", text, id }, delay);
 
 const text = (value) => ({ type: "text", text: value });
-const user = (value) => ({ role: "user", content: { parts: [text(value)] } });
-const assistant = (...parts) => ({ role: "assistant", content: { parts } });
+// Rows as Alma's API returns them; `extra` is what sits next to the message in its database.
+const user = (value, extra) => ({ message: { id: `u-${value}`, role: "user", parts: [text(value)] }, metadata: { source: "app" }, ...extra });
+const row = (id, ...parts) => ({ message: { id, role: "assistant", parts }, metadata: null });
+const assistant = (...parts) => row("a1", ...parts);
 
-function fakeAlma(messages = [user("fix it"), assistant(text("Fixed."))]) {
+// Alma's local API. `served` is what it answers with, `requests` what the plugin asked for.
+let served;
+const requests = [];
+const api = createServer((request, response) => {
+	requests.push(request.url);
+	const [, , resource, id] = request.url.split(/[/?]/);
+	const { status = 200, headers, delay = 0, ...body } = served[resource];
+	setTimeout(() => {
+		response.writeHead(status, { "content-type": "application/json", ...headers });
+		response.end(JSON.stringify({ id: decodeURIComponent(id), ...body }));
+	}, delay);
+});
+
+/** `thread` and `workspace` override what Alma answers about them. */
+function fakeAlma({ rows = [user("fix it"), assistant(text("Fixed."))], thread, workspace, denied } = {}) {
+	served = { threads: { workspaceId: "w1", isIncognito: false, messages: rows, ...thread }, workspaces: { path: dir, remoteHostId: null, ...workspace } };
+	requests.length = 0;
 	const hooks = new Map();
 	const commands = new Map();
 	const alma = {
 		warnings: [],
 		notices: [],
-		messages,
 		disposed: 0,
 		shown: false,
 		fire: (hook, input) => hooks.get(hook)(input),
@@ -76,7 +94,11 @@ function fakeAlma(messages = [user("fix it"), assistant(text("Fixed."))]) {
 		logger: { warn: (...args) => alma.warnings.push(args) },
 		events: { on: (hook, handler) => (hooks.set(hook, handler), disposable()) },
 		commands: { register: (id, options) => (commands.set(id, options), disposable()) },
-		chat: { getMessages: async () => alma.messages },
+		chat: {
+			getThread: async () => {
+				if (denied) throw new Error("Missing chat:read permission");
+			},
+		},
 		ui: {
 			createStatusBarItem: () => alma.item,
 			showNotification: (message, options) => alma.notices.push(options.type),
@@ -94,6 +116,8 @@ try {
 	for (const command of ["turn", "turn-start", "accepted"]) writeFileSync(join(dir, command), stub);
 	process.chdir(dir);
 	process.env.NEXT_PROMPT_BIN = process.execPath;
+	await new Promise((listening) => api.listen(0, "127.0.0.1", listening));
+	process.env.ALMA_PORT = String(api.address().port);
 	const { activate, clipboardCommands, outcomeOf, readMessages, summarize } = await import(pathToFileURL(join(dir, "main.ts")).href);
 
 	const copied = [];
@@ -106,23 +130,42 @@ try {
 		assert.equal(manifest.main, "main.ts");
 		for (const key of ["name", "description", "author", "type"]) assert.ok(manifest[key], key);
 		assert.ok(manifest.engines.alma);
-		// chat:read for getMessages, notifications for the result of a click; nothing that writes.
+		// chat:read because it reads conversations, notifications for the result of a click; nothing that writes.
 		assert.deepEqual(manifest.permissions, ["chat:read", "notifications"]);
 	});
 
 	test("readMessages takes the reply after the last tool call and up to four turns", () => {
 		const turn = readMessages([
 			...[1, 2, 3, 4].flatMap((n) => [user(`q${n}`), assistant(text(`a${n}`))]),
-			{ role: "system", content: "compacted" },
-			{ role: "user", content: { parts: [{ type: "data-marker" }] } },
+			{ message: { role: "system", parts: [text("compacted")] } },
+			{ message: { role: "user", parts: [{ type: "data-marker" }] } },
 			user("run it"),
 			assistant({ type: "step-start" }, text("Looking."), { type: "tool-bash" }, { type: "reasoning", text: "hm" }, text("All"), text("green.")),
 		]);
 		assert.equal(turn.prompt, "run it");
 		assert.equal(turn.reply, "All\ngreen.");
 		assert.deepEqual(turn.history.map((h) => h.content), ["q2", "a2", "q3", "a3", "q4", "a4", "run it", "All\ngreen."]);
-		assert.equal(readMessages([{ role: "user", content: "plain" }]).prompt, "plain");
 		assert.equal(readMessages([]), null);
+	});
+
+	// Each kind alone, so that dropping any one rule fails.
+	for (const [kind, automatic] of [
+		["marked automated", user("go on", { metadata: { automated: true } })],
+		["from a goal", user("go on", { metadata: { source: "goal" } })],
+		["from an old scheduled task", user('[System Event - CronJob "daily"]: go on', { metadata: null })],
+		["from an old recovery", user("[System: The app was restarted mid-task. Go on.", { metadata: null })],
+	]) {
+		test(`readMessages does not take a message ${kind} for the user's`, () => {
+			const rows = [user("run it"), assistant(text("Started.")), automatic];
+			const turn = readMessages([...rows, assistant(text("They pass."))]);
+			assert.deepEqual(turn.history.map((h) => h.content), ["run it", "They pass."]);
+			assert.equal(readMessages([...rows, assistant({ type: "tool-bash" })]).reply, "", "an earlier reply is not this one's");
+		});
+	}
+
+	test("readMessages takes the answer a Gemini model hands to AttemptCompletion", () => {
+		const done = { type: "tool-AttemptCompletion", input: { result: "Both files updated." } };
+		assert.equal(readMessages([user("update both"), assistant(text("Finishing up."), done)]).reply, "Both files updated.");
 	});
 
 	test("outcomeOf separates cancelled and failed turns from completed ones", () => {
@@ -166,6 +209,7 @@ try {
 		assert.equal(turn.prompt, "fix it");
 		assert.equal(turn.assistant, "Fixed.");
 		assert.equal(turn.started_at, calls("turn-start").at(-1).turn.ts);
+		assert.equal(turn.cwd, dir);
 
 		await Promise.all([alma.click(), alma.click()]);
 		assert.equal(copied.at(-1), "run the\ntests");
@@ -174,6 +218,95 @@ try {
 		await until(() => calls("accepted").length > 0, "accepted");
 		await sleep(200);
 		assert.deepEqual(calls("accepted").map((c) => c.args), [["accepted", "stop-1", "--via", "alma"]]);
+		plugin.dispose();
+	});
+
+	// Finishes one turn of `conversation` and returns what the core was told.
+	const reported = async (conversation, sid) => {
+		const alma = fakeAlma(conversation);
+		const plugin = start(alma);
+		alma.open(sid);
+		suggest("ok", `stop-${sid}`);
+		alma.finish(sid);
+		await until(() => alma.shown, "the suggestion");
+		plugin.dispose();
+		return calls("turn").at(-1).turn;
+	};
+	const contents = (turn) => turn.history.map((h) => h.content);
+
+	test("subagent transcripts and compaction notices are left out, also after the reply", async () => {
+		const rows = [
+			user("fix it"),
+			assistant(text("Fixed.")),
+			{ ...row("sub", text("subagent notes")), parentToolCallId: "call_1" },
+			{ ...row("c", text("Compacted 12 messages")), metadata: { isCompactionIndicator: true } },
+		];
+		for (const extra of [rows.slice(0, 3), [...rows.slice(0, 2), rows[3]]]) {
+			assert.deepEqual(contents(await reported({ rows: extra }, "extra")), ["fix it", "Fixed."]);
+		}
+	});
+
+	test("one request reads the end of the conversation", async () => {
+		await reported({}, "a/b");
+		assert.deepEqual(requests, ["/api/threads/a%2Fb?tail=60", "/api/workspaces/w1"]);
+	});
+
+	test("Alma up to 0.4.37 names its port in API_SERVER_PORT", async () => {
+		const port = process.env.ALMA_PORT;
+		delete process.env.ALMA_PORT;
+		process.env.API_SERVER_PORT = port;
+		try {
+			assert.equal((await reported({}, "port")).prompt, "fix it");
+		} finally {
+			delete process.env.API_SERVER_PORT;
+			process.env.ALMA_PORT = port;
+		}
+	});
+
+	test("cwd is left out for a project on another machine, deleted since or slow to answer", async () => {
+		for (const workspace of [{ path: "/srv/app", remoteHostId: "h1" }, { status: 404 }, { delay: 3000 }]) {
+			const before = Date.now();
+			assert.equal((await reported({ workspace }, "elsewhere")).cwd, undefined);
+			assert.ok(Date.now() - before < 2500, "the project held up the prediction");
+		}
+	});
+
+	for (const [name, conversation, warnings] of [
+		["an incognito conversation", { thread: { isIncognito: true } }, 0],
+		["a conversation now on another branch", { rows: [user("fix it"), row("a2", text("Other."))] }, 0],
+		["a conversation with a message sent since", { rows: [user("fix it"), assistant(text("Fixed.")), user("also b")] }, 0],
+		["a conversation only Alma has been writing in", { rows: [user("go on", { metadata: { source: "loop" } }), assistant(text("Fixed."))] }, 0],
+		["a conversation Alma fails to return", { thread: { status: 500 } }, 1],
+		["an answer about another conversation", { thread: { id: "other" } }, 1],
+		["an answer without messages", { thread: { messages: undefined } }, 1],
+		["a redirect", { thread: { status: 302, headers: { location: "/api/threads/none" } } }, 1],
+	]) {
+		test(`${name} is not predicted`, async () => {
+			const alma = fakeAlma(conversation);
+			const plugin = start(alma);
+			const before = calls("turn").length;
+			alma.open("none");
+			alma.finish("none");
+			await until(() => requests.length > 0, "the read");
+			await sleep(300);
+			assert.equal(calls("turn").length, before);
+			assert.equal(alma.shown, false);
+			assert.equal(alma.warnings.length, warnings);
+			assert.equal(requests.length, 1);
+			plugin.dispose();
+		});
+	}
+
+	test("nothing is read without the chat:read permission", async () => {
+		const alma = fakeAlma({ denied: true });
+		const plugin = start(alma);
+		const before = calls("turn").length;
+		alma.open("denied");
+		alma.finish("denied");
+		await until(() => alma.warnings.length > 0, "the refusal");
+		await sleep(300);
+		assert.deepEqual(requests, []);
+		assert.equal(calls("turn").length, before);
 		plugin.dispose();
 	});
 
@@ -290,6 +423,7 @@ try {
 		}
 	}
 } finally {
+	api.close();
 	process.chdir(startCwd);
 	rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }
