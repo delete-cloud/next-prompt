@@ -14,10 +14,24 @@ interface Disposable {
 interface Part {
 	type: string;
 	text?: string;
+	input?: { result?: unknown };
 }
-interface Message {
-	role: string;
-	content: unknown; // a string, or a UIMessage with parts
+/** A stored message, as Alma's local API returns it. */
+interface Row {
+	parentToolCallId?: string | null;
+	message: { id?: string; role: string; parts?: Part[] };
+	metadata?: { automated?: boolean; source?: string; isCompactionIndicator?: boolean } | null;
+}
+interface Thread {
+	id: string;
+	isIncognito?: boolean;
+	workspaceId?: string | null;
+	messages: Row[]; // of the branch on screen
+}
+interface Workspace {
+	id: string;
+	path: string;
+	remoteHostId?: string | null;
 }
 interface WillSend {
 	threadId: string;
@@ -34,7 +48,7 @@ export interface AlmaContext {
 	logger: { warn(message: string, ...args: unknown[]): void };
 	events: { on(hook: string, handler: (input: never) => void): Disposable };
 	commands: { register(id: string, options: { title: string; handler: () => unknown }): Disposable };
-	chat: { getMessages(threadId: string): Promise<Message[]> };
+	chat: { getThread(threadId: string): Promise<unknown> };
 	ui: {
 		createStatusBarItem(options: { id: string; alignment: "left" | "right"; priority: number }): Disposable & {
 			text: string;
@@ -67,29 +81,68 @@ export function summarize(text: string, max = MAX_COLUMNS): string {
 	return out;
 }
 
-function partsOf(content: unknown): Part[] {
-	if (typeof content === "string") return [{ type: "text", text: content }];
-	const parts = (content as { parts?: unknown } | null)?.parts;
-	return Array.isArray(parts) ? parts : [];
-}
+// What Alma itself writes in the user's place: its own rules, shared/lib/conversationTime.ts. Older rows have only their text to go by.
+const AUTOMATED = new Set(["cron", "heartbeat", "system", "loop", "goal", "background-resume", "auto", "recovery"]);
+const AUTOMATED_TEXT = /^\[System(?: Event - CronJob "|: The app was restarted (?:while you were in the middle of a task|mid-task))/;
 
-/** The finished turn and the few before it, from the conversation's stored messages. */
-export function readMessages(messages: readonly Message[]): TurnText | null {
+/** The finished turn and the few before it, from the main agent's rows of the branch on screen. */
+export function readMessages(rows: readonly Row[]): TurnText | null {
 	const entries: { item: { type: string; text?: string } }[] = [];
-	for (const { role, content } of messages) {
-		const parts = partsOf(content);
-		if (role === "user") {
+	const say = (text: string) => entries.push({ item: { type: "assistant_message", text: `${text}\n` } });
+	for (const { message, metadata } of rows) {
+		const parts = message.parts ?? [];
+		if (message.role === "user") {
 			const text = parts.filter((p) => p.type === "text").map((p) => p.text ?? "").join("\n");
+			if (metadata?.automated || AUTOMATED.has(metadata?.source ?? "") || AUTOMATED_TEXT.test(text)) {
+				// The agent went on by itself: the user's turn is the same, but what it said before is no longer its reply.
+				entries.length = entries.findLastIndex(({ item }) => item.type === "user_message") + 1;
+				continue;
+			}
 			// A row with neither text nor an attachment is Alma's own marker, not something the user sent.
 			if (text.trim() || parts.some((p) => p.type === "file")) entries.push({ item: { type: "user_message", text } });
-		} else if (role === "assistant") {
-			for (const { type, text } of parts) {
-				if (type === "text") entries.push({ item: { type: "assistant_message", text: `${text ?? ""}\n` } });
+		} else if (message.role === "assistant") {
+			for (const { type, text, input } of parts) {
+				if (type === "text") say(text ?? "");
 				else if (type === "dynamic-tool" || type.startsWith("tool-")) entries.push({ item: { type: "tool_call" } });
+				// Gemini models hand their final answer to this tool.
+				if (type === "tool-AttemptCompletion" && typeof input?.result === "string") say(input.result);
 			}
 		}
 	}
 	return readTurns(entries, null);
+}
+
+/** Reads from Alma's own HTTP API: plugins have no other way to learn the branch on screen or the project. */
+async function almaApi<T extends { id: string }>(kind: string, id: string, query: string, timeoutMs: number, signal: AbortSignal): Promise<T> {
+	// Alma up to 0.4.37 sets API_SERVER_PORT, later ones ALMA_PORT.
+	const port = process.env.ALMA_PORT || process.env.API_SERVER_PORT || "23001";
+	const response = await fetch(`http://127.0.0.1:${port}/api/${kind}/${encodeURIComponent(id)}${query}`, {
+		redirect: "error",
+		signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
+	});
+	if (!response.ok) throw new Error(`Alma answered ${response.status} for ${kind}`);
+	const body = (await response.json()) as T;
+	if (body.id !== id) throw new Error(`Alma answered with other ${kind}`);
+	return body;
+}
+
+/**
+ * What the core needs of the turn that ended with `replyId`. Null when there is nothing to predict: the
+ * conversation is incognito, it has moved on since (another branch, or a message sent meanwhile), or
+ * Alma has been running it by itself for so long that nothing the user said is in reach.
+ */
+async function readConversation(threadId: string, replyId: string | undefined, signal: AbortSignal): Promise<{ text: TurnText; cwd?: string } | null> {
+	// The last 60 rows of the branch: four turns, with room for the ones Alma runs by itself. Alma up to 0.4.37 sends the whole branch.
+	const thread = await almaApi<Thread>("threads", threadId, "?tail=60", 5000, signal);
+	if (thread.isIncognito) return null;
+	const rows = thread.messages.filter((row) => !row.parentToolCallId && !row.metadata?.isCompactionIndicator);
+	if (replyId && rows.at(-1)?.message.id !== replyId) return null;
+	const text = readMessages(rows);
+	if (!text) return null;
+	// Only the git state depends on it, so it may neither fail nor hold up the prediction.
+	const workspace = thread.workspaceId ? await almaApi<Workspace>("workspaces", thread.workspaceId, "", 500, signal).catch(() => undefined) : undefined;
+	// A project on another machine has no git state to read here.
+	return { text, cwd: workspace?.remoteHostId ? undefined : workspace?.path };
 }
 
 export function outcomeOf(response: DidReceive["response"]): "completed" | "cancelled" | "failed" {
@@ -177,17 +230,21 @@ export function activate(alma: AlmaContext, copy: (text: string) => Promise<bool
 		const turn = { abort: new AbortController() };
 		running.set(threadId, turn);
 		try {
-			const text = readMessages(await alma.chat.getMessages(threadId));
-			if (turn.abort.signal.aborted) return;
+			// Alma checks chat:read on its plugin calls but not on its HTTP API: this one throws when the user has not granted it.
+			await alma.chat.getThread(threadId);
+			const conversation = await readConversation(threadId, assistant?.id, turn.abort.signal);
+			if (turn.abort.signal.aborted || !conversation) return;
+			const { text, cwd } = conversation;
 			const message = await turnEnded(
 				{
 					...turnOf(threadId),
+					cwd,
 					host: { host: "alma", provider: providerId, model, message_id: assistant?.id },
 					outcome: outcomeOf(response),
 					reason: response.finishReason,
-					assistant: text?.reply || response.content,
-					prompt: text?.prompt,
-					history: text?.history,
+					assistant: text.reply || response.content,
+					prompt: text.prompt,
+					history: text.history,
 					started_at: startedAt,
 				},
 				20000,

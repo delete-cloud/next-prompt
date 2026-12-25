@@ -156,6 +156,7 @@
 
 - **安装**：与 Herdr GUI Mod 共用 `internal/install/managed_dir.go`（清单、哈希校验、刷新与只删自己文件的卸载）；两者各自只保留检测逻辑、目标目录和提示。检测到 `~/.config/alma` 时自动安装，目录可由 Alma 自己的 `ALMA_PLUGINS_DIR` 覆盖。
 - **通信**：安装时把 `paseo-plugin/server/turn.ts` 一并写入插件目录，两个插件共用同一份核心协议代码。`alma-plugin/main.ts` 只负责把 Alma 的 hook（`willSend` / `didReceive` / `thread.activated` / `thread.deleted`）翻译成协议消息。
+- **读对话**：`didReceive` 后用 GET 读一次 Alma 本机 HTTP API（`/api/threads/:id?tail=60`，端口取 `ALMA_PORT`，旧版为 `API_SERVER_PORT`，默认 23001）。不用插件接口 `chat.getMessages`，因为它按时间返回所有行，混有子代理记录和已作废的分支，也不带元数据和项目目录。HTTP API 不检查插件权限，所以先调用 `chat.getThread`，没有 `chat:read` 时它会报错。插件跳过子代理、压缩提示和 Alma 自动发出的用户消息；最后一条不是 hook 报告的那条回复时，说明已切换分支或有了新消息，不预测。隐身对话、读到的 60 条里没有用户消息或读取失败时也不预测。项目目录最多等 0.5 秒，远程项目不传 `cwd`。
 - **显示**：Alma 没有让插件写输入框的接口，因此建议显示在输入框下方的工具行，点击后复制并上报 `accepted --via alma`。不改 Alma 源码，不写它的数据库，也不修改它的进程环境变量。
 - **范围**：首次收到 `thread.activated` 后，插件只处理打开过的会话。此前为兼容旧版，所有会话都视为已打开。插件跳过的会话仍可走 CLI hook。
 - **ACP 消息匹配**：插件在 `didReceive` 将 `message.id` 放入 `host.message_id`，核心用 `threadId--message.id` 对应 ACP 的存储 ID。hook 只读 `ALMA_TURN_FILE`，校验其中的 `threadId` 与 `ALMA_THREAD_ID` 一致。若 Alma 已清空文件中的 `messageId`，则从同一 agent 会话尚未结束的 prompt 找回同线程的 ID。Alma 自带 bash 工具只传线程和消息环境变量，嵌套 CLI 照常工作。
