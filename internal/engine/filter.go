@@ -343,10 +343,19 @@ var (
 	copyStatusVerb      = regexp.MustCompile(`^(?:passed|failed|skipped|succeeded|errored|remaining|resolved|approved)\b`)
 	copyPureDuration    = regexp.MustCompile(`^(?:%|percent\b|ms\b|secs?\b|mins?\b|hours?\b|days?\b|秒(?:$|[\s.,!?;:，。！？；：、)]|后|前|再|左右|内|之内|半)|分钟|分(?:$|[\s.,!?;:，。！？；：、)]|后|前|再|左右|内|之内|半)|小时|天(?:$|[\s.,!?;:，。！？；：、)]|后|前|再|左右|内|之内|半)|(?:次|遍|局|轮)(?:$|[\s.,!?;:，。！？；：、)]|再|就|都|了|后|吧|看|试|测|确|验))`)
 	copyQtySuffix       = regexp.MustCompile(`^(?:%|percent\b|times\b|ms\b|secs?\b|mins?\b|hours?\b|days?\b|s\b|次(?:[^要数日序]|$)|遍(?:[^历布及]|$)|局(?:[^部面势]|$)|轮(?:[^询胎换转流番]|$)|秒|分钟|分(?:[^支配合析享开类离辨割段成]|$)|小时|天(?:[^然生才气下使空]|$)|个|条|项|并发|步|倍|题|行)`)
-	copySubseqUnitGuard = regexp.MustCompile(`^(?:%|percent\b|times\b|ms\b|secs?\b|mins?\b|hours?\b|days?\b|s\b|个|条|项|(?:次|遍|局|轮)(?:$|[\s.,!?;:，。！？；：、)]|再|就|都|了|后|吧|看|试|测|确|验)|秒(?:$|[\s.,!?;:，。！？；：、)]|后|前|再|左右|内|之内|半)|分钟|分(?:$|[\s.,!?;:，。！？；：、)]|后|前|再|左右|内|之内|半)|小时|天(?:$|[\s.,!?;:，。！？；：、)]|后|前|再|左右|内|之内|半)|行|步|倍|题|并发)`)
-	copyCountNounPhrase = regexp.MustCompile(`^(?:([a-z0-9_-]+)[ ]+)?(tests?|files?|checks?|errors?|warnings?|commits?|lines?|reviewers?|comments?|jobs?|steps?|tasks?|items?|cases?|suites?|builds?|runs?|changes?|diffs?|packages?|approvals?|targets?|modules?)\b`)
+	copySubseqUnitGuard = regexp.MustCompile(`^(?:%|percent\b|times\b|ms\b|secs?\b|mins?\b|hours?\b|days?\b|s\b|个|条|项|次(?:[^要数日序]|$)|遍(?:[^历布及]|$)|局(?:[^部面势]|$)|轮(?:[^询胎换转流番]|$)|秒(?:[^杀懂]|$)|分钟|分(?:$|[\s.,!?;:，。！？；：、)]|后|前|再|左右|内|之内|半)|小时|天(?:[^然生才气下使空]|$)|行|步|倍|题|并发)`)
+	copyCountNounPhrase = regexp.MustCompile(`^(?:([a-z0-9_-]+)[ ]+)?(tests?|files?|checks?|errors?|warnings?|commits?|lines?|reviewers?|comments?|jobs?|steps?|tasks?|items?|cases?|suites?|builds|runs|changes|diffs?|packages?|approvals?|targets?|modules?)\b`)
 	copyCountClauseVerb = regexp.MustCompile(`^(?:failed|passed|passing|failing|changed|added|removed|deleted|updated|skipped|remaining|left|approved|resolved|are|were|have)\b`)
-	copyCountModStop    = wordSet("are were is was have has had need needs with from into onto over under about after before for to in on at by of and or not")
+	copyCountModStop    = wordSet(
+		// Clause introducers, conjunctions, and determiners/pronouns
+		"if when once while unless until since because though although whether where as that than so then but yet and or not",
+		"the a an this these those all both each every my your our their its his her",
+		// Auxiliaries, modals, common action verbs, adverbs, and prepositions
+		"am is are was were be been being have has had do does did can could will would shall should may might must",
+		"need needs fix add update merge close revert skip keep pass fail work run build change check test make get let use try see show break trigger touch cover affect modify include require cause avoid support handle",
+		"now still also just only already first next please pls",
+		"for to in on at by of with from into onto over under about after before during without through via per against between among",
+	)
 )
 
 func wordSet(groups ...string) map[string]bool {
