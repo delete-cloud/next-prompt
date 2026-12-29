@@ -344,9 +344,11 @@ var (
 	copyPureDuration     = regexp.MustCompile(`^(?:%|percent\b|ms\b|secs?\b|mins?\b|hours?\b|days?\b|秒(?:$|[\s.,!?;:，。！？；：、)]|后|前|再|左右|内|之内|半)|分钟|分(?:$|[\s.,!?;:，。！？；：、)]|后|前|再|左右|内|之内|半)|小时|天(?:$|[\s.,!?;:，。！？；：、)]|后|前|再|左右|内|之内|半)|(?:次|遍|局|轮)(?:$|[\s.,!?;:，。！？；：、)]|再|就|都|了|后|吧|看|试|测|确|验))`)
 	copyQtySuffix        = regexp.MustCompile(`^(?:%|percent\b|times\b|ms\b|secs?\b|mins?\b|hours?\b|days?\b|s\b|次(?:[^要数日序]|$)|遍(?:[^历布及]|$)|局(?:[^部面势]|$)|轮(?:[^询胎换转流番]|$)|秒|分钟|分(?:[^支配合析享开类离辨割段成]|$)|小时|天(?:[^然生才气下使空]|$)|个|条|项|并发|步|倍|题|行)`)
 	copySubseqUnitGuard  = regexp.MustCompile(`^(?:%|percent\b|times\b|ms\b|secs?\b|mins?\b|hours?\b|days?\b|s\b|个|条|项|次(?:[^要数日序]|$)|遍(?:[^历布及]|$)|局(?:[^部面势]|$)|轮(?:[^询胎换转流番]|$)|秒(?:[^杀懂]|$)|分钟|分(?:$|[\s.,!?;:，。！？；：、)]|后|前|再|左右|内|之内|半)|小时|天(?:[^然生才气下使空]|$)|行|步|倍|题|并发)`)
-	copyCountNounPhrase  = regexp.MustCompile(`^(?:([a-z0-9_-]+)[ ]+)?(tests?|files?|checks?|errors?|warnings?|commits?|lines?|reviewers?|comments?|jobs?|steps?|tasks?|items?|cases?|suites?|builds?|runs?|changes?|diffs?|packages?|approvals?|targets?|modules?)\b`)
-	copySingularVerbNoun = wordSet("build run change")
-	copyCountClauseVerb  = regexp.MustCompile(`^(?:failed|passed|passing|failing|changed|added|removed|deleted|updated|skipped|remaining|left|approved|resolved|requested|are|were|have)\b`)
+	copyBareCountNoun    = regexp.MustCompile(`^(tests?|files?|checks?|errors?|warnings?|commits?|lines?|reviewers?|comments?|jobs?|steps?|tasks?|items?|cases?|suites?|builds?|runs?|changes?|diffs?|packages?|approvals?|targets?|modules?)\b`)
+	copyModCountNoun     = regexp.MustCompile(`^([a-z0-9_-]+)[ ]+(tests?|files?|checks?|errors?|warnings?|commits?|lines?|reviewers?|comments?|jobs?|steps?|tasks?|items?|cases?|suites?|builds?|runs?|changes?|diffs?|packages?|approvals?|targets?|modules?)\b`)
+	copySingularVerbNoun = wordSet("build run change test check")
+	copyVerbCountMod     = wordSet("test build")
+	copyCountClauseVerb  = regexp.MustCompile(`^(?:failed|passed|passing|failing|changed|added|removed|deleted|updated|skipped|remaining|left|approved|resolved|requested|completed|succeeded|broken|pending|queued|running|run|are|were|have|is|was|has)\b`)
 	copyCountModStop     = wordSet(
 		// Clause introducers, conjunctions, and determiners/pronouns
 		"if when once while unless until since because though although whether where as that than so then but yet and or not",
@@ -738,44 +740,52 @@ func isMilestoneProse(clean string, end int, kind, label string) bool {
 	return false
 }
 
-func countNounMatchesNum(numVal, noun string) bool {
-	if copySingularVerbNoun[noun] {
-		return numVal == "1"
+// matchCountNoun checks whether rest starts with a count noun (Step 1, checked first so
+// "7 tests run" matches "tests" without greedily pairing mod="tests" with noun="run") or a
+// single-modifier compound count noun (Step 2). Verb-ambiguous singular nouns ("build"/"run"/
+// "change"/"test"/"check") require numVal == "1" plus a clause verb; verb-ambiguous modifiers
+// ("test"/"build") require a following clause verb so "PRs 7 and 8 build packages" stays intact.
+func matchCountNoun(numVal, rest string, requireVerbForBare bool) bool {
+	if loc := copyBareCountNoun.FindStringIndex(rest); loc != nil {
+		noun := rest[loc[0]:loc[1]]
+		after := strings.TrimLeft(rest[loc[1]:], " ")
+		if copySingularVerbNoun[noun] {
+			if numVal == "1" && copyCountClauseVerb.MatchString(after) {
+				return true
+			}
+		} else if !requireVerbForBare || copyCountClauseVerb.MatchString(after) {
+			return true
+		}
 	}
-	return true
+	if m := copyModCountNoun.FindStringSubmatchIndex(rest); m != nil {
+		mod := rest[m[2]:m[3]]
+		noun := rest[m[4]:m[5]]
+		after := strings.TrimLeft(rest[m[1]:], " ")
+		if copyCountModStop[mod] {
+			return false
+		}
+		if copySingularVerbNoun[noun] && (numVal != "1" || !copyCountClauseVerb.MatchString(after)) {
+			return false
+		}
+		if copyVerbCountMod[mod] && !copyCountClauseVerb.MatchString(after) {
+			return false
+		}
+		return true
+	}
+	return false
 }
 
 // hasSubseqCountPhrase reports whether rest begins with a unit/measure word or a count noun
-// (with an optional single non-stopword modifier such as "CI checks", "unit tests", "test cases",
-// "build jobs", "changed files", "comments resolved"). Verb-ambiguous singular nouns
-// ("build"/"run"/"change") only match when numVal == "1" ("1 build failed", not "PR #7 and 8 build cleanly").
+// phrase ("CI checks", "unit tests", "test cases passed", "build jobs failed", "1 build failed").
 func hasSubseqCountPhrase(numVal, rest string) bool {
-	if copySubseqUnitGuard.MatchString(rest) {
-		return true
-	}
-	if m := copyCountNounPhrase.FindStringSubmatch(rest); m != nil {
-		return countNounMatchesNum(numVal, m[2]) && (m[1] == "" || !copyCountModStop[m[1]])
-	}
-	return false
+	return copySubseqUnitGuard.MatchString(rest) || matchCountNoun(numVal, rest, false)
 }
 
 // hasConjCountPhrase is the stricter count check after a conjunction ("and"/"和"): it accepts
-// explicit units/ratios, modified count nouns ("other files", "test cases"), or bare count nouns
-// followed by a clause verb ("tests failed"), without dropping bare nouns like "Phase 1 and 2 tests".
+// explicit units/ratios, modified count nouns ("other files", "test cases failed"), or bare count
+// nouns followed by a clause verb ("tests failed"), without dropping bare nouns like "Phase 1 and 2 tests".
 func hasConjCountPhrase(numVal, rest string) bool {
-	if copyRatioGuard.MatchString(rest) || copySubseqUnitGuard.MatchString(rest) {
-		return true
-	}
-	if m := copyCountNounPhrase.FindStringSubmatchIndex(rest); m != nil {
-		if !countNounMatchesNum(numVal, rest[m[4]:m[5]]) {
-			return false
-		}
-		if m[2] >= 0 && m[2] < m[3] {
-			return !copyCountModStop[rest[m[2]:m[3]]]
-		}
-		return copyCountClauseVerb.MatchString(strings.TrimLeft(rest[m[1]:], " "))
-	}
-	return false
+	return copyRatioGuard.MatchString(rest) || copySubseqUnitGuard.MatchString(rest) || matchCountNoun(numVal, rest, true)
 }
 
 func extractMilestones(clean string) map[milestoneRef]bool {
