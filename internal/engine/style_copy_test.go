@@ -568,7 +568,10 @@ func TestIsStyleSampleCopy(t *testing.T) {
 		{"PR 7 not fooled by PR #8 comma 7 test cases all passed", "merge PR 7", "PR #8, 7 test cases all passed.", true},
 		{"PR 7 not fooled by PR #8 comma 7 test cases all pass", "merge PR 7", "PR #8, 7 test cases all pass", true},
 		{"PR 7 not fooled by PR #8 comma 7 test files 3 docs", "merge PR 7", "PR #8, 7 test files, 3 docs", true},
+		{"PR 7 not fooled by PR #8 comma 7 test cases no regressions", "merge PR 7", "PR #8, 7 test cases, no regressions.", true},
+		{"PR 7 not fooled by PR #8 comma 7 test files no code changes", "merge PR 7", "PR #8, 7 test files, no code changes.", true},
 		{"PR 1 not fooled by PR #8 comma 1 build failed", "merge PR 1", "PR #8, 1 build failed.", true},
+		{"PR 1 not fooled by PR #8 comma 1 check no issues found", "merge PR 1", "PR #8, 1 check, no issues found.", true},
 		{"PR 1 not fooled by PR #8 comma 1 test 0 failures", "merge PR 1", "PR #8, 1 test, 0 failures.", true},
 		{"PR 1 not fooled by PR #8 comma 1 test no failures", "merge PR 1", "PR #8, 1 test, no failures.", true},
 		{"PR 1 not fooled by PR #8 comma 1 check still pending", "merge PR 1", "PR #8, 1 check still pending.", true},
@@ -647,6 +650,7 @@ func TestIsStyleSampleCopy(t *testing.T) {
 		{"milestone phase 2 not fooled by comma 2 test files changed after Phase 1", "继续 Phase 2", "Phase 1, 2 test files changed.", true},
 		{"milestone phase 2 not fooled by comma 2 tests run 0 failures after Phase 1", "继续 Phase 2", "Phase 1, 2 tests run, 0 failures.", true},
 		{"milestone phase 2 not fooled by comma 2 test cases 0 failures after Phase 1", "继续 Phase 2", "Phase 1, 2 test cases, 0 failures.", true},
+		{"milestone phase 2 not fooled by comma 2 test cases no regressions after Phase 1", "继续 Phase 2", "Phase 1, 2 test cases, no regressions.", true},
 		{"milestone phase 2 not fooled by ratio 2/3 tests failed after Phase 1", "继续 Phase 2", "Phase 1 and 2/3 tests failed.", true},
 		{"milestone phase 3 not fooled by ratio 2/3 tests failed after Phase 1", "继续 Phase 3", "Phase 1 and 2/3 tests failed.", true},
 		{"predicted milestone range 1-3 blocked when only Phase 1 grounded", "继续 Phase 1-3", "Phase 1 is ready.", true},
@@ -868,6 +872,8 @@ func FuzzStyleSampleCopy(f *testing.F) {
 	f.Add("merge PR 7.1.2", "")
 	f.Add("phase 9223372036854775800-9223372036854775807", "")
 	f.Add("Stage A commit", "stage commit")
+	f.Add("PR #8, 7 test cases, no regressions.", "")
+	f.Add("check if PRs 7 and 8 build packages, no changes", "Check if PR #7 can build packages.")
 	f.Add("check @Li's PR", "USER: 改好了")
 	f.Add("delete ./go", "USER: 改好了")
 	f.Add("使用 `uv` 安装", "USER: 改好了")

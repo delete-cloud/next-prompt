@@ -348,7 +348,7 @@ var (
 	copyModCountNoun     = regexp.MustCompile(`^([a-z0-9_-]+)[ ]+(tests?|files?|checks?|errors?|warnings?|commits?|lines?|reviewers?|comments?|jobs?|steps?|tasks?|items?|cases?|suites?|builds?|runs?|changes?|diffs?|packages?|approvals?|targets?|modules?)\b`)
 	copySingularVerbNoun = wordSet("build run change test check")
 	copyVerbCountMod     = wordSet("test build")
-	copyCountClauseVerb  = regexp.MustCompile(`^(?:[,;，；][ ]*(?:[0-9]|no[ ]+(?:failures?|errors?|warnings?)\b)|(?:(?:still|all|both|already|just|now|currently|recently|successfully|also|only|partially|not(?:[ ]+yet)?)[ ]+)*(?:failed|fail|passed|pass|passing|failing|changed|added|removed|deleted|updated|skipped|remaining|left|approved|resolved|requested|completed|succeeded|broken|pending|queued|running|run|are|were|have|is|was|has)\b)`)
+	copyCountClauseVerb  = regexp.MustCompile(`^(?:[,;，；][ ]*(?:[0-9]|no[ ]+)|(?:(?:still|all|both|already|just|now|currently|recently|successfully|also|only|partially|not(?:[ ]+yet)?)[ ]+)*(?:failed|fail|passed|pass|passing|failing|changed|added|removed|deleted|updated|skipped|remaining|left|approved|resolved|requested|completed|succeeded|broken|pending|queued|running|run|are|were|have|is|was|has)\b)`)
 	copyCountModStop     = wordSet(
 		// Clause introducers, conjunctions, and determiners/pronouns
 		"if when once while unless until since because though although whether where as that than so then but yet and or not",
@@ -788,7 +788,7 @@ func hasConjCountPhrase(numVal, rest string) bool {
 	return copyRatioGuard.MatchString(rest) || copySubseqUnitGuard.MatchString(rest) || matchCountNoun(numVal, rest, true)
 }
 
-func extractMilestones(clean string) map[milestoneRef]bool {
+func extractMilestones(clean string, forPred bool) map[milestoneRef]bool {
 	out := map[milestoneRef]bool{}
 	for _, m := range copyMilestoneSingle.FindAllStringSubmatchIndex(clean, -1) {
 		kind := clean[m[2]:m[3]]
@@ -804,10 +804,9 @@ func extractMilestones(clean string) map[milestoneRef]bool {
 		body := clean[m[6]:m[7]]
 		seps := copyMilestoneSep.FindAllString(body, -1)
 		toks := copyMilestoneSep.Split(body, -1)
-		// Drop a trailing numeric count or ratio in a singular heading ("Phase 1, 2 tests failed.",
-		// "修好了 Phase 1 和 2 个测试。", "Fixed Phase 1 and 2 other files.", "Phase 1 and 2/3 tests failed."),
-		// never letters ("Phase A and B tests"), pure slash lists ("Phase 1/2/3"), or plural lists
-		// ("Phases 1 and 2 tests").
+		// On the grounding side, drop trailing numeric counts/ratios in singular headings
+		// ("Phase 1, 2 tests failed.", "Phase 1, 2 test cases, no regressions.", "Phase 1 and 2/3 tests failed.").
+		// On the prediction side, only drop explicit ratios/units so listed milestones stay verified.
 		if len(toks) > 1 && len(seps) > 0 && !strings.HasSuffix(fullKind, "s") {
 			last := toks[len(toks)-1]
 			lastSep := strings.TrimSpace(seps[len(seps)-1])
@@ -818,13 +817,21 @@ func extractMilestones(clean string) map[milestoneRef]bool {
 				prevSep := strings.TrimSpace(seps[len(seps)-2])
 				if prevSep != "/" && len(prev) > 0 && isASCIIDigit(prev[0]) && len(last) > 0 && isASCIIDigit(last[0]) {
 					isComma := prevSep == "," || prevSep == "、" || prevSep == "，"
-					if (isComma && hasSubseqCountPhrase(last, tailTrim)) || (!isComma && hasConjCountPhrase(last, tailTrim)) {
+					if forPred {
+						if copySubseqUnitGuard.MatchString(tailTrim) {
+							toks = toks[:len(toks)-2]
+						}
+					} else if (isComma && hasSubseqCountPhrase(last, tailTrim)) || (!isComma && hasConjCountPhrase(last, tailTrim)) {
 						toks = toks[:len(toks)-2]
 					}
 				}
 			} else if len(last) > 0 && isASCIIDigit(last[0]) && lastSep != "/" {
 				isComma := lastSep == "," || lastSep == "、" || lastSep == "，"
-				if (isComma && (copyRatioGuard.MatchString(tailRaw) || copyRatioGuard.MatchString(tailTrim) || hasSubseqCountPhrase(last, tailTrim))) ||
+				if forPred {
+					if copyRatioGuard.MatchString(tailRaw) || copyRatioGuard.MatchString(tailTrim) || copySubseqUnitGuard.MatchString(tailTrim) {
+						toks = toks[:len(toks)-1]
+					}
+				} else if (isComma && (copyRatioGuard.MatchString(tailRaw) || copyRatioGuard.MatchString(tailTrim) || hasSubseqCountPhrase(last, tailTrim))) ||
 					(!isComma && (copyRatioGuard.MatchString(tailRaw) || hasConjCountPhrase(last, tailTrim))) {
 					toks = toks[:len(toks)-1]
 				}
@@ -894,13 +901,13 @@ func extractScopedListMilestones(groundNorm string) map[milestoneRef]bool {
 
 func milestonesGrounded(predLower, groundLower string) (bool, map[string]bool) {
 	predClean := stripMarkdownEmphasis(normalizeSpacesPreserveNewlines(predLower))
-	predMS := extractMilestones(predClean)
+	predMS := extractMilestones(predClean, true)
 	if len(predMS) == 0 {
 		return true, nil
 	}
 	groundNorm := normalizeSpacesPreserveNewlines(groundLower)
 	groundClean := stripMarkdownEmphasis(groundNorm)
-	groundMS := extractMilestones(groundClean)
+	groundMS := extractMilestones(groundClean, false)
 	for ms := range extractScopedListMilestones(groundNorm) {
 		groundMS[ms] = true
 	}
@@ -919,10 +926,11 @@ func followedByVersionDot(s string, idx int) bool {
 }
 
 // extractKeywordRefs scans typed PR/issue/MR reference keywords and their same-line number lists.
-// The first number after a keyword is skipped only for pure duration/percentage phrases ("PR 10 分钟后合")
-// or dotted versions ("PR 7.1.2"); subsequent bare numbers stop before count phrases
-// ("PR #8 and 7 failed tests.") or when a singular "#N" is followed by an unhashed number.
-func extractKeywordRefs(clean string) (map[string]bool, [][2]int) {
+// On the prediction side (forPred == true), subsequent numbers stop only at explicit ratios or
+// units so listed refs in user commands ("check if PRs 7 and 8 build packages, no changes") stay
+// fully verified; on the grounding side (forPred == false), English count noun phrases and status
+// verbs ("PR #8, 7 test cases, no regressions.") are excluded conservatively so counts never forge refs.
+func extractKeywordRefs(clean string, forPred bool) (map[string]bool, [][2]int) {
 	refs := map[string]bool{}
 	var spans [][2]int
 	for _, kw := range copyRefKeyword.FindAllStringSubmatchIndex(clean, -1) {
@@ -977,10 +985,13 @@ func extractKeywordRefs(clean string) (map[string]bool, [][2]int) {
 			}
 			tailRaw := clean[afterNext:]
 			rest := strings.TrimLeft(tailRaw, " ")
-			if !hasHash && (copyRatioGuard.MatchString(tailRaw) || copyRatioGuard.MatchString(rest) ||
-				hasSubseqCountPhrase(numVal, rest) ||
-				(firstHash && !plural && copyStatusVerb.MatchString(rest))) {
-				break
+			if !hasHash {
+				if copyRatioGuard.MatchString(tailRaw) || copyRatioGuard.MatchString(rest) || copySubseqUnitGuard.MatchString(rest) {
+					break
+				}
+				if !forPred && (hasSubseqCountPhrase(numVal, rest) || (firstHash && !plural && copyStatusVerb.MatchString(rest))) {
+					break
+				}
 			}
 			refs[numVal] = true
 			spanEnd = afterNext
@@ -1006,7 +1017,7 @@ func extractHashRefs(s string) (map[string]bool, [][2]int) {
 
 func extractTypedRefs(norm string, includeURLs bool) map[string]bool {
 	clean := stripMarkdownEmphasis(norm)
-	refs, _ := extractKeywordRefs(clean)
+	refs, _ := extractKeywordRefs(clean, !includeURLs)
 	hashRefs, _ := extractHashRefs(clean)
 	for r := range hashRefs {
 		refs[r] = true
@@ -1043,9 +1054,9 @@ func stripSpans(s string, spans [][2]int) string {
 }
 
 // stripTypedRefsRaw masks accepted keyword and #N refs on raw text (without removing Markdown '*')
-// so both prediction and grounding treat "PRs 7,123", "#7,123", "#7.1.2", and "0*0" symmetrically.
-func stripTypedRefsRaw(raw string) string {
-	_, kwSpans := extractKeywordRefs(raw)
+// so "PRs 7,123", "#7,123", "#7.1.2", and "0*0" preserve clean comma/version boundaries.
+func stripTypedRefsRaw(raw string, forPred bool) string {
+	_, kwSpans := extractKeywordRefs(raw, forPred)
 	s := stripSpans(raw, kwSpans)
 	_, hashSpans := extractHashRefs(s)
 	return stripSpans(s, hashSpans)
@@ -1103,7 +1114,7 @@ func numericRefsGrounded(predLower, groundLower string, skipNums map[string]bool
 			skip[k] = true
 		}
 	}
-	predNorm := stripCommaNumbers(stripTypedRefsRaw(predRaw))
+	predNorm := stripCommaNumbers(stripTypedRefsRaw(predRaw, true))
 	predVersions := extractVersions(predNorm)
 	predNums := extractBareNumbers(predNorm, skip)
 	if len(predTyped) == 0 && len(predVersions) == 0 && len(predNums) == 0 {
@@ -1121,7 +1132,7 @@ func numericRefsGrounded(predLower, groundLower string, skipNums map[string]bool
 			}
 		}
 	}
-	groundNorm := stripCommaNumbers(stripTypedRefsRaw(groundRaw))
+	groundNorm := stripCommaNumbers(stripTypedRefsRaw(groundRaw, false))
 	if len(predVersions) > 0 {
 		groundVersions := copyVersion.FindAllString(groundNorm, -1)
 		for _, v := range predVersions {
@@ -1154,6 +1165,29 @@ func numericRefsGrounded(predLower, groundLower string, skipNums map[string]bool
 	return true
 }
 
+// containsExactPrompt reports whether the whitespace-normalized prediction already appears
+// verbatim as whole whitespace-delimited tokens in the current session's grounding text.
+func containsExactPrompt(ground, rawLower string) bool {
+	needle := strings.Join(strings.Fields(rawLower), " ")
+	if needle == "" {
+		return false
+	}
+	hay := strings.Join(strings.Fields(ground), " ")
+	for offset := 0; offset <= len(hay)-len(needle); {
+		idx := strings.Index(hay[offset:], needle)
+		if idx < 0 {
+			return false
+		}
+		pos := offset + idx
+		end := pos + len(needle)
+		if (pos == 0 || hay[pos-1] == ' ') && (end == len(hay) || hay[end] == ' ') {
+			return true
+		}
+		offset = pos + 1
+	}
+	return false
+}
+
 // isStyleSampleCopy reports whether a prediction repeats one of the style samples shown to the model
 // (the user's past messages from other sessions) while naming something the current conversation
 // never mentions, as when a MyGo branch request or an ungrounded milestone/PR number is suggested
@@ -1164,8 +1198,12 @@ func isStyleSampleCopy(t string, samples []string, grounding string) bool {
 	if norm == "" || !slices.ContainsFunc(samples, func(s string) bool { return normalizeCopy(s) == norm }) {
 		return false
 	}
-	text := stripSlashCommands(strings.ToLower(normalizeCopyApostrophes(t)))
+	rawLower := strings.ToLower(normalizeCopyApostrophes(t))
 	ground := strings.ToLower(normalizeCopyApostrophes(grounding))
+	if containsExactPrompt(ground, rawLower) {
+		return false
+	}
+	text := stripSlashCommands(rawLower)
 	for _, loc := range copyToken.FindAllStringIndex(text, -1) {
 		rawTok := text[loc[0]:loc[1]]
 		w := strings.TrimRight(rawTok, "./#-")
