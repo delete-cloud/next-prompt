@@ -569,17 +569,36 @@ type contextParts struct {
 	StyleSamples []string
 }
 
+func stripGroundingScaffolding(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, line := range strings.Split(s, "\n") {
+		switch strings.TrimSpace(line) {
+		case "<turn>", "</turn>", "<git_status>", "</git_status>", "Reply with <next>…</next> only.":
+			continue
+		}
+		if rest, ok := strings.CutPrefix(line, "USER:"); ok {
+			line = strings.TrimLeft(rest, " \t")
+		} else if rest, ok := strings.CutPrefix(line, "AGENT:"); ok {
+			line = strings.TrimLeft(rest, " \t")
+		}
+		b.WriteString(line)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
 // groundingText is everything the model saw about the current conversation, without the
-// cross-session style samples.
+// cross-session style samples or fixed prompt scaffolding.
 func (c contextParts) groundingText(assistant string) string {
 	var b strings.Builder
 	for _, block := range c.CacheBlocks {
 		if !strings.HasPrefix(block, "<style_samples") {
-			b.WriteString(block)
+			b.WriteString(stripGroundingScaffolding(block))
 			b.WriteByte('\n')
 		}
 	}
-	b.WriteString(c.Dynamic)
+	b.WriteString(stripGroundingScaffolding(c.Dynamic))
 	b.WriteByte('\n')
 	b.WriteString(assistant)
 	return b.String()
