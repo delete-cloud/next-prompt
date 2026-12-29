@@ -178,10 +178,6 @@ func (s *acpProxy) persist(ctx context.Context) {
 		work, closed := s.queue, s.closed
 		s.queue = nil
 		s.mu.Unlock()
-		if len(work) > 0 && host == nil {
-			_, host = store.HostInfo(s.source)
-			host["shim"] = true
-		}
 		for _, item := range work {
 			if ctx.Err() != nil {
 				return
@@ -199,6 +195,17 @@ func (s *acpProxy) persist(ctx context.Context) {
 			policy := s.currentPolicy(s.nativeState())
 			if policy == store.NativeRespect {
 				continue
+			}
+			if host == nil {
+				_, host = store.HostInfo(s.source)
+				host["shim"] = true
+				if ctx.Err() != nil {
+					return
+				}
+				policy = s.currentPolicy(s.nativeState())
+				if policy == store.NativeRespect {
+					continue
+				}
 			}
 			if err := s.ensureDirs(); err != nil {
 				continue
