@@ -322,12 +322,14 @@ var (
 	slashCommandSeg = regexp.MustCompile(`^(/[a-z0-9_-]*[a-z][a-z0-9_-]*(?::[a-z0-9_-]+)?)(?:[.,!?;]?$|[^\x00-\x7F])`)
 	copyBranchCue   = regexp.MustCompile(`(?:切到|切换到|切回|新建|创建|删掉|删除|合并到|合并|推到|推送到|基于|checkout|switch[ ]+to)$`)
 	// Milestone expressions (on lowercased, Markdown-stripped text with horizontal spaces normalized).
-	copyMilestoneSingle    = regexp.MustCompile(`\b(phase|step|part|stage|slice|approach)(?:es|s)?(?:[ ]+|[-:])+([0-9]+(?:\.[0-9]+)*|[a-z])\b`)
-	copyMilestonePredicate = regexp.MustCompile(`^(?:is|done|ready|complete|completed|passed|failed|next|finished|blocked|pending|merged|shipped|works|looks|seems)\b`)
-	copyMilestoneEnum      = regexp.MustCompile(`\b((phase|step|part|stage|slice|approach)(?:es|s)?)(?:[ ]+|[-:])+((?:[0-9]+(?:\.[0-9]+)*|[a-z])\b(?:[ ]*(?:,|，|/|and|&|和|、)[ ]*(?:[0-9]+(?:\.[0-9]+)*|[a-z])\b)+)`)
-	copyMilestoneSep       = regexp.MustCompile(`[ ]*(?:,|，|/|\band\b|&|和|、)[ ]*`)
-	copyMilestoneRange     = regexp.MustCompile(`\b(phase|step|part|stage|slice|approach)(?:es|s)?(?:[ ]+|[-:])+([0-9]+|[a-z])[ ]*(?:-|–|—|to)[ ]*([0-9]+|[a-z])\b`)
-	copyListItem           = regexp.MustCompile(`^[ ]*(?:[-*+][ ]+)?(?:\*\*)?\(?([0-9]+|[a-z])(?:\*\*)?[.)、:：][ ]*\S`)
+	copyMilestoneSingle   = regexp.MustCompile(`\b(phase|step|part|stage|slice|approach)(?:es|s)?(?:[ ]+|[-:])+([0-9]+(?:\.[0-9]+)*|[a-z])\b`)
+	copyStagePredicate    = regexp.MustCompile(`^(?:is|was|has|had|will|can|should|must|does|did|done|ready|complete|completed|passed|failed|next|finished|blocked|pending|merged|shipped|works|looks|seems|uses|adds|runs|needs|handles|supports|covers|takes|keeps|avoids|creates|implements|requires)\b`)
+	copyApproachPredicate = regexp.MustCompile(`^(?:is|done|ready|complete|completed|passed|failed|next|finished|blocked|pending|merged|shipped)\b`)
+	copyASCIIWordPrefix   = regexp.MustCompile(`^[a-z]+`)
+	copyMilestoneEnum     = regexp.MustCompile(`\b((phase|step|part|stage|slice|approach)(?:es|s)?)(?:[ ]+|[-:])+((?:[0-9]+(?:\.[0-9]+)*|[a-z])\b(?:[ ]*(?:,|，|/|and|&|和|、)[ ]*(?:[0-9]+(?:\.[0-9]+)*|[a-z])\b)+)`)
+	copyMilestoneSep      = regexp.MustCompile(`[ ]*(?:,|，|/|\band\b|&|和|、)[ ]*`)
+	copyMilestoneRange    = regexp.MustCompile(`\b(phase|step|part|stage|slice|approach)(?:es|s)?(?:[ ]+|[-:])+([0-9]+|[a-z])[ ]*(?:-|–|—|to)[ ]*([0-9]+|[a-z])\b`)
+	copyListItem          = regexp.MustCompile(`^[ ]*(?:[-*+][ ]+)?(?:\*\*)?\(?([0-9]+|[a-z])(?:\*\*)?[.)、:：][ ]*\S`)
 	// Typed issue/PR/MR references are scanned explicitly (before comma-number stripping, never crossing newlines).
 	copyHashRef          = regexp.MustCompile(`#([0-9]+)\b`)
 	copyRefKeyword       = regexp.MustCompile(`\b(prs?|issues?|bugs?|tickets?|mrs?|pull[ ]requests?|merge[ ]requests?)`)
@@ -338,10 +340,12 @@ var (
 	copyBareNum          = regexp.MustCompile(`[0-9]{2,}`)
 	copyDigitRun         = regexp.MustCompile(`[0-9]+`)
 	copyCommaNum         = regexp.MustCompile(`([0-9]),([0-9]{3})\b`)
-	copyPureDuration     = regexp.MustCompile(`^(?:%|percent\b|ms\b|secs?\b|mins?\b|hours?\b|days?\b|秒|分钟|分(?:[^支]|$)|小时|天|次|遍|局|轮)`)
-	copyQtySuffix        = regexp.MustCompile(`^(?:%|percent\b|times\b|ms\b|secs?\b|mins?\b|hours?\b|days?\b|s\b|次|遍|局|轮|秒|分钟|分(?:[^支]|$)|小时|天|个|条|并发|步|倍|题|行)`)
-	copyStatusVerb       = regexp.MustCompile(`^(?:passed|failed|skipped|succeeded|errored|remaining)\b`)
-	copySubseqCountGuard = regexp.MustCompile(`^(?:(?:failed|passing|new|more|other|total)[ ]+)?(?:%|percent\b|times\b|tests?\b|files?\b|checks?\b|errors?\b|warnings?\b|commits?\b|lines?\b|ms\b|secs?\b|mins?\b|hours?\b|days?\b|s\b|个|条|次|遍|局|轮|秒|分钟|分(?:[^支]|$)|小时|天|行|步|倍|题|并发)`)
+	copyRatioGuard       = regexp.MustCompile(`^(?:/[0-9]+|of[ ]+[0-9]+)`)
+	copyClauseEnd        = regexp.MustCompile(`^(?:$|[.!?;)。！？；]|(?:,|，|、|\band\b|&|和)(?:[ ]|$))`)
+	copyPureDuration     = regexp.MustCompile(`^(?:%|percent\b|ms\b|secs?\b|mins?\b|hours?\b|days?\b|秒|分钟|分(?:$|[\s.,!?;:，。！？；：、)]|后|前|再|左右|内|之内|半)|小时|天|(?:次|遍|局|轮)(?:$|[\s.,!?;:，。！？；：、)]|再|就|都|了|后|吧|看看))`)
+	copyQtySuffix        = regexp.MustCompile(`^(?:%|percent\b|times\b|ms\b|secs?\b|mins?\b|hours?\b|days?\b|s\b|(?:次|遍|局|轮)(?:$|[\s.,!?;:，。！？；：、)]|再|就|都|了|后|吧|看看)|秒|分钟|分(?:$|[\s.,!?;:，。！？；：、)]|后|前|再|左右|内|之内|半)|小时|天|个|条|项|并发|步|倍|题|行)`)
+	copySubseqCountGuard = regexp.MustCompile(`^(?:(?:failed|passing|new|more|other|total)[ ]+)?(?:%|percent\b|times\b|tests?\b|files?\b|checks?\b|errors?\b|warnings?\b|commits?\b|lines?\b|reviewers?\b|ms\b|secs?\b|mins?\b|hours?\b|days?\b|s\b|个|条|项|(?:次|遍|局|轮)(?:$|[\s.,!?;:，。！？；：、)]|再|就|都|了|后|吧|看看)|秒|分钟|分(?:$|[\s.,!?;:，。！？；：、)]|后|前|再|左右|内|之内|半)|小时|天|行|步|倍|题|并发)`)
+	copyConjCountGuard   = regexp.MustCompile(`^(?:(?:/[0-9]+|of[ ]+[0-9]+)|(?:%|percent\b|times\b|ms\b|secs?\b|mins?\b|hours?\b|days?\b|s\b|个|条|项|(?:次|遍|局|轮)(?:$|[\s.,!?;:，。！？；：、)]|再|就|都|了|后|吧|看看)|秒|分钟|分(?:$|[\s.,!?;:，。！？；：、)]|后|前|再|左右|内|之内|半)|小时|天|行|步|倍|题|并发)|(?:failed|passing|new|more|other|total)[ ]+(?:tests?|files?|checks?|errors?|warnings?|commits?|lines?|reviewers?)\b|(?:tests?|files?|checks?|errors?|warnings?|commits?|lines?|reviewers?)[ ]+(?:failed|passed|passing|failing|changed|added|removed|deleted|updated|skipped|remaining|left|approved|are|were|have)\b)`)
 )
 
 func wordSet(groups ...string) map[string]bool {
@@ -530,7 +534,7 @@ func hasAbsolutePathPrefix(haystack string, pos int) bool {
 	if strings.Contains(prefix, "/../") || strings.HasPrefix(prefix, "../") {
 		return false
 	}
-	if strings.HasPrefix(prefix, "file:///") {
+	if strings.HasPrefix(prefix, "file:///") || strings.HasPrefix(prefix, "~/") {
 		return true
 	}
 	return haystack[i] == '/' && (i+1 >= len(haystack) || haystack[i+1] != '/')
@@ -710,11 +714,25 @@ func isMilestoneProse(clean string, end int, kind, label string) bool {
 	if !followedByASCIIWord(clean, end) {
 		return false
 	}
+	rest := strings.TrimLeft(clean[end:], " ")
 	// Skip English prose ("stage a commit", "try the approach i want") symmetrically on both
-	// prediction and grounding unless followed by a milestone predicate ("Stage A is ready.",
-	// "Approach I is ready."), preserving ASCII case-invariance.
-	if (kind == "stage" && label == "a") || (kind == "approach" && label == "i") {
-		return !copyMilestonePredicate.MatchString(strings.TrimLeft(clean[end:], " "))
+	// prediction and grounding unless followed by a milestone predicate, preserving ASCII
+	// case-invariance.
+	if kind == "stage" && label == "a" {
+		return !copyStagePredicate.MatchString(rest)
+	}
+	if kind == "approach" && label == "i" {
+		if copyApproachPredicate.MatchString(rest) {
+			return false
+		}
+		// Third-person singular -s verbs ("uses", "has", "works", "avoids") cannot follow
+		// first-person pronoun "I" (unlike "was", "guess", "discuss", "focus"), so they
+		// indicate milestone "Approach I".
+		if w := copyASCIIWordPrefix.FindString(rest); len(w) >= 3 && strings.HasSuffix(w, "s") &&
+			w != "was" && !strings.HasSuffix(w, "ss") && !strings.HasSuffix(w, "us") {
+			return false
+		}
+		return true
 	}
 	return false
 }
@@ -735,15 +753,21 @@ func extractMilestones(clean string) map[milestoneRef]bool {
 		body := clean[m[6]:m[7]]
 		seps := copyMilestoneSep.FindAllString(body, -1)
 		toks := copyMilestoneSep.Split(body, -1)
-		// Drop a trailing numeric count after a comma in a singular heading
-		// ("Phase 1, 2 tests failed.", "Phase 1, 2 files changed."), never letters
-		// ("Phase A and B tests") or plural/conjunction lists ("Phases 1 and 2 tests").
+		// Drop a trailing numeric count in a singular heading ("Phase 1, 2 tests failed.",
+		// "修好了 Phase 1 和 2 个测试。", "Fixed Phase 1 and 2 other files.", "Phase 1 and 2 tests failed."),
+		// never letters ("Phase A and B tests"), slash lists ("Phase 1/2"), or plural lists
+		// ("Phases 1 and 2 tests").
 		if len(toks) > 1 && len(seps) > 0 && !strings.HasSuffix(fullKind, "s") {
 			last := toks[len(toks)-1]
 			lastSep := strings.TrimSpace(seps[len(seps)-1])
-			if len(last) > 0 && isASCIIDigit(last[0]) && (lastSep == "," || lastSep == "、" || lastSep == "，") &&
-				copySubseqCountGuard.MatchString(strings.TrimLeft(clean[m[1]:], " ")) {
-				toks = toks[:len(toks)-1]
+			if len(last) > 0 && isASCIIDigit(last[0]) && lastSep != "/" {
+				tailRaw := clean[m[1]:]
+				tailTrim := strings.TrimLeft(tailRaw, " ")
+				isComma := lastSep == "," || lastSep == "、" || lastSep == "，"
+				if (isComma && (copyRatioGuard.MatchString(tailRaw) || copyRatioGuard.MatchString(tailTrim) || copySubseqCountGuard.MatchString(tailTrim))) ||
+					(!isComma && (copyRatioGuard.MatchString(tailRaw) || copyConjCountGuard.MatchString(tailTrim))) {
+					toks = toks[:len(toks)-1]
+				}
 			}
 		}
 		for _, tok := range toks {
@@ -891,8 +915,12 @@ func extractKeywordRefs(clean string) (map[string]bool, [][2]int) {
 			if followedByVersionDot(clean, afterNext) {
 				break
 			}
-			rest := strings.TrimLeft(clean[afterNext:], " ")
-			if !hasHash && ((firstHash && !plural && copyStatusVerb.MatchString(rest)) || copySubseqCountGuard.MatchString(rest)) {
+			tailRaw := clean[afterNext:]
+			rest := strings.TrimLeft(tailRaw, " ")
+			isClauseComma := strings.Contains(sepText, "，") || (strings.Contains(sepText, ",") && strings.HasSuffix(sepText, " "))
+			if !hasHash && (copyRatioGuard.MatchString(tailRaw) || copyRatioGuard.MatchString(rest) ||
+				copySubseqCountGuard.MatchString(rest) ||
+				(firstHash && !plural && isClauseComma && !copyClauseEnd.MatchString(rest))) {
 				break
 			}
 			refs[numVal] = true
