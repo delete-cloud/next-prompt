@@ -2,6 +2,7 @@ package shim
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -42,6 +43,7 @@ type acpWireFixture struct {
 
 func newACPWireFixture(t *testing.T, suggestion string) acpWireFixture {
 	t.Helper()
+	testutil.ClearModelEnv(t)
 	a := testutil.ScratchApp(t)
 	t.Setenv("NEXT_PROMPT_MODEL", "stub")
 	t.Setenv("NEXT_PROMPT_DAILY_CAP", "400")
@@ -1315,6 +1317,7 @@ func TestV019ACPOversizedLongIDAndInitializeNativeRespect(t *testing.T) {
 }
 
 func TestACPPersistLazyHostInfo(t *testing.T) {
+	testutil.ClearModelEnv(t)
 	stubAncestry := func(t *testing.T, fn func() []string) {
 		t.Helper()
 		orig := store.ProcessAncestry
@@ -1361,8 +1364,8 @@ func TestACPPersistLazyHostInfo(t *testing.T) {
 
 		select {
 		case <-s.done:
-		default:
-			t.Fatal("drain timed out before persist finished adapter event")
+		case <-time.After(2 * time.Second):
+			t.Fatal("persist worker did not exit after adapter event")
 		}
 		if got := calls.Load(); got != 0 {
 			t.Fatalf("adapter event invoked ProcessAncestry %d time(s), want 0", got)
@@ -1399,9 +1402,23 @@ func TestACPPersistLazyHostInfo(t *testing.T) {
 		if connectACP(t, s, true, true) != nil {
 			t.Fatal("native agent initialize should pass through")
 		}
+		promptSettled, donePrompt := s.predictors.Add(context.Background(), store.NativeOverride)
+		defer donePrompt()
 		sendACPPrompt(t, s, 2, "s-respect", "跑测试")
+		select {
+		case <-promptSettled.Done():
+		case <-time.After(3 * time.Second):
+			t.Fatal("persist worker did not process respected prompt")
+		}
+		stopSettled, doneStop := s.predictors.Add(context.Background(), store.NativeOverride)
+		defer doneStop()
 		updateACP(t, s, "s-respect", "agent_message_chunk", "测试全过。", nil)
 		responseACP(t, s, 2, "end_turn")
+		select {
+		case <-stopSettled.Done():
+		case <-time.After(3 * time.Second):
+			t.Fatal("persist worker did not process respected stop")
+		}
 		s.drain()
 
 		if got := calls.Load(); got != 0 {
@@ -1509,5 +1526,187 @@ func TestACPPersistLazyHostInfo(t *testing.T) {
 			t.Fatalf("ProcessAncestry called %d time(s), want 1", got)
 		}
 		testutil.AssertAbsent(t, a, "")
+	})
+
+	t.Run("policy_change_during_host_info_rechecks_before_writing", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			flip   func(t *testing.T, a store.App, s *acpProxy)
+			absent []string
+		}{
+			{
+				name: "config_respect",
+				flip: func(t *testing.T, a store.App, _ *acpProxy) {
+					testutil.WritePolicyConfig(t, a, `{"native_suggestions":{"devin":"respect"}}`)
+				},
+				absent: []string{"events.jsonl", "jobs"},
+			},
+			{
+				name: "paused",
+				flip: func(t *testing.T, a store.App, _ *acpProxy) {
+					if err := os.MkdirAll(a.Data, 0700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(a.Path("disabled"), nil, 0600); err != nil {
+						t.Fatal(err)
+					}
+				},
+				absent: []string{"events.jsonl", "jobs"},
+			},
+			{
+				name: "reinitialize_native",
+				flip: func(t *testing.T, _ store.App, s *acpProxy) {
+					if connectACP(t, s, true, true) != nil {
+						t.Fatal("native agent initialize should pass through")
+					}
+				},
+				absent: []string{""},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var calls atomic.Int32
+				entered := make(chan struct{}, 1)
+				release := make(chan struct{})
+				var releaseOnce sync.Once
+				unlock := func() { releaseOnce.Do(func() { close(release) }) }
+				stubAncestry(t, func() []string {
+					calls.Add(1)
+					select {
+					case entered <- struct{}{}:
+					default:
+					}
+					<-release
+					return []string{"T3 Code"}
+				})
+
+				a := testutil.FreshApp(t)
+				var wire bytes.Buffer
+				s := newACPProxy(a, "devin", &wire)
+				t.Cleanup(func() {
+					unlock()
+					s.drain()
+					select {
+					case <-s.done:
+					case <-time.After(2 * time.Second):
+						t.Error("persist worker did not exit")
+					}
+				})
+
+				sendACPPrompt(t, s, 2, "s-flip", "跑测试")
+				select {
+				case <-entered:
+				case <-time.After(2 * time.Second):
+					t.Fatal("ProcessAncestry was not entered for prompt")
+				}
+				tc.flip(t, a, s)
+				rechecked, doneRecheck := s.predictors.Add(context.Background(), store.NativeOverride)
+				defer doneRecheck()
+				unlock()
+				select {
+				case <-rechecked.Done():
+				case <-time.After(2 * time.Second):
+					t.Fatal("policy was not rechecked after HostInfo")
+				}
+				s.drain()
+				select {
+				case <-s.done:
+				case <-time.After(2 * time.Second):
+					t.Fatal("persist worker did not exit")
+				}
+
+				if got := calls.Load(); got != 1 {
+					t.Fatalf("ProcessAncestry called %d time(s), want 1", got)
+				}
+				testutil.AssertAbsent(t, a, tc.absent...)
+			})
+		}
+
+		t.Run("config_shadow_on_stop_uses_shadow_mode", func(t *testing.T) {
+			var calls atomic.Int32
+			entered := make(chan struct{}, 1)
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			unlock := func() { releaseOnce.Do(func() { close(release) }) }
+			stubAncestry(t, func() []string {
+				calls.Add(1)
+				select {
+				case entered <- struct{}{}:
+				default:
+				}
+				<-release
+				return []string{"T3 Code"}
+			})
+
+			a := testutil.ScratchApp(t)
+			testutil.NewPolicyModel(t, "继续", false)
+			testutil.WritePolicyConfig(t, a, `{"native_suggestions":{"devin":"respect"}}`)
+			var wire bytes.Buffer
+			s := newACPProxy(a, "devin", &wire)
+			t.Cleanup(func() {
+				unlock()
+				s.drain()
+				select {
+				case <-s.done:
+				case <-time.After(2 * time.Second):
+					t.Error("persist worker did not exit")
+				}
+			})
+
+			// Process prompt under respect so host remains nil until stop arrives.
+			promptSettled, donePrompt := s.predictors.Add(context.Background(), store.NativeOverride)
+			defer donePrompt()
+			sendACPPrompt(t, s, 2, "s-shadow", "跑测试")
+			select {
+			case <-promptSettled.Done():
+			case <-time.After(2 * time.Second):
+				t.Fatal("persist worker did not process respected prompt")
+			}
+
+			// Switch to override so stop enters HostInfo, then flip to shadow while HostInfo blocks.
+			testutil.WritePolicyConfig(t, a, `{"native_suggestions":{"devin":"override"}}`)
+			updateACP(t, s, "s-shadow", "agent_message_chunk", "测试过了。", nil)
+			responseACP(t, s, 2, "end_turn")
+			select {
+			case <-entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("ProcessAncestry was not entered for stop")
+			}
+			testutil.WritePolicyConfig(t, a, `{"native_suggestions":{"devin":"shadow"}}`)
+			rechecked, doneRecheck := s.predictors.Add(context.Background(), store.NativeOverride)
+			defer doneRecheck()
+			unlock()
+
+			awaitACP(t, "shadow prediction logged after HostInfo flip", func() bool {
+				events, err := a.Events(0)
+				return err == nil && len(recordsOfKind(events, "prediction")) == 1
+			})
+			s.drain()
+			select {
+			case <-s.done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("persist worker did not exit")
+			}
+
+			if rechecked.Err() == nil {
+				t.Fatal("policy was not rechecked to shadow after HostInfo")
+			}
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("ProcessAncestry called %d time(s), want 1", got)
+			}
+			events, err := a.Events(0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			preds := recordsOfKind(events, "prediction")
+			if _, hasDelivered := preds[0]["delivered"]; len(preds) != 1 || hasDelivered || preds[0]["shadow"] != true {
+				t.Fatalf("expected shadow prediction without delivered flag, got: %+v", preds)
+			}
+			s.outMu.Lock()
+			gotWire := wire.String()
+			s.outMu.Unlock()
+			if gotWire != "" {
+				t.Fatalf("expected no wire delivery in shadow mode, got: %s", gotWire)
+			}
+		})
 	})
 }

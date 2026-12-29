@@ -202,6 +202,10 @@ func (s *acpProxy) persist(ctx context.Context) {
 				if ctx.Err() != nil {
 					return
 				}
+				policy = s.currentPolicy(s.nativeState())
+				if policy == store.NativeRespect {
+					continue
+				}
 			}
 			if err := s.ensureDirs(); err != nil {
 				continue
