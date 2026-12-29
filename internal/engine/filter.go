@@ -1165,25 +1165,50 @@ func numericRefsGrounded(predLower, groundLower string, skipNums map[string]bool
 	return true
 }
 
-// containsExactPrompt reports whether the whitespace-normalized prediction already appears
-// verbatim as whole whitespace-delimited tokens in the current session's grounding text.
+func exactPromptLineMatch(groundLine, predLine string, allowRolePrefix bool) bool {
+	if groundLine == predLine {
+		return true
+	}
+	if allowRolePrefix && predLine != "" {
+		return groundLine == "user: "+predLine || groundLine == "agent: "+predLine
+	}
+	return false
+}
+
+// containsExactPrompt reports whether the line-by-line horizontal-space-normalized prediction
+// already appears verbatim as a complete line (or complete multi-line block / "user:" / "agent:"
+// message body) in grounding, preserving line/message boundaries so cross-message joins
+// ("merge PR\n7 tests passed.") and quantity prefixes ("复现 bug 7 次") never bypass validation.
 func containsExactPrompt(ground, rawLower string) bool {
-	needle := strings.Join(strings.Fields(rawLower), " ")
-	if needle == "" {
+	predLines := strings.Split(rawLower, "\n")
+	hasNonEmpty := false
+	for i := range predLines {
+		predLines[i] = strings.Join(strings.Fields(predLines[i]), " ")
+		if predLines[i] != "" {
+			hasNonEmpty = true
+		}
+	}
+	if !hasNonEmpty {
 		return false
 	}
-	hay := strings.Join(strings.Fields(ground), " ")
-	for offset := 0; offset <= len(hay)-len(needle); {
-		idx := strings.Index(hay[offset:], needle)
-		if idx < 0 {
-			return false
+	groundLines := strings.Split(ground, "\n")
+	if len(groundLines) < len(predLines) {
+		return false
+	}
+	for i := range groundLines {
+		groundLines[i] = strings.Join(strings.Fields(groundLines[i]), " ")
+	}
+	for start := 0; start <= len(groundLines)-len(predLines); start++ {
+		matched := true
+		for j := range predLines {
+			if !exactPromptLineMatch(groundLines[start+j], predLines[j], j == 0) {
+				matched = false
+				break
+			}
 		}
-		pos := offset + idx
-		end := pos + len(needle)
-		if (pos == 0 || hay[pos-1] == ' ') && (end == len(hay) || hay[end] == ' ') {
+		if matched {
 			return true
 		}
-		offset = pos + 1
 	}
 	return false
 }

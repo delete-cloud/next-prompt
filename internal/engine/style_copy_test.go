@@ -182,6 +182,7 @@ func TestIsStyleSampleCopy(t *testing.T) {
 		"合并 PRs 7，8",
 		"合并 PR 7 和 8",
 		"PR 10 分钟后合",
+		"复现 bug 7",
 		"复现 bug 10 次",
 		"复现 bug 10 次看结果",
 		"merge #14 and #15",
@@ -466,6 +467,7 @@ func TestIsStyleSampleCopy(t *testing.T) {
 		{"plural comma PRs 7,123 grounded via hashes", "合并 PRs 7,123", "Merged #7 and #123.", false},
 		{"single-digit PR grounded via hash", "revert PR 7", "AGENT: Merged #7 just now.", false},
 		{"single-digit issue grounded", "close issue 7", "AGENT: Fixed issue 7.", false},
+		{"exact full-line prompt grounded verbatim", "复现 bug 7", "复现 bug 7", false},
 		{"default main branch allowed ungrounded", "切到 main 分支", ungroundedTurn, false},
 		{"tracking branch dev grounded via git status upstream", "推到 dev 分支", "## dev...origin/dev [ahead 1]", false},
 		{"tracking branch dev grounded with particle", "推送到 dev 分支吧", "## dev...origin/dev", false},
@@ -599,6 +601,11 @@ func TestIsStyleSampleCopy(t *testing.T) {
 		{"merge PR 7 branch blocked when ungrounded", "合并 PR 7 分支", ungroundedTurn, true},
 		{"rerun PR 75 checks not fooled by 75% coverage", "rerun PR 75 checks", "75% coverage", true},
 		{"PR 7 not fooled by job id PR7f83a", "合并 PR 7", "PR7f83a is the job name.", true},
+		{"PR 7 not forged across user-agent newline boundary", "merge PR 7", "USER: merge PR\nAGENT: 7 tests passed.", true},
+		{"Chinese PR 7 not forged across user-agent newline boundary", "合并 PR 7", "USER: 合并 PR\nAGENT: 7 个检查全部通过。", true},
+		{"bug 7 not fooled by quantity prefix 复现 bug 7 次", "复现 bug 7", "复现 bug 7 次，均失败。", true},
+		{"PR 7 not fooled by duration prefix 合并 PR 7 分钟", "合并 PR 7", "合并 PR 7 分钟后再部署。", true},
+		{"PR 7 not fooled by duration prefix merge PR 7 mins", "merge PR 7", "merge PR 7 mins later.", true},
 		{"comma PR 7,8 blocked when only PR 7 grounded", "merge PR 7,8", "PR 7 done.", true},
 		{"mixed #7 and 8 blocked when only PR #7 grounded", "merge PR #7 and 8", "PR #7 is ready.", true},
 		{"mixed CJK #7、8 blocked when only PR #7 grounded", "合并 PR #7、8", "已创建 PR #7", true},
@@ -651,6 +658,7 @@ func TestIsStyleSampleCopy(t *testing.T) {
 		{"milestone phase 2 not fooled by comma 2 tests run 0 failures after Phase 1", "继续 Phase 2", "Phase 1, 2 tests run, 0 failures.", true},
 		{"milestone phase 2 not fooled by comma 2 test cases 0 failures after Phase 1", "继续 Phase 2", "Phase 1, 2 test cases, 0 failures.", true},
 		{"milestone phase 2 not fooled by comma 2 test cases no regressions after Phase 1", "继续 Phase 2", "Phase 1, 2 test cases, no regressions.", true},
+		{"milestone phase 2 not forged across user-agent newline boundary", "继续 Phase 2", "USER: 继续 Phase\nAGENT: 2 tests passed.", true},
 		{"milestone phase 2 not fooled by ratio 2/3 tests failed after Phase 1", "继续 Phase 2", "Phase 1 and 2/3 tests failed.", true},
 		{"milestone phase 3 not fooled by ratio 2/3 tests failed after Phase 1", "继续 Phase 3", "Phase 1 and 2/3 tests failed.", true},
 		{"predicted milestone range 1-3 blocked when only Phase 1 grounded", "继续 Phase 1-3", "Phase 1 is ready.", true},
@@ -802,6 +810,23 @@ func TestPredictFiltersStyleSampleCopy(t *testing.T) {
 			}
 		})
 	}
+	t.Run("cross-message boundary does not forge PR 7", func(t *testing.T) {
+		crossParts := contextParts{
+			CacheBlocks:  []string{"<style_samples note=\"x\">\nmerge PR 7\n</style_samples>", "<turn>\nUSER: merge PR\nAGENT: 7 tests passed.\n</turn>"},
+			Dynamic:      "Reply with <next>…</next> only.",
+			StyleSamples: []string{"merge PR 7"},
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprintf(w, `{"model":"stub","content":[{"type":"text","text":%q}],"stop_reason":"end_turn"}`, "<next>merge PR 7</next>")
+		}))
+		defer srv.Close()
+		t.Setenv("NEXT_PROMPT_BASE_URL", srv.URL)
+		t.Setenv("NEXT_PROMPT_TOKEN", "fixture")
+		rec := PredictWithCache(context.Background(), crossParts, "", "7 tests passed.", []string{"stub"}, store.Configuration{}, 5*time.Second, 1)
+		if got := store.Str(rec["filter"]); got != "style_copy" {
+			t.Fatalf("filter = %q, want style_copy (rec=%+v)", got, rec)
+		}
+	})
 }
 
 func TestGenericCopyWordsInvariants(t *testing.T) {
@@ -874,6 +899,8 @@ func FuzzStyleSampleCopy(f *testing.F) {
 	f.Add("Stage A commit", "stage commit")
 	f.Add("PR #8, 7 test cases, no regressions.", "")
 	f.Add("check if PRs 7 and 8 build packages, no changes", "Check if PR #7 can build packages.")
+	f.Add("merge PR 7", "merge PR\n7 tests passed.")
+	f.Add("复现 bug 7", "复现 bug 7 次，均失败。")
 	f.Add("check @Li's PR", "USER: 改好了")
 	f.Add("delete ./go", "USER: 改好了")
 	f.Add("使用 `uv` 安装", "USER: 改好了")
