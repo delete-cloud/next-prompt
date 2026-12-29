@@ -348,7 +348,7 @@ var (
 	copyModCountNoun     = regexp.MustCompile(`^([a-z0-9_-]+)[ ]+(tests?|files?|checks?|errors?|warnings?|commits?|lines?|reviewers?|comments?|jobs?|steps?|tasks?|items?|cases?|suites?|builds?|runs?|changes?|diffs?|packages?|approvals?|targets?|modules?)\b`)
 	copySingularVerbNoun = wordSet("build run change test check")
 	copyVerbCountMod     = wordSet("test build")
-	copyCountClauseVerb  = regexp.MustCompile(`^(?:failed|passed|passing|failing|changed|added|removed|deleted|updated|skipped|remaining|left|approved|resolved|requested|completed|succeeded|broken|pending|queued|running|run|are|were|have|is|was|has)\b`)
+	copyCountClauseVerb  = regexp.MustCompile(`^(?:[,;，；][ ]*(?:[0-9]|no[ ]+)|(?:(?:still|all|both|already|just|now|currently|recently|successfully|also|only|partially|not(?:[ ]+yet)?)[ ]+)*(?:failed|fail|passed|pass|passing|failing|changed|added|removed|deleted|updated|skipped|remaining|left|approved|resolved|requested|completed|succeeded|broken|pending|queued|running|run|are|were|have|is|was|has)\b)`)
 	copyCountModStop     = wordSet(
 		// Clause introducers, conjunctions, and determiners/pronouns
 		"if when once while unless until since because though although whether where as that than so then but yet and or not",
