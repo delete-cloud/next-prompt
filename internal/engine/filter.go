@@ -311,44 +311,223 @@ func FilterReason(t, assistant string) string {
 	}
 }
 
-// copyToken matches identifiers that tie a message to one piece of work: repos, branches, hosts, tools.
-var copyToken = regexp.MustCompile(`[A-Za-z][A-Za-z0-9._/#-]{2,}`)
+var (
+	// copyToken matches ASCII words and identifiers (including contractions/possessives)
+	// so style_copy can tell generic English phrasing apart from foreign repos, branches, hosts, or paths.
+	copyToken       = regexp.MustCompile(`[A-Za-z][A-Za-z0-9._/#-]*(?:'[A-Za-z]+)?`)
+	leftCurlyApos   = regexp.MustCompile(`([A-Za-z])‘([A-Za-z])`)
+	slashCommandSeg = regexp.MustCompile(`^(/[A-Za-z0-9_-]*[A-Za-z][A-Za-z0-9_-]*(?::[A-Za-z0-9_-]+)?)(?:[.,!?;]?$|[^\x00-\x7F])`)
+	copyMilestone   = regexp.MustCompile(`\b(?:phase|step|part|stage|slice|approach)\s+(?:[0-9]+(?:\.[0-9]+)*|[a-hj-z])\b`)
+	copyTypedRef    = regexp.MustCompile(`\b(?:pr|issue|bug|ticket|mr)\s+#?([0-9]+)\b`)
+	copyNumber      = regexp.MustCompile(`[0-9]+(?:\.[0-9]+)+|[0-9]{2,}|#[0-9]+`)
+	digitRun        = regexp.MustCompile(`[0-9]+`)
+)
 
-// genericCopyWords recur across unrelated sessions, so naming one does not make a copied sample stale.
-var genericCopyWords = map[string]bool{
-	"api": true, "app": true, "branch": true, "bug": true, "build": true, "check": true, "cli": true,
-	"commit": true, "continue": true, "deploy": true, "diff": true, "done": true, "fix": true, "fork": true, "git": true,
-	"install": true, "issue": true, "log": true, "logs": true, "main": true, "master": true, "merge": true,
-	"next": true, "okay": true, "plan": true, "please": true, "pull": true, "push": true, "rebase": true,
-	"release": true, "rerun": true, "retry": true, "review": true, "run": true, "sync": true, "tag": true,
-	"test": true, "tests": true, "thanks": true, "todo": true, "update": true, "yes": true,
+func wordSet(groups ...string) map[string]bool {
+	m := make(map[string]bool)
+	for _, g := range groups {
+		for _, w := range strings.Fields(g) {
+			m[w] = true
+		}
+	}
+	return m
+}
+
+// genericCopyWordGroups lists words that recur across unrelated sessions so naming one does not make
+// a copied sample stale. Domain nouns, specific files/tools/apps/environments/milestones (e.g. readme,
+// changelog, docker, vercel, stash, switch, line, prod, staging, testing, cleanup, code, phase, step,
+// part, dashboard, server, auth, list, detail, repo), and broken contraction stems (e.g. don, haven)
+// are intentionally excluded.
+var genericCopyWordGroups = []string{
+	// Core git/coding workflow words and their regular inflections.
+	"api app branch branches bug bugs build building builds built check checked checking checks " +
+		"cli commit commits committed committing continue continuing deploy deployed deploying deploys " +
+		"diff diffs done fix fixed fixes fixing fork forked forks git install installed installing " +
+		"issue issues log logs main master merge merged merges merging next okay plan planned planning " +
+		"plans please prs pull pulled pulling pulls push pushed pushes pushing rebase rebased rebasing " +
+		"release released releases releasing rerun retries retry retried retrying review reviewed " +
+		"reviewing reviews run running runs sync synced syncing tag tags test tested tests " +
+		"thanks todo update updated updates updating yes",
+	// English closed-class function words: determiners, demonstratives, quantifiers, pronouns.
+	"all another any anyone anything both each either every everyone everything few her hers " +
+		"him his its itself many more most much myself neither nothing one ones only other our " +
+		"ours ourselves own same she some someone something such that the their theirs them " +
+		"themselves these they this those what which who whom whose whole you your yours yourself",
+	// Conjunctions and prepositions.
+	"about above after against along although among and around because before behind below " +
+		"beneath beside between beyond but during except for from how including inside into near " +
+		"nor not off once onto out outside over per since than then though through throughout till " +
+		"toward towards under unless until upon via when where whether while why with within without yet",
+	// Auxiliaries, modals, and let.
+	"are been being can cannot could did does doing had has have having let lets may might must need " +
+		"needed needs shall should was were will would",
+	// Standard English contractions (kept intact by copyToken without whitelisting bare stems like "don").
+	"aren't can't could've couldn't didn't didnt doesn't don't dont gonna hadn't hasn't haven't " +
+		"he'd he'll he's here's how'd how's i'd i'll i'm i've isn't it'd it'll it's let's might've " +
+		"must've mustn't needn't she'd she'll she's should've shouldn't that'd that'll that's there'll " +
+		"there's theres they'd they'll they're they've wanna wasn't we'd we'll we're we've weren't " +
+		"what're what's when's where's who'd who'll who's why's won't would've wouldn't you'd you'll " +
+		"you're you've",
+	// Affirmatives, negations, discourse and sequence modifiers (covers all 3+ char allowedSingle words).
+	"actually afterwards again ahead almost already alright also always anyway away back best better " +
+		"carefully cleanly completely cool correct directly down else enough even ever fast fine " +
+		"first fully good great here instead just last later lgtm locally maybe never nice nope now " +
+		"pending perhaps pls potential probably properly quickly quite ready really remaining requested " +
+		"right second separately soon still straight sure there third together too very well yeah yep yup",
+	// Universal coding/git workflow and general action verbs.
+	"add added adding amend apply approve ask audit cancel clean close compile complete " +
+		"confirm copy create created debug delete edit ensure explain fail failed failing fails find finish " +
+		"follow found get give going got handle help ignore implement implemented keep know leave " +
+		"lint look made make making mean move open pass passed passes passing pick proceed publish " +
+		"put read redo refactor remove rename reopen reset resolve restart resume revert save say " +
+		"see send set ship show simplify skip squash start stop submit take tell think try undo use " +
+		"used using verify wait want watch work worked working works write",
+	// Ultra-generic session-independent coding nouns.
+	"approach change changes conflicts error errors failures file files stuff thing things warning warnings way",
+}
+
+var genericCopyWords = wordSet(genericCopyWordGroups...)
+
+func normalizeCopyApostrophes(s string) string {
+	s = normalizeApostrophes(s)
+	if strings.ContainsRune(s, '‘') {
+		s = leftCurlyApos.ReplaceAllString(s, "$1'$2")
+	}
+	return s
 }
 
 func normalizeCopy(s string) string {
-	return strings.ToLower(strings.Join(strings.Fields(s), " "))
+	return strings.ToLower(strings.Join(strings.Fields(normalizeCopyApostrophes(s)), " "))
+}
+
+// stripSlashCommands replaces standalone whitespace-delimited slash commands
+// (e.g. /swarm, /cmd55, /plugin:cmd) with ";" so neither copyToken nor numberedRefs
+// treats the user's own tooling as foreign identifiers or merges adjacent tokens.
+func stripSlashCommands(s string) string {
+	if !strings.ContainsRune(s, '/') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if store.IsSpace(r) {
+			b.WriteString(s[i : i+size])
+			i += size
+			continue
+		}
+		start := i
+		for i < len(s) {
+			r2, sz := utf8.DecodeRuneInString(s[i:])
+			if store.IsSpace(r2) {
+				break
+			}
+			i += sz
+		}
+		seg := s[start:i]
+		if m := slashCommandSeg.FindStringSubmatchIndex(seg); m != nil {
+			b.WriteByte(';')
+			b.WriteString(seg[m[3]:])
+		} else {
+			b.WriteString(seg)
+		}
+	}
+	return b.String()
+}
+
+func isASCIIAlphaNum(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+// hasStrongIdentifierSyntax reports whether text[start:end] sits in explicit identifier
+// syntax (@mention/@file, ./relative or ../relative path, or `backticked` symbol),
+// which must stay grounded even when the bare word is in genericCopyWords.
+func hasStrongIdentifierSyntax(text string, start, end int) bool {
+	if start > 0 && text[start-1] == '@' && (start == 1 || !isASCIIAlphaNum(text[start-2])) {
+		return true
+	}
+	if start >= 2 && text[start-1] == '/' && text[start-2] == '.' {
+		return true
+	}
+	if start > 0 && end < len(text) && text[start-1] == '`' && text[end] == '`' {
+		return true
+	}
+	return false
+}
+
+// canStripPossessiveSuffix reports whether text[end:] starts at a word boundary rather than
+// continuing an identifier (e.g. mygo's-branch or foo's.go).
+func canStripPossessiveSuffix(text string, end int) bool {
+	if end >= len(text) {
+		return true
+	}
+	switch b := text[end]; {
+	case isASCIIAlphaNum(b), b == '-', b == '_', b == '/', b == '#':
+		return false
+	case b == '.':
+		return end+1 >= len(text) || !isASCIIAlphaNum(text[end+1])
+	default:
+		return true
+	}
+}
+
+// numberedRefs extracts explicit milestones ("phase g", "approach a") and numeric references
+// ("3.1.2", "8080", "#14") from already-lowercased text. Grounding also records bare digit runs
+// so "#75", "PR 75", and "/pull/75" recognize each other.
+func numberedRefs(s string, includeDigitRuns bool) map[string]bool {
+	refs := map[string]bool{}
+	for _, m := range copyMilestone.FindAllString(s, -1) {
+		refs[strings.Join(strings.Fields(m), " ")] = true
+	}
+	for _, m := range copyTypedRef.FindAllStringSubmatch(s, -1) {
+		refs[m[1]] = true
+	}
+	for _, m := range copyNumber.FindAllString(s, -1) {
+		refs[strings.TrimPrefix(m, "#")] = true
+	}
+	if includeDigitRuns {
+		for _, m := range digitRun.FindAllString(s, -1) {
+			refs[m] = true
+		}
+	}
+	return refs
 }
 
 // isStyleSampleCopy reports whether a prediction repeats one of the style samples shown to the model
 // (the user's past messages from other sessions) while naming something the current conversation
-// never mentions, as when a MyGo branch request is suggested at the end of an unrelated game session.
-// Generic go-aheads such as "继续" or "push 并开 PR" stay allowed: they carry no foreign identifier.
+// never mentions, as when a MyGo branch request or an ungrounded milestone/PR number is suggested
+// at the end of an unrelated session. Generic go-aheads such as "继续", "push 并开 PR", or
+// "commit and create pr" stay allowed: they carry no foreign identifier.
 func isStyleSampleCopy(t string, samples []string, grounding string) bool {
 	norm := normalizeCopy(t)
 	if norm == "" || !slices.ContainsFunc(samples, func(s string) bool { return normalizeCopy(s) == norm }) {
 		return false
 	}
-	ground := strings.ToLower(grounding)
-	for _, loc := range copyToken.FindAllStringIndex(t, -1) {
-		// Slash commands such as /swarm are the user's own tooling, used across every session.
-		if loc[0] > 0 && t[loc[0]-1] == '/' && (loc[0] == 1 || t[loc[0]-2] == ' ') && !strings.Contains(t[loc[0]:loc[1]], "/") {
+	text := stripSlashCommands(normalizeCopyApostrophes(t))
+	ground := strings.ToLower(normalizeCopyApostrophes(grounding))
+	for _, loc := range copyToken.FindAllStringIndex(text, -1) {
+		strong := hasStrongIdentifierSyntax(text, loc[0], loc[1])
+		w := strings.ToLower(strings.TrimRight(text[loc[0]:loc[1]], "./#-_"))
+		if w == "" || (!strong && (len(w) < 3 || genericCopyWords[w])) {
 			continue
 		}
-		w := strings.ToLower(strings.TrimRight(t[loc[0]:loc[1]], "./#-_"))
-		if utf8.RuneCountInString(w) < 3 || genericCopyWords[w] {
-			continue
+		if base, ok := strings.CutSuffix(w, "'s"); ok && canStripPossessiveSuffix(text, loc[1]) {
+			base = strings.TrimRight(base, "./#-_")
+			if base == "" || (!strong && (len(base) < 3 || genericCopyWords[base])) {
+				continue
+			}
+			w = base
 		}
 		if !strings.Contains(ground, w) {
 			return true
+		}
+	}
+	if predRefs := numberedRefs(strings.ToLower(text), false); len(predRefs) > 0 {
+		groundRefs := numberedRefs(ground, true)
+		for ref := range predRefs {
+			if !groundRefs[ref] {
+				return true
+			}
 		}
 	}
 	return false

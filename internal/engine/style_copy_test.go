@@ -19,7 +19,137 @@ const (
 )
 
 func TestIsStyleSampleCopy(t *testing.T) {
-	samples := []string{"继续", foreignSample, "再扫描一下除了这些问题还有什么你认为需要更改的问题 /swarm", "修吧，修好也写回 Git", "部署到 /srv/sts2 吧", "push 并开 PR", "iphone 能补上吗", "提交，推到 fork 开 PR，CI 过了就合", "配一下 m4 的 recall opendal 远端"}
+	samples := []string{
+		"继续",
+		foreignSample,
+		"再扫描一下除了这些问题还有什么你认为需要更改的问题 /swarm",
+		"修吧，修好也写回 Git",
+		"部署到 /srv/sts2 吧",
+		"push 并开 PR",
+		"iphone 能补上吗",
+		"提交，推到 fork 开 PR，CI 过了就合",
+		"配一下 m4 的 recall opendal 远端",
+		// Generic English workflow phrases & contractions (must stay allowed)
+		"commit this",
+		"Commit these.",
+		"commit and create pr",
+		"commit & push to main directly",
+		"commit and push, watch CI",
+		"commit and push those changes",
+		"Yep",
+		"Let's do it!",
+		"Let’s try again",
+		"commit then",
+		"don't push yet",
+		"we should've checked that",
+		"we must've checked that",
+		"wait for checks",
+		"fix the failing tests",
+		"make sure tests are passing",
+		"fix merge conflicts",
+		"run the tests locally",
+		"commit the remaining changes",
+		"ensure all tests pass",
+		"fix the test failures",
+		"commit the requested changes",
+		"PRをready for reviewにして",
+		"yes, plan and implement it.",
+		"Yes do the vercel link + env setup including 1-3.",
+		"Review your changes to find potential issues",
+		"OK, NOW AUDIT THE CHANGES YOU MADE, FIND ERRORS IF ANY",
+		"proceed",
+		"ship it",
+		"lgtm",
+		"undo that",
+		"fix the commit's diff",
+		"commit's.",
+		"check PR's diff",
+		"a's",
+		"/swarm",
+		"/swarm.",
+		"/swarm，再扫描一下",
+		"跑一下 /swarm吧",
+		"/swarm，看下 mygo",
+		"try the approach i want",
+		" /swarm",
+		"继续\t/swarm",
+		"继续\u3000/swarm",
+		"继续 /cmd55",
+		"/plugin:cmd",
+		"继续 /caveman:compress",
+		"继续 /_plugin:2compress",
+		// Foreign-identifier samples, numbered/milestone leaks, strong-syntax & contraction traps
+		"check mygo's PR",
+		"check 'mygo'",
+		"check ‘mygo’",
+		"foo.'s",
+		"check foo/bar's diff",
+		"check mygo's-branch",
+		"check foo's.go",
+		"check O'Reilly",
+		"check users' diff",
+		"check don's branch",
+		"deploy haven",
+		"检查 ./cleanup",
+		"run ./test",
+		"delete ./go",
+		"发给 @Will",
+		"send to @Li",
+		"check @Li's PR",
+		"用 `just` 跑测试",
+		"使用 `uv` 安装",
+		"切到 cleanup 分支",
+		"deploy to testing",
+		"重启 VS Code",
+		"revert PR #741",
+		"revert PR 7",
+		"close issue 7",
+		"merge PR 75",
+		"merge #14 and #15",
+		"do we have any update for 3.1.2",
+		"use 8080 instead",
+		"use approach a",
+		"推送到clawteam.io",
+		"commit and update @CHANGELOG.md",
+		"commit and update /CHANGELOG.md",
+		"edit /README.md",
+		"更新内容同步到readme",
+		"deploy to vercel",
+		"restart docker and retry",
+		"deploy to prod",
+		"push to staging",
+		"Let's move on to Phase G",
+		"Let's move on to Step 3",
+		"Let's move on to Part B",
+		"重启 stash",
+		"Switch 上能玩吗",
+		"发到 LINE 群里",
+		"修一下 detail 页面",
+		"修一下 list 翻页",
+		"check the dashboard",
+		"restart the server",
+		"fix auth and push",
+		"Let's do the deferred minors while I read the code",
+		"use the brainstorm document about startup draft",
+		"still takes 200 ms which is weird.",
+		"check all security vulnerabilities",
+		"update the docs and commit",
+		"check the config",
+		"部署到/srv/sts2",
+		"./foo",
+		"../bar",
+		"../repo",
+		"//foo",
+		"/a/b",
+		"http://foo",
+		"/:cmd",
+		"/a/b:cmd",
+		"部署到/plugin:cmd",
+		"继续 /swarm...",
+		"继续 /2026",
+	}
+	// Ungrounded Chinese turn containing none of the English words under test.
+	ungroundedTurn := "<turn>\nUSER: 把界面改一下\nAGENT: 改好了。\n</turn>"
 	cases := []struct {
 		name, text, grounding string
 		want                  bool
@@ -35,14 +165,168 @@ func TestIsStyleSampleCopy(t *testing.T) {
 		{"not a copy of any sample", "用 mygo 的新版本重新编译一下", gameTurn, false},
 		{"no samples", foreignSample, gameTurn, false},
 		{"slash commands are the user's own tooling", "再扫描一下除了这些问题还有什么你认为需要更改的问题 /swarm", gameTurn, false},
+		{"slash command at start of string", "/swarm", ungroundedTurn, false},
+		{"slash command with single trailing period", "/swarm.", ungroundedTurn, false},
+		{"slash command followed immediately by Chinese punctuation", "/swarm，再扫描一下", ungroundedTurn, false},
+		{"slash command followed immediately by Chinese particle", "跑一下 /swarm吧", ungroundedTurn, false},
+		{"slash command followed by Chinese and foreign identifier stays blocked", "/swarm，看下 mygo", ungroundedTurn, true},
+		{"pronoun i after approach is not treated as milestone", "try the approach i want", ungroundedTurn, false},
+		{"slash command after leading space", " /swarm", ungroundedTurn, false},
+		{"slash command preceded by tab", "继续\t/swarm", ungroundedTurn, false},
+		{"slash command preceded by fullwidth space", "继续\u3000/swarm", ungroundedTurn, false},
+		{"slash command with digits is not treated as numbered ref", "继续 /cmd55", ungroundedTurn, false},
+		{"namespaced slash command at start", "/plugin:cmd", ungroundedTurn, false},
+		{"namespaced slash command after space", "继续 /caveman:compress", ungroundedTurn, false},
+		{"namespaced slash command with underscore and digit", "继续 /_plugin:2compress", ungroundedTurn, false},
 		{"git is generic", "修吧，修好也写回 Git", gameTurn, false},
 		{"a path segment is still an identifier", "部署到 /srv/sts2 吧", gameTurn, true},
+		{"path without leading space stays blocked", "部署到/srv/sts2", ungroundedTurn, true},
+		{"root filename after slash is not a slash command", "commit and update /CHANGELOG.md", ungroundedTurn, true},
+		{"root readme path after slash is blocked", "edit /README.md", ungroundedTurn, true},
+		{"relative dot-slash path stays blocked", "./foo", ungroundedTurn, true},
+		{"relative parent path stays blocked", "../bar", ungroundedTurn, true},
+		{"relative parent repo path stays blocked", "../repo", ungroundedTurn, true},
+		{"double-slash path stays blocked", "//foo", ungroundedTurn, true},
+		{"multi-segment root path stays blocked", "/a/b", ungroundedTurn, true},
+		{"url stays blocked", "http://foo", ungroundedTurn, true},
+		{"empty slash namespace stays blocked", "/:cmd", ungroundedTurn, true},
+		{"multi-segment path with colon stays blocked", "/a/b:cmd", ungroundedTurn, true},
+		{"namespaced slash without leading space stays blocked", "部署到/plugin:cmd", ungroundedTurn, true},
+		{"slash command with ellipsis stays blocked", "继续 /swarm...", ungroundedTurn, true},
+		{"pure numeric slash path stays blocked", "继续 /2026", ungroundedTurn, true},
+
+		// Generic English workflow phrases & contractions must not false-positive
+		{"commit this", "commit this", ungroundedTurn, false},
+		{"commit these with trailing period", "Commit these.", ungroundedTurn, false},
+		{"commit and create pr", "commit and create pr", ungroundedTurn, false},
+		{"commit and push to main directly", "commit & push to main directly", ungroundedTurn, false},
+		{"commit and push watch CI", "commit and push, watch CI", ungroundedTurn, false},
+		{"commit and push those changes", "commit and push those changes", ungroundedTurn, false},
+		{"single-word yep", "Yep", ungroundedTurn, false},
+		{"single-word proceed", "proceed", ungroundedTurn, false},
+		{"ship it", "ship it", ungroundedTurn, false},
+		{"lgtm", "lgtm", ungroundedTurn, false},
+		{"undo that", "undo that", ungroundedTurn, false},
+		{"contraction let's do it", "Let's do it!", ungroundedTurn, false},
+		{"curly apostrophe contraction matches straight sample", "Let’s do it!", ungroundedTurn, false},
+		{"straight apostrophe contraction matches curly sample", "Let's try again", ungroundedTurn, false},
+		{"commit then", "commit then", ungroundedTurn, false},
+		{"negative contraction don't push yet", "don't push yet", ungroundedTurn, false},
+		{"curly right apostrophe negative contraction", "don’t push yet", ungroundedTurn, false},
+		{"curly left apostrophe negative contraction", "don‘t push yet", ungroundedTurn, false},
+		{"contraction should've", "we should've checked that", ungroundedTurn, false},
+		{"contraction must've", "we must've checked that", ungroundedTurn, false},
+		{"wait for checks", "wait for checks", ungroundedTurn, false},
+		{"fix the failing tests", "fix the failing tests", ungroundedTurn, false},
+		{"make sure tests are passing", "make sure tests are passing", ungroundedTurn, false},
+		{"fix merge conflicts", "fix merge conflicts", ungroundedTurn, false},
+		{"run the tests locally", "run the tests locally", ungroundedTurn, false},
+		{"commit the remaining changes", "commit the remaining changes", ungroundedTurn, false},
+		{"ensure all tests pass", "ensure all tests pass", ungroundedTurn, false},
+		{"fix the test failures", "fix the test failures", ungroundedTurn, false},
+		{"commit the requested changes", "commit the requested changes", ungroundedTurn, false},
+		{"japanese with ready for review", "PRをready for reviewにして", ungroundedTurn, false},
+		{"plan and implement", "yes, plan and implement it.", ungroundedTurn, false},
+		{"grounded domain words with preposition including", "Yes do the vercel link + env setup including 1-3.", "AGENT: Ready for the vercel link and env setup steps 1-3.", false},
+		{"generic code review prompt", "Review your changes to find potential issues", ungroundedTurn, false},
+		{"generic audit changes prompt", "OK, NOW AUDIT THE CHANGES YOU MADE, FIND ERRORS IF ANY", ungroundedTurn, false},
+		{"possessive on generic workflow word", "fix the commit's diff", ungroundedTurn, false},
+		{"possessive with trailing period", "commit's.", ungroundedTurn, false},
+		{"possessive on two-letter acronym", "check PR's diff", ungroundedTurn, false},
+		{"possessive on single-letter stem", "a's", ungroundedTurn, false},
+		{"possessive on grounded foreign identifier", "check mygo's PR", "USER: 看下 mygo 的状态", false},
+		{"curly right possessive on grounded foreign identifier", "check mygo’s PR", "USER: 看下 mygo 的状态", false},
+		{"curly left possessive on grounded foreign identifier", "check mygo‘s PR", "USER: 看下 mygo 的状态", false},
+		{"possessive on grounded slash identifier", "check foo/bar's diff", "USER: 看下 foo/bar 分支", false},
+		{"apostrophe surname grounded via curly apostrophe", "check O'Reilly", "USER: 看下 O’Reilly 文档", false},
+		{"single-quoted grounded foreign identifier", "check 'mygo'", "USER: 看下 mygo 的状态", false},
+
+		// Grounded numbered refs, milestones, and strong-syntax identifiers must be allowed
+		{"milestone phase G grounded", "Let's move on to Phase G", "AGENT: Ready to start Phase G.", false},
+		{"version 3.1.2 grounded", "do we have any update for 3.1.2", "AGENT: Release 3.1.2 is queued.", false},
+		{"port 8080 grounded", "use 8080 instead", "AGENT: Listening on :8080.", false},
+		{"issue numbers grounded via pull URLs", "merge #14 and #15", "AGENT: Opened /pull/14 and PR 15.", false},
+		{"PR number grounded via hash", "merge PR 75", "AGENT: Checks passed on #75.", false},
+		{"single-digit PR grounded via hash", "revert PR 7", "AGENT: Merged #7 just now.", false},
+		{"single-digit issue grounded", "close issue 7", "AGENT: Fixed issue 7.", false},
+		{"relative path ./test grounded", "run ./test", "AGENT: Created ./test script.", false},
+		{"short relative path ./go grounded", "delete ./go", "AGENT: Removed ./go helper.", false},
+		{"mention @Will grounded", "发给 @Will", "AGENT: Assigned to @Will.", false},
+		{"short mention @Li grounded", "send to @Li", "AGENT: Pinged @Li on Slack.", false},
+		{"short mention possessive @Li's grounded", "check @Li's PR", "AGENT: Reviewing Li's changes.", false},
+		{"backticked tool grounded", "用 `just` 跑测试", "AGENT: Added a justfile for `just`.", false},
+		{"short backticked tool uv grounded", "使用 `uv` 安装", "AGENT: Switched packaging to `uv`.", false},
+
+		// Genuine cross-session leaks, strong-syntax traps, numbered/milestone leaks & contraction-stem traps
+		{"possessive on ungrounded foreign identifier", "check mygo's PR", ungroundedTurn, true},
+		{"curly right possessive on ungrounded foreign identifier", "check mygo’s PR", ungroundedTurn, true},
+		{"curly left possessive on ungrounded foreign identifier", "check mygo‘s PR", ungroundedTurn, true},
+		{"possessive on ungrounded slash identifier", "check foo/bar's diff", ungroundedTurn, true},
+		{"hyphenated possessive not truncated to grounded stem", "check mygo's-branch", "USER: check mygo", true},
+		{"filename possessive not truncated to grounded stem", "check foo's.go", "USER: check foo", true},
+		{"dotted possessive foreign identifier", "foo.'s", ungroundedTurn, true},
+		{"ungrounded apostrophe surname", "check O'Reilly", ungroundedTurn, true},
+		{"plural possessive ungrounded noun", "check users' diff", ungroundedTurn, true},
+		{"single-quoted ungrounded foreign identifier", "check 'mygo'", ungroundedTurn, true},
+		{"curly-quoted ungrounded foreign identifier", "check ‘mygo’", ungroundedTurn, true},
+		{"contraction fix does not whitelist stem don", "check don's branch", ungroundedTurn, true},
+		{"contraction fix does not whitelist stem haven", "deploy haven", ungroundedTurn, true},
+		{"relative path ./cleanup stays blocked", "检查 ./cleanup", ungroundedTurn, true},
+		{"relative path ./test bypasses generic word when ungrounded", "run ./test", ungroundedTurn, true},
+		{"short relative path ./go bypasses length skip when ungrounded", "delete ./go", ungroundedTurn, true},
+		{"mention @Will bypasses generic word when ungrounded", "发给 @Will", ungroundedTurn, true},
+		{"short mention @Li bypasses length skip when ungrounded", "send to @Li", ungroundedTurn, true},
+		{"short mention possessive @Li's bypasses length skip when ungrounded", "check @Li's PR", ungroundedTurn, true},
+		{"backticked tool just bypasses generic word when ungrounded", "用 `just` 跑测试", ungroundedTurn, true},
+		{"short backticked tool uv bypasses length skip when ungrounded", "使用 `uv` 安装", ungroundedTurn, true},
+		{"branch cleanup stays blocked", "切到 cleanup 分支", ungroundedTurn, true},
+		{"env testing stays blocked", "deploy to testing", ungroundedTurn, true},
+		{"app VS Code stays blocked", "重启 VS Code", ungroundedTurn, true},
+		{"ungrounded PR #741 stays blocked", "revert PR #741", ungroundedTurn, true},
+		{"ungrounded single-digit PR 7 stays blocked", "revert PR 7", ungroundedTurn, true},
+		{"ungrounded single-digit issue 7 stays blocked", "close issue 7", ungroundedTurn, true},
+		{"ungrounded PR 75 stays blocked", "merge PR 75", ungroundedTurn, true},
+		{"ungrounded issue refs #14 #15 stay blocked", "merge #14 and #15", "AGENT: Opened PR #14 only.", true},
+		{"ungrounded version 3.1.2 stays blocked", "do we have any update for 3.1.2", ungroundedTurn, true},
+		{"ungrounded port 8080 stays blocked", "use 8080 instead", ungroundedTurn, true},
+		{"ungrounded approach a stays blocked", "use approach a", ungroundedTurn, true},
+		{"milestone phase G blocked when context only has phases and Phase 1", "Let's move on to Phase G", "AGENT: All 8 code phases are complete. Phase 1 is next.", true},
+		{"foreign domain clawteam.io", "推送到clawteam.io", ungroundedTurn, true},
+		{"ungrounded changelog file", "commit and update @CHANGELOG.md", ungroundedTurn, true},
+		{"ungrounded readme", "更新内容同步到readme", ungroundedTurn, true},
+		{"ungrounded platform vercel", "deploy to vercel", ungroundedTurn, true},
+		{"ungrounded tool docker", "restart docker and retry", ungroundedTurn, true},
+		{"ungrounded env prod", "deploy to prod", ungroundedTurn, true},
+		{"ungrounded env staging", "push to staging", ungroundedTurn, true},
+		{"ungrounded milestone phase", "Let's move on to Phase G", ungroundedTurn, true},
+		{"ungrounded milestone step", "Let's move on to Step 3", ungroundedTurn, true},
+		{"ungrounded milestone part", "Let's move on to Part B", ungroundedTurn, true},
+		{"ungrounded app stash", "重启 stash", ungroundedTurn, true},
+		{"ungrounded device switch", "Switch 上能玩吗", ungroundedTurn, true},
+		{"ungrounded app line", "发到 LINE 群里", ungroundedTurn, true},
+		{"ungrounded ui noun detail", "修一下 detail 页面", ungroundedTurn, true},
+		{"ungrounded ui noun list", "修一下 list 翻页", ungroundedTurn, true},
+		{"ungrounded component dashboard", "check the dashboard", ungroundedTurn, true},
+		{"ungrounded component server", "restart the server", ungroundedTurn, true},
+		{"ungrounded component auth", "fix auth and push", ungroundedTurn, true},
+		{"ungrounded review jargon deferred minors", "Let's do the deferred minors while I read the code", ungroundedTurn, true},
+		{"ungrounded brainstorm startup draft", "use the brainstorm document about startup draft", ungroundedTurn, true},
+		{"ungrounded bug report symptom", "still takes 200 ms which is weird.", ungroundedTurn, true},
+		{"ungrounded security vulnerabilities", "check all security vulnerabilities", ungroundedTurn, true},
+		{"ungrounded docs artifact", "update the docs and commit", ungroundedTurn, true},
+		{"ungrounded config artifact", "check the config", ungroundedTurn, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			s := samples
 			if tc.name == "no samples" {
 				s = nil
+			}
+			if tc.name != "no samples" && tc.name != "not a copy of any sample" {
+				wantNorm := normalizeCopy(tc.text)
+				if !slices.ContainsFunc(s, func(sample string) bool { return normalizeCopy(sample) == wantNorm }) {
+					t.Fatalf("test setup error: %q does not match any sample via normalizeCopy", tc.text)
+				}
 			}
 			if got := isStyleSampleCopy(tc.text, s, tc.grounding); got != tc.want {
 				t.Fatalf("isStyleSampleCopy(%q) = %v, want %v", tc.text, got, tc.want)
@@ -85,14 +369,28 @@ func TestBuildContextPartsKeepsRenderedStyleSamples(t *testing.T) {
 }
 
 func TestPredictFiltersStyleSampleCopy(t *testing.T) {
+	extraSamples := []string{
+		"继续",
+		foreignSample,
+		"commit and create pr",
+		"commit and push those changes",
+		"Yep",
+		"Let's do it!",
+		"commit and update @CHANGELOG.md",
+	}
 	parts := contextParts{
-		CacheBlocks:  []string{"<style_samples note=\"x\">\n继续\n" + foreignSample + "\n</style_samples>", gameTurn},
+		CacheBlocks:  []string{"<style_samples note=\"x\">\n" + strings.Join(extraSamples, "\n") + "\n</style_samples>", gameTurn},
 		Dynamic:      "Reply with <next>…</next> only.",
-		StyleSamples: []string{"继续", foreignSample},
+		StyleSamples: extraSamples,
 	}
 	for _, tc := range []struct{ reply, wantFilter string }{
 		{foreignSample, "style_copy"},
+		{"commit and update @CHANGELOG.md", "style_copy"},
 		{"继续", ""},
+		{"commit and create pr", ""},
+		{"commit and push those changes", ""},
+		{"Yep", ""},
+		{"Let's do it!", ""},
 		{"群里的人能下载了吗", ""},
 	} {
 		t.Run(tc.reply, func(t *testing.T) {
@@ -111,4 +409,96 @@ func TestPredictFiltersStyleSampleCopy(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGenericCopyWordsInvariants(t *testing.T) {
+	seen := make(map[string]bool)
+	for _, g := range genericCopyWordGroups {
+		for _, w := range strings.Fields(g) {
+			if seen[w] {
+				t.Errorf("duplicate word %q in genericCopyWordGroups", w)
+			}
+			seen[w] = true
+		}
+	}
+	for _, w := range allowedSingle {
+		if len(w) >= 3 && !genericCopyWords[w] {
+			t.Errorf("allowedSingle word %q missing from genericCopyWords", w)
+		}
+	}
+	for w := range genericCopyWords {
+		if len(w) < 3 {
+			t.Errorf("genericCopyWords entry %q shorter than 3 chars", w)
+		}
+		if w != strings.ToLower(w) {
+			t.Errorf("genericCopyWords entry %q is not lowercase", w)
+		}
+		if loc := copyToken.FindStringIndex(w); loc == nil || loc[0] != 0 || loc[1] != len(w) {
+			t.Errorf("genericCopyWords entry %q does not match copyToken in full", w)
+		}
+	}
+	for _, forbidden := range []string{"don", "haven", "won", "isn", "aren", "wasn", "weren", "didn", "doesn", "stash", "switch", "line", "readme", "changelog", "docker", "vercel", "prod", "staging", "testing", "cleanup", "code", "phase", "step", "part", "dashboard", "server", "auth", "repo"} {
+		if genericCopyWords[forbidden] {
+			t.Errorf("genericCopyWords must not contain %q", forbidden)
+		}
+	}
+}
+
+func asciiToggleCase(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		switch {
+		case c >= 'a' && c <= 'z':
+			b[i] = c - ('a' - 'A')
+		case c >= 'A' && c <= 'Z':
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
+}
+
+func FuzzStyleSampleCopy(f *testing.F) {
+	f.Add("commit and create pr", "USER: done")
+	f.Add("Let's move on to Phase G", "All 8 code phases are complete. Phase 1 is next.")
+	f.Add("继续 /cmd55", "USER: 改好了")
+	f.Add("phase /cmd55 1", "USER: 改好了")
+	f.Add("check mygo's-branch", "USER: check mygo")
+	f.Add("merge #14 and #15", "PR 14")
+	f.Add("检查 ./cleanup", "USER: 改好了")
+	f.Add("发给 @Will", "USER: 改好了")
+	f.Add("send to @Li", "USER: 改好了")
+	f.Add("check @Li's PR", "USER: 改好了")
+	f.Add("delete ./go", "USER: 改好了")
+	f.Add("使用 `uv` 安装", "USER: 改好了")
+	f.Add("revert PR 7", "USER: 改好了")
+	f.Add("close issue 7", "USER: 改好了")
+	f.Add("/swarm，再扫描一下", "USER: 改好了")
+	f.Add("try the approach i want", "USER: 改好了")
+	f.Add("用 `just` 跑测试", "USER: 改好了")
+	f.Add("don't push yet", "USER: 改好了")
+	f.Fuzz(func(t *testing.T, text, grounding string) {
+		// Property 1: text absent from samples is never flagged as style_copy.
+		if isStyleSampleCopy(text, nil, grounding) {
+			t.Fatalf("isStyleSampleCopy(%q, nil, %q) = true, want false", text, grounding)
+		}
+		if normalizeCopy(text) != "unmatched_sentinel_sample" && isStyleSampleCopy(text, []string{"unmatched_sentinel_sample"}, grounding) {
+			t.Fatalf("isStyleSampleCopy(%q) flagged when absent from samples", text)
+		}
+		// Property 2: including the prediction verbatim in grounding never flags style_copy.
+		samples := []string{text}
+		if isStyleSampleCopy(text, samples, grounding+"\n"+text) {
+			t.Fatalf("isStyleSampleCopy(%q) = true even when verbatim text is in grounding", text)
+		}
+		// Property 3: ASCII case toggling, repeated ASCII spaces, and straight/right-curly apostrophes preserve the verdict.
+		base := isStyleSampleCopy(text, samples, grounding)
+		if got := isStyleSampleCopy(asciiToggleCase(text), samples, grounding); got != base {
+			t.Fatalf("ASCII case toggle changed verdict for %q: got %v, want %v", text, got, base)
+		}
+		if got := isStyleSampleCopy(strings.ReplaceAll(text, " ", "  "), samples, grounding); got != base {
+			t.Fatalf("space doubling changed verdict for %q: got %v, want %v", text, got, base)
+		}
+		if got := isStyleSampleCopy(strings.ReplaceAll(text, "'", "’"), samples, grounding); got != base {
+			t.Fatalf("curly apostrophe changed verdict for %q: got %v, want %v", text, got, base)
+		}
+	})
 }
