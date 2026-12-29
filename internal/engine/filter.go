@@ -330,21 +330,23 @@ var (
 	copyMilestoneRange    = regexp.MustCompile(`\b(phase|step|part|stage|slice|approach)(?:es|s)?(?:[ ]+|[-:])+([0-9]+|[a-z])[ ]*(?:-|–|—|to)[ ]*([0-9]+|[a-z])\b`)
 	copyListItem          = regexp.MustCompile(`^[ ]*(?:[-*+][ ]+)?(?:\*\*)?\(?([0-9]+|[a-z])(?:\*\*)?[.)、:：][ ]*\S`)
 	// Typed issue/PR/MR references are scanned explicitly (before comma-number stripping, never crossing newlines).
-	copyHashRef          = regexp.MustCompile(`#([0-9]+)\b`)
-	copyRefKeyword       = regexp.MustCompile(`\b(prs?|issues?|bugs?|tickets?|mrs?|pull[ ]requests?|merge[ ]requests?)`)
-	copyRefSep           = regexp.MustCompile(`^(?:[ ]*(?:,|，|、|\band\b|&|和)[ ]*|[ ]+)`)
-	copyRefNum           = regexp.MustCompile(`^(#?)([0-9]+)\b`)
-	copyURLRef           = regexp.MustCompile(`/(?:pull|pulls|issues|merge_requests)/([0-9]+)\b`)
-	copyVersion          = regexp.MustCompile(`[0-9]+(?:\.[0-9]+)+`)
-	copyBareNum          = regexp.MustCompile(`[0-9]{2,}`)
-	copyDigitRun         = regexp.MustCompile(`[0-9]+`)
-	copyCommaNum         = regexp.MustCompile(`([0-9]),([0-9]{3})\b`)
-	copyRatioGuard       = regexp.MustCompile(`^(?:/[0-9]+|of[ ]+[0-9]+)`)
-	copyStatusVerb       = regexp.MustCompile(`^(?:passed|failed|skipped|succeeded|errored|remaining)\b`)
-	copyPureDuration     = regexp.MustCompile(`^(?:%|percent\b|ms\b|secs?\b|mins?\b|hours?\b|days?\b|秒|分钟|分(?:$|[\s.,!?;:，。！？；：、)]|后|前|再|左右|内|之内|半)|小时|天|次(?:[^要数日序]|$)|遍|局(?:[^部面势]|$)|轮(?:[^询胎]|$))`)
-	copyQtySuffix        = regexp.MustCompile(`^(?:%|percent\b|times\b|ms\b|secs?\b|mins?\b|hours?\b|days?\b|s\b|次(?:[^要数日序]|$)|遍|局(?:[^部面势]|$)|轮(?:[^询胎]|$)|秒|分钟|分(?:[^支配合析享开类离辨割段成]|$)|小时|天|个|条|项|并发|步|倍|题|行)`)
-	copySubseqCountGuard = regexp.MustCompile(`^(?:(?:failed|passing|new|more|other|total)[ ]+)?(?:%|percent\b|times\b|tests?\b|files?\b|checks?\b|errors?\b|warnings?\b|commits?\b|lines?\b|reviewers?\b|ms\b|secs?\b|mins?\b|hours?\b|days?\b|s\b|个|条|项|次(?:[^要数日序]|$)|遍|局(?:[^部面势]|$)|轮(?:[^询胎]|$)|秒|分钟|分(?:$|[\s.,!?;:，。！？；：、)]|后|前|再|左右|内|之内|半)|小时|天|行|步|倍|题|并发)`)
-	copyConjCountGuard   = regexp.MustCompile(`^(?:(?:/[0-9]+|of[ ]+[0-9]+)|(?:%|percent\b|times\b|ms\b|secs?\b|mins?\b|hours?\b|days?\b|s\b|个|条|项|次(?:[^要数日序]|$)|遍|局(?:[^部面势]|$)|轮(?:[^询胎]|$)|秒|分钟|分(?:$|[\s.,!?;:，。！？；：、)]|后|前|再|左右|内|之内|半)|小时|天|行|步|倍|题|并发)|(?:failed|passing|new|more|other|total)[ ]+(?:tests?|files?|checks?|errors?|warnings?|commits?|lines?|reviewers?)\b|(?:tests?|files?|checks?|errors?|warnings?|commits?|lines?|reviewers?)[ ]+(?:failed|passed|passing|failing|changed|added|removed|deleted|updated|skipped|remaining|left|approved|are|were|have)\b)`)
+	copyHashRef         = regexp.MustCompile(`#([0-9]+)\b`)
+	copyRefKeyword      = regexp.MustCompile(`\b(prs?|issues?|bugs?|tickets?|mrs?|pull[ ]requests?|merge[ ]requests?)`)
+	copyRefSep          = regexp.MustCompile(`^(?:[ ]*(?:,|，|、|\band\b|&|和)[ ]*|[ ]+)`)
+	copyRefNum          = regexp.MustCompile(`^(#?)([0-9]+)\b`)
+	copyURLRef          = regexp.MustCompile(`/(?:pull|pulls|issues|merge_requests)/([0-9]+)\b`)
+	copyVersion         = regexp.MustCompile(`[0-9]+(?:\.[0-9]+)+`)
+	copyBareNum         = regexp.MustCompile(`[0-9]{2,}`)
+	copyDigitRun        = regexp.MustCompile(`[0-9]+`)
+	copyCommaNum        = regexp.MustCompile(`([0-9]),([0-9]{3})\b`)
+	copyRatioGuard      = regexp.MustCompile(`^(?:/[0-9]+|of[ ]+[0-9]+)`)
+	copyStatusVerb      = regexp.MustCompile(`^(?:passed|failed|skipped|succeeded|errored|remaining|resolved|approved)\b`)
+	copyPureDuration    = regexp.MustCompile(`^(?:%|percent\b|ms\b|secs?\b|mins?\b|hours?\b|days?\b|秒(?:$|[\s.,!?;:，。！？；：、)]|后|前|再|左右|内|之内|半)|分钟|分(?:$|[\s.,!?;:，。！？；：、)]|后|前|再|左右|内|之内|半)|小时|天(?:$|[\s.,!?;:，。！？；：、)]|后|前|再|左右|内|之内|半)|(?:次|遍|局|轮)(?:$|[\s.,!?;:，。！？；：、)]|再|就|都|了|后|吧|看|试|测|确|验))`)
+	copyQtySuffix       = regexp.MustCompile(`^(?:%|percent\b|times\b|ms\b|secs?\b|mins?\b|hours?\b|days?\b|s\b|次(?:[^要数日序]|$)|遍(?:[^历布及]|$)|局(?:[^部面势]|$)|轮(?:[^询胎换转流番]|$)|秒|分钟|分(?:[^支配合析享开类离辨割段成]|$)|小时|天(?:[^然生才气下使空]|$)|个|条|项|并发|步|倍|题|行)`)
+	copySubseqUnitGuard = regexp.MustCompile(`^(?:%|percent\b|times\b|ms\b|secs?\b|mins?\b|hours?\b|days?\b|s\b|个|条|项|(?:次|遍|局|轮)(?:$|[\s.,!?;:，。！？；：、)]|再|就|都|了|后|吧|看|试|测|确|验)|秒(?:$|[\s.,!?;:，。！？；：、)]|后|前|再|左右|内|之内|半)|分钟|分(?:$|[\s.,!?;:，。！？；：、)]|后|前|再|左右|内|之内|半)|小时|天(?:$|[\s.,!?;:，。！？；：、)]|后|前|再|左右|内|之内|半)|行|步|倍|题|并发)`)
+	copyCountNounPhrase = regexp.MustCompile(`^(?:([a-z0-9_-]+)[ ]+)?(tests?|files?|checks?|errors?|warnings?|commits?|lines?|reviewers?|comments?|jobs?|steps?|tasks?|items?|cases?|suites?|builds?|runs?|changes?|diffs?|packages?|approvals?|targets?|modules?)\b`)
+	copyCountClauseVerb = regexp.MustCompile(`^(?:failed|passed|passing|failing|changed|added|removed|deleted|updated|skipped|remaining|left|approved|resolved|are|were|have)\b`)
+	copyCountModStop    = wordSet("are were is was have has had need needs with from into onto over under about after before for to in on at by of and or not")
 )
 
 func wordSet(groups ...string) map[string]bool {
@@ -726,6 +728,35 @@ func isMilestoneProse(clean string, end int, kind, label string) bool {
 	return false
 }
 
+// hasSubseqCountPhrase reports whether rest begins with a unit/measure word or a count noun
+// (with an optional single non-stopword modifier such as "CI checks", "unit tests", "changed files",
+// "comments resolved").
+func hasSubseqCountPhrase(rest string) bool {
+	if copySubseqUnitGuard.MatchString(rest) {
+		return true
+	}
+	if m := copyCountNounPhrase.FindStringSubmatch(rest); m != nil {
+		return m[1] == "" || !copyCountModStop[m[1]]
+	}
+	return false
+}
+
+// hasConjCountPhrase is the stricter count check after a conjunction ("and"/"和"): it accepts
+// explicit units/ratios, modified count nouns ("other files", "unit tests"), or bare count nouns
+// followed by a clause verb ("tests failed"), without dropping bare nouns like "Phase 1 and 2 tests".
+func hasConjCountPhrase(rest string) bool {
+	if copyRatioGuard.MatchString(rest) || copySubseqUnitGuard.MatchString(rest) {
+		return true
+	}
+	if m := copyCountNounPhrase.FindStringSubmatchIndex(rest); m != nil {
+		if m[2] >= 0 && m[2] < m[3] {
+			return !copyCountModStop[rest[m[2]:m[3]]]
+		}
+		return copyCountClauseVerb.MatchString(strings.TrimLeft(rest[m[1]:], " "))
+	}
+	return false
+}
+
 func extractMilestones(clean string) map[milestoneRef]bool {
 	out := map[milestoneRef]bool{}
 	for _, m := range copyMilestoneSingle.FindAllStringSubmatchIndex(clean, -1) {
@@ -756,14 +787,14 @@ func extractMilestones(clean string) map[milestoneRef]bool {
 				prevSep := strings.TrimSpace(seps[len(seps)-2])
 				if prevSep != "/" && len(prev) > 0 && isASCIIDigit(prev[0]) && len(last) > 0 && isASCIIDigit(last[0]) {
 					isComma := prevSep == "," || prevSep == "、" || prevSep == "，"
-					if (isComma && copySubseqCountGuard.MatchString(tailTrim)) || (!isComma && copyConjCountGuard.MatchString(tailTrim)) {
+					if (isComma && hasSubseqCountPhrase(tailTrim)) || (!isComma && hasConjCountPhrase(tailTrim)) {
 						toks = toks[:len(toks)-2]
 					}
 				}
 			} else if len(last) > 0 && isASCIIDigit(last[0]) && lastSep != "/" {
 				isComma := lastSep == "," || lastSep == "、" || lastSep == "，"
-				if (isComma && (copyRatioGuard.MatchString(tailRaw) || copyRatioGuard.MatchString(tailTrim) || copySubseqCountGuard.MatchString(tailTrim))) ||
-					(!isComma && (copyRatioGuard.MatchString(tailRaw) || copyConjCountGuard.MatchString(tailTrim))) {
+				if (isComma && (copyRatioGuard.MatchString(tailRaw) || copyRatioGuard.MatchString(tailTrim) || hasSubseqCountPhrase(tailTrim))) ||
+					(!isComma && (copyRatioGuard.MatchString(tailRaw) || hasConjCountPhrase(tailTrim))) {
 					toks = toks[:len(toks)-1]
 				}
 			}
@@ -916,7 +947,7 @@ func extractKeywordRefs(clean string) (map[string]bool, [][2]int) {
 			tailRaw := clean[afterNext:]
 			rest := strings.TrimLeft(tailRaw, " ")
 			if !hasHash && (copyRatioGuard.MatchString(tailRaw) || copyRatioGuard.MatchString(rest) ||
-				copySubseqCountGuard.MatchString(rest) ||
+				hasSubseqCountPhrase(rest) ||
 				(firstHash && !plural && copyStatusVerb.MatchString(rest))) {
 				break
 			}
