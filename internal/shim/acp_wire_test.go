@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -57,7 +58,7 @@ func newACPWireFixture(t *testing.T, suggestion string) acpWireFixture {
 	t.Cleanup(server.Close)
 	t.Setenv("NEXT_PROMPT_BASE_URL", server.URL)
 	var output bytes.Buffer
-	proxy := newACPProxy(a, "devin", &output)
+	proxy := newACPProxyWithHost(a, "devin", &output, store.Record{"host": "lody"})
 	t.Cleanup(proxy.drain)
 	return acpWireFixture{a, proxy, &output, model}
 }
@@ -417,7 +418,7 @@ func (w *gatedWriter) contains(s string) bool {
 func newGatedACPProxy(t *testing.T, w *gatedWriter) *acpProxy {
 	t.Helper()
 	newACPWireFixture(t, "继续") // model stub and environment
-	s := newACPProxy(testutil.ScratchApp(t), "devin", w)
+	s := newACPProxyWithHost(testutil.ScratchApp(t), "devin", w, store.Record{"host": "lody"})
 	t.Cleanup(s.drain)
 	connectACP(t, s, true, false)
 	return s
@@ -559,7 +560,7 @@ func TestAudit11_OversizedTurnInvalidatesPriorPrediction(t *testing.T) {
 		a := testutil.ScratchApp(t)
 		model := testutil.NewPolicyModel(t, "上一轮建议", true)
 		var wire bytes.Buffer
-		s := newACPProxy(a, "devin", &wire)
+		s := newACPProxyWithHost(a, "devin", &wire, store.Record{"host": "lody"})
 		t.Cleanup(s.drain)
 
 		if connectACP(t, s, true, false) == nil {
@@ -1295,6 +1296,9 @@ func TestV019ACPOversizedLongIDAndInitializeNativeRespect(t *testing.T) {
 		bigInit := []byte(`{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{"_meta":{"lody":{"promptSuggestions":false}},"hugeBlob":"` +
 			strings.Repeat("F", acpMaxInspectBytes) + `"}}}` + "\n")
 		s.fromAgent(bigInit)
+		awaitACP(t, "oversized_initialize adapter event", func() bool {
+			return len(recordsOfKind(f.events(t), "adapter")) == 1
+		})
 		s.drain()
 
 		s.mu.Lock()
@@ -1307,5 +1311,203 @@ func TestV019ACPOversizedLongIDAndInitializeNativeRespect(t *testing.T) {
 		if len(adapters) != 1 || store.Str(adapters[0]["state"]) != "oversized_initialize" {
 			t.Fatalf("unexpected adapter event: %+v", adapters)
 		}
+	})
+}
+
+func TestACPPersistLazyHostInfo(t *testing.T) {
+	stubAncestry := func(t *testing.T, fn func() []string) {
+		t.Helper()
+		orig := store.ProcessAncestry
+		store.ProcessAncestry = fn
+		t.Cleanup(func() { store.ProcessAncestry = orig })
+	}
+
+	t.Run("adapter_event_does_not_call_host_info_and_drains_promptly", func(t *testing.T) {
+		var calls atomic.Int32
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		unlock := func() { releaseOnce.Do(func() { close(release) }) }
+		stubAncestry(t, func() []string {
+			calls.Add(1)
+			<-release
+			return nil
+		})
+
+		a := testutil.ScratchApp(t)
+		var wire bytes.Buffer
+		s := newACPProxy(a, "devin", &wire)
+		t.Cleanup(func() {
+			unlock()
+			s.drain()
+			select {
+			case <-s.done:
+			case <-time.After(2 * time.Second):
+				t.Error("persist worker did not exit")
+			}
+		})
+
+		s.fromHost(testACPLine(t, store.Record{
+			"jsonrpc": "2.0", "id": 1, "method": "initialize",
+			"params": store.Record{"clientCapabilities": store.Record{"_meta": store.Record{"lody": store.Record{"promptSuggestions": store.Record{"version": 1}}}}},
+		}))
+		bigInit := []byte(`{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{"_meta":{"lody":{"promptSuggestions":false}},"hugeBlob":"` +
+			strings.Repeat("F", acpMaxInspectBytes) + `"}}}` + "\n")
+		s.fromAgent(bigInit)
+		awaitACP(t, "oversized_initialize adapter event", func() bool {
+			events, err := a.Events(0)
+			return err == nil && len(recordsOfKind(events, "adapter")) == 1
+		})
+		s.drain()
+
+		select {
+		case <-s.done:
+		default:
+			t.Fatal("drain timed out before persist finished adapter event")
+		}
+		if got := calls.Load(); got != 0 {
+			t.Fatalf("adapter event invoked ProcessAncestry %d time(s), want 0", got)
+		}
+		events, err := a.Events(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		adapters := recordsOfKind(events, "adapter")
+		if len(adapters) != 1 || store.Str(adapters[0]["state"]) != "oversized_initialize" {
+			t.Fatalf("unexpected adapter event after slow ancestry stub: %+v", adapters)
+		}
+	})
+
+	t.Run("native_respect_turn_does_not_call_host_info", func(t *testing.T) {
+		var calls atomic.Int32
+		stubAncestry(t, func() []string {
+			calls.Add(1)
+			return nil
+		})
+
+		a := testutil.FreshApp(t)
+		var wire bytes.Buffer
+		s := newACPProxy(a, "devin", &wire)
+		t.Cleanup(func() {
+			s.drain()
+			select {
+			case <-s.done:
+			case <-time.After(2 * time.Second):
+				t.Error("persist worker did not exit")
+			}
+		})
+
+		if connectACP(t, s, true, true) != nil {
+			t.Fatal("native agent initialize should pass through")
+		}
+		sendACPPrompt(t, s, 2, "s-respect", "跑测试")
+		updateACP(t, s, "s-respect", "agent_message_chunk", "测试全过。", nil)
+		responseACP(t, s, 2, "end_turn")
+		s.drain()
+
+		if got := calls.Load(); got != 0 {
+			t.Fatalf("native respect turn invoked ProcessAncestry %d time(s), want 0", got)
+		}
+		testutil.AssertAbsent(t, a, "")
+	})
+
+	t.Run("prompt_stop_lazily_resolves_host_info_once", func(t *testing.T) {
+		var calls atomic.Int32
+		stubAncestry(t, func() []string {
+			calls.Add(1)
+			return []string{"T3 Code"}
+		})
+
+		a := testutil.ScratchApp(t)
+		testutil.NewPolicyModel(t, "继续", false)
+		var wire bytes.Buffer
+		s := newACPProxy(a, "devin", &wire)
+		t.Cleanup(func() {
+			s.drain()
+			select {
+			case <-s.done:
+			case <-time.After(2 * time.Second):
+				t.Error("persist worker did not exit")
+			}
+		})
+
+		if connectACP(t, s, true, false) == nil {
+			t.Fatal("handshake declined")
+		}
+		sendACPPrompt(t, s, 2, "s-lazy", "继续做")
+		updateACP(t, s, "s-lazy", "agent_message_chunk", "改完了。", nil)
+		responseACP(t, s, 2, "end_turn")
+		awaitACP(t, "prediction after lazy host resolution", func() bool {
+			events, err := a.Events(0)
+			return err == nil && len(recordsOfKind(events, "prediction")) == 1
+		})
+		s.drain()
+
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("ProcessAncestry called %d time(s), want 1", got)
+		}
+		events, err := a.Events(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prompts := recordsOfKind(events, "prompt")
+		stops := recordsOfKind(events, "stop")
+		if len(prompts) != 1 || len(stops) != 1 {
+			t.Fatalf("expected 1 prompt and 1 stop, got events: %+v", events)
+		}
+		for _, ev := range []store.Record{prompts[0], stops[0]} {
+			host := store.Object(ev["host"])
+			if host["shim"] != true || store.Str(host["host"]) != "t3code" {
+				t.Fatalf("event %v missing expected lazy host info: %+v", ev["kind"], host)
+			}
+		}
+	})
+
+	t.Run("cancelled_drain_during_host_info_does_not_write_or_create_dirs", func(t *testing.T) {
+		var calls atomic.Int32
+		entered := make(chan struct{}, 1)
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		unlock := func() { releaseOnce.Do(func() { close(release) }) }
+		stubAncestry(t, func() []string {
+			calls.Add(1)
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-release
+			return []string{"T3 Code"}
+		})
+
+		a := testutil.FreshApp(t)
+		var wire bytes.Buffer
+		s := newACPProxy(a, "devin", &wire)
+		t.Cleanup(func() {
+			unlock()
+			s.drain()
+			select {
+			case <-s.done:
+			case <-time.After(2 * time.Second):
+				t.Error("persist worker did not exit")
+			}
+		})
+
+		sendACPPrompt(t, s, 2, "s-cancel", "跑测试")
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("ProcessAncestry was not entered for prompt")
+		}
+		s.drain()
+		unlock()
+		select {
+		case <-s.done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("persist worker did not exit after ProcessAncestry unblocked")
+		}
+
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("ProcessAncestry called %d time(s), want 1", got)
+		}
+		testutil.AssertAbsent(t, a, "")
 	})
 }

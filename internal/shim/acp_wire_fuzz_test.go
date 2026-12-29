@@ -33,7 +33,7 @@ func FuzzACPInjectionKeepsAgentStreamIntact(f *testing.F) {
 			t.Skip()
 		}
 		var out bytes.Buffer
-		s := newACPProxy(a, "devin", &out)
+		s := newACPProxyWithHost(a, "devin", &out, store.Record{"host": "lody"})
 		defer s.drain()
 		// State after a host that supports suggestions finished initialize (see connectACP),
 		// set directly so no adapter event is written to disk per input.

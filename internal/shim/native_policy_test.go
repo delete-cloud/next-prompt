@@ -280,7 +280,7 @@ func TestACPInFlightFlipSuppressesDelivery(t *testing.T) {
 	a := testutil.ScratchApp(t)
 	model := testutil.NewPolicyModel(t, "提交吧", true)
 	var wire bytes.Buffer
-	s := newACPProxy(a, "devin", &wire)
+	s := newACPProxyWithHost(a, "devin", &wire, store.Record{"host": "lody"})
 	t.Cleanup(s.drain)
 	connectACP(t, s, true, false)
 	acpTurn(t, s, 2)
