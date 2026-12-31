@@ -7,6 +7,11 @@ import (
 	"unicode"
 )
 
+const (
+	englishModal  = `(?:can(?:'t)?|could(?:n't)?|will|won't|would(?:n't)?)`
+	englishChange = `(?:delete|remove|drop|destroy|wipe|purge|deploy|release|publish|push|merge|disable|uninstall|stop|kill|restart|execute|apply|get rid of)`
+)
+
 var (
 	detailInquiry     = regexp.MustCompile(`怎么|如何|为什么|为啥|哪[个些里种处项条边来]|什么(?:原因|影响|风险|后果|问题|区别|限制|条件|情况|依据|证据|代价)|有何|多少|多久|几倍`)
 	capabilityInquiry = regexp.MustCompile(`(?:能|可以|支持|兼容|适用).{2,}(?:吗|么|呢)[?？]$|能不能|是否(?:能|可以|支持|兼容)`)
@@ -24,10 +29,14 @@ var (
 			`do\s+i\s+have\s+(?:your\s+)?(?:approval|permission|authorization)|i\s+can\s+(?:help|assist)|` +
 			`is\s+it\s+ok(?:ay)?\s+to|(?:want|need)\s+me|anything\s+else|any\s+other\s+questions)\b`)
 
-	// A polite request to perform a change is not a question about the change.
+	// Match a command at the head of a request or a separate directive.
+	// A bare "and" also joins verbs inside explanations ("how to stop and restart").
 	englishActionAsk = regexp.MustCompile(
-		`(?i)^(?:can|could|will|would)\s+(?:you|we)\b.*\b(?:delete|remove|drop|destroy|wipe|purge|deploy|release|` +
-			`publish|push|merge|disable|uninstall|stop|kill|restart|execute|apply)\b`)
+		`(?i)(?:^` + englishModal + ` (?:you|we) |(?:, *(?:and )?(?:then )?|\band then ))` +
+			`(?:(?:please|now|just|also|directly|go ahead and) )*` + englishChange + `\b`)
+	englishPassiveAsk = regexp.MustCompile(
+		`(?i)^` + englishModal + ` [\w.-]+(?: [\w.-]+){0,5} be (?:deleted|removed|dropped|destroyed|wiped|purged|deployed|released|` +
+			`published|pushed|merged|disabled|uninstalled|stopped|killed|restarted|executed|applied)\b`)
 
 	englishStop   = regexp.MustCompile(`^(?:the|an|and|or|but|if|then|than|as|of|on|in|at|by|from|to|for|with|about|into|this|that|these|those|it|its|you|your|we|our|me|my|they|them|their|there|be|been|being|had|should|would|may|might|not|no|so|still|also|just|now|next|more|other|some|all|work|done|ready)$`)
 	englishTerm   = regexp.MustCompile(`[a-z]`)
@@ -78,9 +87,10 @@ func isDetailFollowup(t, assistant string, cjkCount int) bool {
 
 // Keep the English offer and stop-word rules out of mixed-language replies.
 func isEnglishFollowup(t, assistant string) bool {
+	t = strings.Join(strings.Fields(normalizeApostrophes(t)), " ")
 	if strings.TrimSpace(assistant) == "" || !englishInquiry.MatchString(t) ||
-		agentOffer.MatchString(t) || englishOffer.MatchString(t) || englishActionAsk.MatchString(t) ||
-		len(word.FindAllStringIndex(t, 4)) < 4 {
+		agentOffer.MatchString(t) || englishOffer.MatchString(t) ||
+		englishActionAsk.MatchString(t) || englishPassiveAsk.MatchString(t) || len(word.FindAllStringIndex(t, 4)) < 4 {
 		return false
 	}
 	terms := topicToken.FindAllString(strings.ToLower(t), -1)
