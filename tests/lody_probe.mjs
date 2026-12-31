@@ -23,9 +23,10 @@ function findBundles() {
     const registry = files.filter(file => /^registry-generated-.+\.js$/.test(file));
     const setting = files.filter(file => /^setting-.+\.js$/.test(file));
     const start = files.filter(file => /^start-.+\.js$/.test(file));
+    const runner = files.filter(file => /^acp-runner-.+\.js$/.test(file));
     const installationProfile = files.filter(file => /^installation-profile-.+\.js$/.test(file));
     if (registry.length && setting.length) {
-      return { dir: resolve(dir), registry, setting, start, installationProfile };
+      return { dir: resolve(dir), registry, setting, start, runner, installationProfile };
     }
   }
 }
@@ -43,11 +44,35 @@ async function loadBundle(dir, filenames, select, description) {
 }
 
 function registryExport(values) {
-  // The full registry includes the separately exported hardcoded subset.
-  const lists = values.filter(value => Array.isArray(value) && value.length &&
-    value.every(agent => agent?.id && agent?.version && agent?.distribution));
-  return lists.find(list => lists.every(other =>
-    other === list || (other.length < list.length && other.every(agent => list.includes(agent)))));
+  // Ignore the string exclusion list. Only the regular registry reuses the
+  // hardcoded agent objects. Compat is a separate input to the same ID map.
+  const lists = values.filter(value => Array.isArray(value) &&
+    !value.every(item => typeof item === "string"));
+  if (!lists.length) return;
+  for (const list of lists) {
+    if (!list.every(agent => typeof agent?.id === "string" && agent.id && agent.version && agent.distribution)) {
+      throw new Error("Malformed registry agent export");
+    }
+  }
+  const pairs = [];
+  for (const registry of lists) {
+    for (const subset of lists) {
+      if (subset.length < registry.length && subset.every(agent => registry.includes(agent))) {
+        pairs.push({ registry, subset });
+      }
+    }
+  }
+  if (pairs.length !== 1 || lists.length > 3) {
+    throw new Error(`Expected one registry with a hardcoded subset, found ${pairs.length} pairs in ${lists.length} lists`);
+  }
+  const { registry, subset } = pairs[0];
+  const compat = lists.find(list => list !== registry && list !== subset) ?? [];
+  const ids = new Set();
+  for (const { id } of [...registry, ...compat]) {
+    if (ids.has(id)) throw new Error(`Duplicate registry or compat ID: ${id}`);
+    ids.add(id);
+  }
+  return { registry, compat };
 }
 
 function settingExports(values) {
@@ -61,9 +86,9 @@ function installationProfileExport(values) {
 }
 
 function extractConstStatement(source, name) {
-  const match = new RegExp(`^const\\s+${name}\\s*=[^\\n;]+;`, "m").exec(source);
-  if (!match) throw new Error(`Expected declaration of ${name} in Lody start bundle`);
-  return match[0];
+  const match = new RegExp(`^(?:export\\s+)?(const\\s+${name}\\s*=[^\\n;]+;)`, "m").exec(source);
+  if (!match) throw new Error(`Expected declaration of ${name} in Lody npm cache bundle`);
+  return match[1];
 }
 
 function scanBalanced(source, openIndex, openChar, closeChar) {
@@ -107,48 +132,52 @@ function scanBalanced(source, openIndex, openChar, closeChar) {
 }
 
 function extractFunctionDeclaration(source, name) {
-  const match = new RegExp(`^function\\s+${name}\\s*\\(`, "m").exec(source);
-  if (!match) throw new Error(`Expected function ${name} in Lody start bundle`);
-  const start = match.index;
+  const match = new RegExp(`^(?:export\\s+)?function\\s+${name}\\s*\\(`, "m").exec(source);
+  if (!match) throw new Error(`Expected function ${name} in Lody npm cache bundle`);
+  const start = source.indexOf("function", match.index);
   const openParen = source.indexOf("(", start);
   const closeParen = scanBalanced(source, openParen, "(", ")");
-  if (closeParen < 0) throw new Error(`Malformed parameter list for ${name} in Lody start bundle`);
+  if (closeParen < 0) throw new Error(`Malformed parameter list for ${name} in Lody npm cache bundle`);
   const openBrace = source.indexOf("{", closeParen + 1);
-  if (openBrace < 0) throw new Error(`Malformed function ${name} in Lody start bundle`);
+  if (openBrace < 0) throw new Error(`Malformed function ${name} in Lody npm cache bundle`);
   const closeBrace = scanBalanced(source, openBrace, "{", "}");
-  if (closeBrace < 0) throw new Error(`Unterminated function ${name} in Lody start bundle`);
+  if (closeBrace < 0) throw new Error(`Unterminated function ${name} in Lody npm cache bundle`);
   return source.slice(start, closeBrace + 1);
 }
 
 async function loadNpmCacheHelper(bundles, resolvedSetting) {
-  if (typeof resolvedSetting.withLodyNpmCacheForNpx === "function") {
-    return resolvedSetting.withLodyNpmCacheForNpx;
+  // Never import start or acp-runner: their dependency graphs initialize the CLI.
+  const sources = [...bundles.setting, ...bundles.start, ...bundles.runner].map(file => ({
+    file, source: readFileSync(join(bundles.dir, file), "utf8"),
+  }));
+  const declaration = /^(?:export\s+)?function\s+withLodyNpmCacheForNpx\s*\(/gm;
+  const declarations = sources.flatMap(bundle =>
+    Array.from(bundle.source.matchAll(declaration), () => bundle));
+  if (declarations.length !== 1) {
+    throw new Error(`Expected one withLodyNpmCacheForNpx declaration, found ${declarations.length}`);
   }
-  // Lody Nightly 0.122+ bundles withLodyNpmCacheForNpx privately in start-*.js (which imports
-  // the CLI entrypoint index.js and cannot be imported directly). Verify start-*.js still wires
-  // it into the ACP startup env pipeline and execute the exact bundled function against Lody's
-  // exported getLodyDataDir.
-  if (bundles.start.length !== 1) {
-    throw new Error(`Expected one start-*.js bundle in ${bundles.dir}, found ${bundles.start.length}`);
+  const { file, source } = declarations[0];
+  const wired = /withLodyNpmCacheForNpx\s*\([\s\S]{0,200}?withDefaultAcpPathEntries\s*\(\s*mergeACPProcessEnv\s*\(/;
+  // Older setting bundles export the helper for use by the startup bundle.
+  const exported = bundles.setting.includes(file) && typeof resolvedSetting.withLodyNpmCacheForNpx === "function";
+  const launchSources = exported ? sources : declarations;
+  if (!launchSources.some(bundle => wired.test(bundle.source))) {
+    throw new Error(`Lody ${file} no longer applies withLodyNpmCacheForNpx to ACP launch env`);
   }
+  if (exported) return resolvedSetting.withLodyNpmCacheForNpx;
   const getLodyDataDir = await loadBundle(
     bundles.dir, bundles.installationProfile, installationProfileExport, "getLodyDataDir export",
   );
-  const startSource = readFileSync(join(bundles.dir, bundles.start[0]), "utf8");
-  const wired = /withLodyNpmCacheForNpx\s*\([\s\S]{0,200}?withDefaultAcpPathEntries\s*\(\s*mergeACPProcessEnv\s*\(/.test(startSource);
-  if (!wired) {
-    throw new Error(`Lody ${bundles.start[0]} no longer applies withLodyNpmCacheForNpx to ACP launch env`);
-  }
   const snippet = [
-    extractConstStatement(startSource, "NPX_COMMAND_NAMES"),
-    extractFunctionDeclaration(startSource, "isNpxCommand"),
-    extractFunctionDeclaration(startSource, "getLodyNpmCacheDir"),
-    extractFunctionDeclaration(startSource, "withLodyNpmCacheForNpx"),
+    extractConstStatement(source, "NPX_COMMAND_NAMES"),
+    extractFunctionDeclaration(source, "isNpxCommand"),
+    extractFunctionDeclaration(source, "getLodyNpmCacheDir"),
+    extractFunctionDeclaration(source, "withLodyNpmCacheForNpx"),
     "withLodyNpmCacheForNpx;",
   ].join("\n");
   const fn = runInNewContext(snippet, { join, homedir, getLodyDataDir });
   if (typeof fn !== "function") {
-    throw new Error(`Failed to instantiate withLodyNpmCacheForNpx from ${bundles.start[0]}`);
+    throw new Error(`Failed to instantiate withLodyNpmCacheForNpx from ${file}`);
   }
   return fn;
 }
@@ -171,7 +200,7 @@ function seedBinary(manager, root, agent) {
 
 async function probe(bundles, dataDir) {
   process.env.LODY_DATA_DIR = dataDir;
-  const registry = await loadBundle(bundles.dir, bundles.registry, registryExport, "registry export");
+  const { registry, compat } = await loadBundle(bundles.dir, bundles.registry, registryExport, "registry export");
   const resolvedSetting = await loadBundle(bundles.dir, bundles.setting, settingExports, "ACP resolver export");
   const {
     resolveACPProcessLaunch, resolveACPProcessLaunchAsync, getAcpBinaryManager,
@@ -184,7 +213,8 @@ async function probe(bundles, dataDir) {
   const binaryRoot = join(dataDir, "acp-bin");
   const counts = { binary: 0, npx: 0, uvx: 0, local: 0 };
   const agents = [];
-  for (const agent of registry) {
+  const compatAgents = [];
+  for (const agent of [...registry, ...compat]) {
     const { id, version, distribution } = agent;
     const hasBinaryDistribution = Object.keys(distribution.binary ?? {}).length > 0;
     const binaryOnly = hasBinaryDistribution &&
@@ -196,11 +226,16 @@ async function probe(bundles, dataDir) {
     const executable = basename(command);
     const kind = command.startsWith(binaryRoot + sep) ? "binary" :
       (executable === "npx" || executable === "uvx") ? executable : "local";
-    counts[kind]++;
     const env = withLodyNpmCacheForNpx(
       command, withDefaultAcpPathEntries(mergeACPProcessEnv(launch, process.env), id),
     );
-    agents.push({ id, version, kind, command, args, env, hasBinaryDistribution });
+    const result = { id, version, kind, command, args, env, hasBinaryDistribution };
+    if (compat.includes(agent)) {
+      compatAgents.push(result);
+    } else {
+      counts[kind]++;
+      agents.push(result);
+    }
   }
   const customProbe = resolveACPProcessLaunch({
     cliType: "custom",
@@ -211,7 +246,7 @@ async function probe(bundles, dataDir) {
     },
   });
   return {
-    lodyCliDir: bundles.dir, registryCount: registry.length, counts, agents, customProbe,
+    lodyCliDir: bundles.dir, registryCount: registry.length, counts, agents, compatAgents, customProbe,
     platform: process.platform, arch: process.arch,
   };
 }

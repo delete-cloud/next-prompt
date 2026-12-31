@@ -75,6 +75,8 @@ reset_fake
 printf '%s\n' '== test_shim.py =='
 "$PYTHON" -I "$here/test_shim.py" "$repo" "$tmp/shim" "$tmp/fake" || status=1
 reset_fake
+printf '%s\n' '== test_lody_probe.mjs =='
+node "$here/test_lody_probe.mjs" || status=1
 printf '%s\n' '== test_lody_registry.py =='
 "$PYTHON" -I "$here/test_lody_registry.py" "$repo" "$tmp/registry" "$tmp/fake" || status=1
 reset_fake
