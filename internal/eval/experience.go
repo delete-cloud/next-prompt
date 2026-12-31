@@ -11,6 +11,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"golang.org/x/text/unicode/norm"
+
 	"github.com/delete-cloud/next-prompt/internal/engine"
 	"github.com/delete-cloud/next-prompt/internal/store"
 )
@@ -34,14 +36,14 @@ func Experience(a store.App, days float64, split time.Time, htmlPath string) err
 		return err
 	}
 	if htmlPath != "" {
-		return writeExperienceHTML(htmlPath, r.render(days, true))
+		return writeExperienceHTML(a, htmlPath, r.render(days, true))
 	}
 	return nil
 }
 
 type experienceStats struct {
 	stops, recorded, skipped, policy, unknown       int
-	pairs, machine, other, late, human              int
+	pairs, machine, other, late, unverified, human  int
 	attempts, success, fallback, failed, suppressed int
 	suggestions, handed, accepted, unhandedAccepted int
 	acceptEvents                                    int
@@ -75,15 +77,86 @@ func lengthBucket(s string) int {
 // Check the text before ComparablePrompt erases punctuation and symbols.
 // This is a review flag on otherwise matching pairs, not a new match class.
 var (
-	nonNegatives  = strings.NewReplacer("别名", "", "区别", "", "分别", "", "特别", "", "级别", "", "类别", "", "识别", "", "不错", "", "不仅", "", "不得不", "")
-	negation      = regexp.MustCompile("(?i)不|别|没|禁止|无需|取消|勿|莫|\\b(?:no|not|never|without|cannot|[a-z]+n['’]t)\\b")
-	meaningTokens = regexp.MustCompile(`\pN+(?:[.,]\pN+)*|[\pS#%&*/@_!<>=:~-]+`)
+	// Mask complete words, leaving a boundary so removal cannot join two
+	// unrelated fragments. Protect 部分 and 这类 before matching 分别/类别.
+	nonNegatives = strings.NewReplacer(
+		"部分", " ", "这类", " ", "那类", " ", "此类", " ",
+		"别名", " ", "区别", " ", "差别", " ", "分别", " ", "特别", " ",
+		"级别", " ", "类别", " ", "识别", " ", "不错", " ", "不仅", " ",
+		"不得不", " ", "没问题", " ", "能不能", " ",
+	)
+	negation      = regexp.MustCompile(`(?i)不|别|没|禁止|无需|取消|勿|莫|\b(?:no|not|never|without|cannot|[a-z]+n['’]t)\b`)
+	clauseBreak   = regexp.MustCompile(`[,。;!?、\n]+`)
+	meaningTokens = regexp.MustCompile(`第[一二三四五六七八九十两0-9]+|(?:方案|选项|步骤)\s*[一二三四五六七八九十两A-Za-z0-9]+|` +
+		`[一二三四五六七八九十两0-9]+(?:次|个|步|条)|(?i:\boption\s+[a-z0-9]+)|\pN+(?:[.,]\pN+)*|[\pS#%&*/@_!<>=:~-]+`)
 )
 
+// Record the clause index of each negation, including repeated negations.
+func negativeClauses(s string) []int {
+	var positions []int
+	for i, clause := range clauseBreak.Split(s, -1) {
+		for range negation.FindAllStringIndex(nonNegatives.Replace(clause), -1) {
+			positions = append(positions, i)
+		}
+	}
+	return positions
+}
+
 func reversalFlag(a, b string) bool {
-	negative := func(s string) bool { return negation.MatchString(nonNegatives.Replace(s)) }
-	return negative(a) != negative(b) ||
+	normalize := func(s string) string {
+		s = strings.ReplaceAll(norm.NFKC.String(s), "−", "-")
+		s = strings.ReplaceAll(s, "`", "")
+		return strings.TrimRight(strings.TrimSpace(s), "!~")
+	}
+	a, b = normalize(a), normalize(b)
+	// A single inserted 别 can straddle a word boundary (e.g. 分区 + 别删).
+	// Check the edit before masking an apparent noun such as 区别.
+	if len(a) > len(b) {
+		a, b = b, a
+	}
+	if len(b)-len(a) == len("别") {
+		for i, c := range b {
+			if c == '别' && i < len(a) && !strings.HasPrefix(b[i:], "别名") &&
+				a[:i] == b[:i] && a[i:] == b[i+len("别"):] {
+				return true
+			}
+		}
+	}
+	return !slices.Equal(negativeClauses(a), negativeClauses(b)) ||
 		!slices.Equal(meaningTokens.FindAllString(a, -1), meaningTokens.FindAllString(b, -1))
+}
+
+// RecordTurnEnd appends a backfill and its stop together. It does not
+// persist started_at, but a timestamp strictly earlier than the 1 ms cap
+// could only have come from started_at. Leave the shared event log intact.
+func experiencePairEvents(events []store.Record) []store.Record {
+	out := slices.Clone(events)
+	for i, e := range events {
+		if e["kind"] != "prompt" {
+			continue
+		}
+		host := store.Object(e["host"])
+		_, hookMetadata := host["harness_bin"]
+		// AGY installs only a Stop hook. Its shutdown path can also emit
+		// lastUserInput via TurnStarted without the usual late marker.
+		backfill := store.Truthy(e["late"])
+		agyHook := e["source"] == "agy" && (hookMetadata || backfill) &&
+			!store.Truthy(host["shim"]) && !store.Truthy(host["adapter"])
+		if !agyHook && !backfill {
+			continue
+		}
+		started := store.Number(e["started_at"], 0)
+		if !agyHook && started <= 0 && i+1 < len(events) {
+			next := events[i+1]
+			if next["kind"] == "stop" && engine.RecordSessionKey(next) == engine.RecordSessionKey(e) &&
+				store.Number(e["ts"], 0) < store.Number(next["ts"], 0)-0.001 {
+				continue
+			}
+		}
+		out[i] = store.CopyRecord(e)
+		out[i]["ts"] = started
+	}
+	return out
 }
 
 func summarizeExperience(events []store.Record, since float64, split time.Time, ignored map[string]bool) experienceStats {
@@ -93,7 +166,7 @@ func summarizeExperience(events []store.Record, since float64, split time.Time, 
 		latency: map[latencyKey]*latencySamples{},
 		filters: map[string]map[string]int{},
 	}
-	pairs, _ := reportPairsWithIgnored(events, since, ignored)
+	pairs, _ := reportPairsWithIgnored(experiencePairEvents(events), since, ignored)
 	prompts := make(map[string]store.Record, len(pairs))
 	for _, p := range pairs {
 		prompts[store.Str(p.stop["stop_id"])] = p.prompt
@@ -143,9 +216,13 @@ func (r *experienceStats) followUp(p reportPair) string {
 		r.other++
 	default:
 		r.human++
-		if store.Number(p.primary["ts"], 0) > store.Number(p.prompt["ts"], 0) {
+		predTS, inputTS := store.Number(p.primary["ts"], 0), store.Number(p.prompt["ts"], 0)
+		switch {
+		case inputTS <= 0 || (p.primary != nil && predTS <= 0):
+			r.unverified++
+		case predTS > inputTS:
 			r.late++
-		} else {
+		default:
 			return engine.CleanPrompt(raw)
 		}
 	}
@@ -185,7 +262,9 @@ func (r *experienceStats) addStop(p reportPair, accepted bool) {
 		r.filter(p, "failure", reason)
 		r.attempts++
 		r.failed++
-		r.recordErrors("api_error", store.Str(pred["error"]))
+		for _, failure := range chainSeparator.Split(store.Str(pred["error"]), -1) {
+			r.recordError("api_error", failure)
+		}
 		r.recordLatency(p, "api_error")
 		return
 	}
@@ -196,7 +275,7 @@ func (r *experienceStats) addStop(p reportPair, accepted bool) {
 		r.fallback++
 		route = "fallback"
 		for _, failure := range failures {
-			r.recordErrors(route, failure)
+			r.recordError(route, failure)
 		}
 	}
 	r.recordLatency(p, route)
@@ -300,24 +379,22 @@ var (
 
 // An api_error stores only the first model_id. Count each recorded failure in
 // the joined chain without treating that model as responsible for every error.
-func (r *experienceStats) recordErrors(route, chain string) {
-	for _, msg := range chainSeparator.Split(chain, -1) {
-		msg = strings.ToLower(msg)
-		code := "other"
-		switch m := httpCode.FindStringSubmatch(msg); {
-		case m != nil:
-			code = "HTTP_" + m[1]
-		case strings.Contains(msg, "deadline"), strings.Contains(msg, "timeout"), strings.Contains(msg, "timed out"):
-			code = "timeout"
-		case strings.Contains(msg, "cancel"):
-			code = "cancelled"
-		case strings.Contains(msg, "connection"), strings.Contains(msg, "dial tcp"), strings.Contains(msg, "eof"):
-			code = "network"
-		case strings.Contains(msg, "rate limit"):
-			code = "rate_limit"
-		}
-		r.errors[route+"/"+code]++
+func (r *experienceStats) recordError(route, msg string) {
+	msg = strings.ToLower(msg)
+	code := "other"
+	switch m := httpCode.FindStringSubmatch(msg); {
+	case m != nil:
+		code = "HTTP_" + m[1]
+	case strings.Contains(msg, "deadline"), strings.Contains(msg, "timeout"), strings.Contains(msg, "timed out"):
+		code = "timeout"
+	case strings.Contains(msg, "cancel"):
+		code = "cancelled"
+	case strings.Contains(msg, "connection"), strings.Contains(msg, "dial tcp"), strings.Contains(msg, "eof"):
+		code = "network"
+	case strings.Contains(msg, "rate limit"):
+		code = "rate_limit"
 	}
+	r.errors[route+"/"+code]++
 }
 
 type latencyKey struct{ dimension, name, route string }
@@ -398,7 +475,8 @@ func (r experienceStats) render(days float64, anonymous bool) string {
 	line("Unknown may include unlogged policy suppression or missing workers.")
 	line("Requests %d -> nonempty pass %d -> handed %d -> timely human pairs %d",
 		r.attempts, r.suggestions, r.handed, r.all.n)
-	line("All pairs %d | machine/headless %d | slash/empty %d | human %d (late %d)", r.pairs, r.machine, r.other, r.human, r.late)
+	line("All pairs %d | machine/headless %d | slash/empty %d | human %d (late %d, unverified_timing %d)", r.pairs, r.machine, r.other, r.human, r.late, r.unverified)
+	line("Timely pairs exclude backfills without a verified input time and missing timestamps.")
 	line("Explicit accepted %d events across %d stops (%d without handoff)", r.acceptEvents, r.accepted, r.unhandedAccepted)
 
 	line("\n1. Text match after handoff | Unicode characters")

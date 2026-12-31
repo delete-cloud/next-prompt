@@ -1,8 +1,13 @@
 package eval
 
 import (
+	"errors"
 	"html/template"
 	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/delete-cloud/next-prompt/internal/store"
 )
 
 const experienceHTML = `<!doctype html>
@@ -19,7 +24,43 @@ pre{overflow:auto;line-height:1.6;background:white;border-left:4px solid #04796d
 </body></html>
 `
 
-func writeExperienceHTML(path, summary string) error {
+// O_EXCL protects existing files. Also reserve state names before first use,
+// including when the output directory is a symlink to the data directory.
+func checkExperiencePath(a store.App, path string) error {
+	name := strings.ToLower(strings.TrimRight(filepath.Base(path), ". "))
+	switch name {
+	case "events.jsonl", "eval.jsonl", "config.json", "ignored.json", "style_seed.json", "daily_cap.json",
+		"disabled", "notify", "errors.log", "worker.log", "jobs", "backups", "samples", "dedupe", "herdr", "runtime":
+	default:
+		if !strings.HasSuffix(name, ".lock") {
+			return nil
+		}
+	}
+	data, err := os.Stat(a.Data)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	parent, err := os.Stat(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	if os.SameFile(data, parent) {
+		return errors.New("--html cannot target a next-prompt state file")
+	}
+	return nil
+}
+
+func writeExperienceHTML(a store.App, path, summary string) error {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	if err := checkExperiencePath(a, path); err != nil {
+		return err
+	}
 	t, err := template.New("experience").Parse(experienceHTML)
 	if err != nil {
 		return err

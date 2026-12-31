@@ -22,6 +22,30 @@ func TestExperienceReversal(t *testing.T) {
 		{"delete backups", "don't delete backups", "near", true},
 		{"retry 3 times", "retry 4 times", "near", true},
 		{"limit < 20", "limit >= 20", "exact", true},
+		{"执行第一步", "执行第二步", "near", true},
+		{"选择方案一", "选择方案二", "near", true},
+		{"重试三次", "重试四次", "near", true},
+		{"option A", "option B", "near", true},
+		{"采用选项B", "采用选项C", "near", true},
+		{"执行步骤十", "执行步骤两", "near", true},
+		{"保留两个", "保留三个", "near", true},
+		{"保留两条", "保留三条", "near", true},
+		{"这个分区删除", "这个分区别删除", "near", true},
+		{"这部分删除", "这部分别删除", "near", true},
+		{"这类删掉吧", "这类别删掉吧", "near", true},
+		{"设为－5", "设为5", "exact", true},
+		{"设为－5", "设为-5", "exact", false},
+		{"设为＋5", "设为+5", "exact", false},
+		{"不要提交，可以推送", "不要提交，不可以推送", "near", true},
+		{"不要提交，可以推送", "可以提交，不要推送", "", true},
+		{"go ahead", "go ahead!", "exact", false},
+		{"继续", "继续~", "exact", false},
+		{"run `go test`", "run go test", "exact", false},
+		{"一起统一看一下", "看看", "", false},
+		{"没问题，继续", "继续", "", false},
+		{"能不能继续", "继续", "", false},
+		{"查看差别", "查看差异", "", false},
+		{"分别处理各类别", "处理", "", false},
 		{"使用别名", "使用名称", "", false},
 		{"查看区别", "查看差异", "", false},
 		{"不错，继续", "继续", "near", false},
@@ -109,7 +133,7 @@ func TestExperienceFiltersAndFallback(t *testing.T) {
 		case "none":
 			turn[0]["ts"] = 9.0
 			p["filter"], p["filter_version"] = reason, "v1"
-			p["fallback_from"] = []any{"provider:a: llm HTTP 429: private", "provider:b: context deadline exceeded"}
+			p["fallback_from"] = []any{"provider:a: llm HTTP 429: private; retry: 30s", "provider:b: context deadline exceeded"}
 			p["ms"], p["total_ms"] = int64(0), 1500.0
 		case "api_error":
 			p["filter"], p["error"] = reason, "a: HTTP 503: private; p:b: context deadline exceeded"
@@ -125,6 +149,9 @@ func TestExperienceFiltersAndFallback(t *testing.T) {
 		r.filters["after/unversioned"]["stale"] != 1 || r.filters["after/unversioned"]["content/too_long"] != 1 ||
 		r.filters["after/unversioned"]["runtime/no_assistant"] != 1 || r.filters["after/unversioned"]["failure/api_error"] != 1 {
 		t.Fatalf("stats %+v", r)
+	}
+	if len(r.errors) != 4 {
+		t.Errorf("unexpected failures %v", r.errors)
 	}
 	for _, key := range []string{"fallback/HTTP_429", "fallback/timeout", "api_error/HTTP_503", "api_error/timeout"} {
 		if r.errors[key] != 1 {
@@ -172,11 +199,12 @@ func TestExperienceHTMLPrivacy(t *testing.T) {
 	more := experienceTurn("more", "private", "private")
 	more[1]["filter"] = "private-filter"
 	r := summarizeExperience(append(events, more...), 0, time.Time{}, nil)
-	path := filepath.Join(t.TempDir(), "report.html")
-	if err := writeExperienceHTML(path, r.render(7, true)); err != nil {
+	a := store.App{Data: t.TempDir()}
+	path := a.Path("report.html")
+	if err := writeExperienceHTML(a, path, r.render(7, true)); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeExperienceHTML(path, "overwrite"); !os.IsExist(err) {
+	if err := writeExperienceHTML(a, path, "overwrite"); !os.IsExist(err) {
 		t.Fatalf("existing path: %v", err)
 	}
 	b, err := os.ReadFile(path)
@@ -194,4 +222,67 @@ func TestExperienceHTMLPrivacy(t *testing.T) {
 			t.Errorf("missing %s", s)
 		}
 	}
+}
+
+func TestExperiencePromptTiming(t *testing.T) {
+	for _, tc := range []struct {
+		name, source             string
+		host                     store.Record
+		backfill                 bool
+		ts, end                  float64
+		unverified, late, timely int
+	}{
+		{"agy stop", "agy", store.Record{"harness_bin": "agy"}, true, 19.999, 20, 1, 0, 0},
+		{"agy shutdown", "agy", store.Record{"harness_bin": "agy"}, false, 20, 0, 1, 0, 0},
+		{"agy shim", "agy", store.Record{"harness_bin": "agy", "shim": true}, false, 12, 0, 0, 0, 1},
+		{"adapter no start", "codex", nil, true, 19.999, 20, 1, 0, 0},
+		{"agy no host metadata", "agy", nil, true, 12, 20, 1, 0, 0},
+		{"incomplete backfill", "agy", nil, true, 12, 0, 1, 0, 0},
+		{"adapter known start", "codex", nil, true, 12, 20, 0, 0, 1},
+		{"adapter known late", "codex", nil, true, 10.5, 20, 0, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events := experienceTurn("first", "continue", "continue")
+			prompt := events[2]
+			events[0]["source"], prompt["source"], prompt["host"] = tc.source, tc.source, tc.host
+			prompt["ts"], prompt["late"] = tc.ts, tc.backfill
+			if tc.end > 0 {
+				events = append(events, store.Record{"kind": "stop", "source": tc.source, "stop_id": "second", "sid": "first", "ts": tc.end})
+			}
+			events = append(events, store.Record{"kind": "accepted", "stop_id": "first"})
+			r := summarizeExperience(events, 0, time.Time{}, nil)
+			if r.human != 1 || r.handed != 1 || r.accepted != 1 || r.unverified != tc.unverified || r.late != tc.late ||
+				r.all.n != tc.timely || r.all.exact != tc.timely || r.input[0].accepted != tc.timely {
+				t.Fatalf("timing %+v", r)
+			}
+			if prompt["ts"] != tc.ts || !strings.Contains(r.render(7, false), "unverified_timing") {
+				t.Fatal("original timestamp changed or missing timing disclosure")
+			}
+		})
+	}
+}
+
+func TestExperienceHTMLReservesStateBeforeCreation(t *testing.T) {
+	a := store.App{Data: t.TempDir()}
+	for _, name := range []string{"events.jsonl", "eval.jsonl", "config.json", "ignored.json", "daily_cap.json", "style_seed.json", "disabled", "notify", "EVENTS.JSONL"} {
+		path := a.Data + string(filepath.Separator) + "." + string(filepath.Separator) + name
+		if err := Experience(a, 7, time.Time{}, path); err == nil || !strings.Contains(err.Error(), "state file") {
+			t.Fatalf("reserved name %s: %v", name, err)
+		}
+	}
+	if entries, err := os.ReadDir(a.Data); err != nil || len(entries) != 0 {
+		t.Fatalf("unexpected writes %v, %v", entries, err)
+	}
+	if err := writeExperienceHTML(a, a.Path("summary.html"), "ok"); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("aliased directory", func(t *testing.T) {
+		link := filepath.Join(t.TempDir(), "data")
+		if err := os.Symlink(a.Data, link); err != nil {
+			t.Skip(err)
+		}
+		if err := writeExperienceHTML(a, filepath.Join(link, "events.jsonl"), "invalid"); err == nil {
+			t.Fatal("state file created via symlink")
+		}
+	})
 }
