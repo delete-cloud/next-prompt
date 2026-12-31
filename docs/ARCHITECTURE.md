@@ -87,6 +87,8 @@
 
 ### 4.2 输出清洗与过滤（`filter.go`、`followup.go`、`unconfirmed.go`、`wait.go`）
 
+新写入的 `prediction` 事件包含 `filter_version: "r4"`，包括未调用模型的抑制事件。旧记录缺少版本时按未知版本处理。进入模型循环后，`total_ms` 记录整个预测尝试链的毫秒数，包含失败、重试、回退及输出过滤，不含上下文构造和交付。`ms` 仍只计最终成功模型这轮的耗时，`api_error` 只记录 `total_ms`。未进入模型循环时两个耗时字段都省略。
+
 提取最后一个 `<next>...</next>` 内容并剥离成对引号后，依次检查以下过滤规则（命中即抑制展示并记录 `filter`）：
 - `empty` / `truncated` / `no_model` / `daily_cap` / `shadow_cap` / `inter_agent`（Lody agent 间派发消息自动跳过，不调用模型）
 - `none`（模型显式回复 `NONE` / `nothing` / `no suggestion` / `stay silent` 等）
