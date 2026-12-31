@@ -29,12 +29,11 @@ var (
 			`do\s+i\s+have\s+(?:your\s+)?(?:approval|permission|authorization)|i\s+can\s+(?:help|assist)|` +
 			`is\s+it\s+ok(?:ay)?\s+to|(?:want|need)\s+me|anything\s+else|any\s+other\s+questions)\b`)
 
-	// A command can start a request or follow a clause boundary. Require
-	// an argument or end of question after the verb, not a list separator.
+	// A command can also end at a comma before the next action.
 	englishRequest   = regexp.MustCompile(`(?i)^` + englishModal + ` (?:you|we) `)
 	englishActionAsk = regexp.MustCompile(
 		`(?i)(?:^|(?:, *(?:and )?|\band )(?:then )?)` +
-			`(?:(?:please|first|safely|now|just|also|directly|go ahead and) )*` + englishChange + `(?: |[?？]$)`)
+			`(?:(?:please|first|safely|now|just|also|directly|go ahead and) )*` + englishChange + `(?:[ ,]|[?？]$)`)
 	englishInfinitive = regexp.MustCompile(`(?i)\bhow to ` + englishChange + `$`)
 	englishPassiveAsk = regexp.MustCompile(
 		`(?i)^(?:can(?:'t)?|could(?:n't)?) [\w.-]+(?: [\w.-]+){0,5} be (?:deleted|removed|dropped|destroyed|wiped|purged|deployed|released|` +

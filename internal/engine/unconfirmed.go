@@ -98,13 +98,17 @@ var (
 	destructiveAsk = regexp.MustCompile(
 		`^(?:(?:can|could|will|would) you )?(?:(?:please|also|just|now|then|go ahead and) )*` +
 			destructiveVerb + ` (.+)$`)
-	destructiveOffer = regexp.MustCompile(`^(?:(?:do you )?want me to|would you like me to|should i|shall i) (?:also )?` + destructiveVerb + ` (.+)$`)
+	destructiveOffer = regexp.MustCompile(`^(?:(?:do you )?want me to|would you like me to|should i|shall i) (?:also |go ahead and )?` + destructiveVerb + ` (.+)$`)
+	offerPronoun     = regexp.MustCompile(`^(?:it|them|those|these|both|all)\b`)
+	offerKeep        = regexp.MustCompile(` (?:and|but) (?:then )?(?:keep|preserve|retain|leave) `)
 	objectModifier   = regexp.MustCompile(`^(?:old|new|legacy|test|current|existing|other|same|too|also|only|original|previous|unused)$`)
-	nextPredicate    = regexp.MustCompile(` and (?:then )?(?:deleted|removed|changed|updated|disabled|uninstalled|modified|cleaned|moved)\b`)
-	keptObject       = regexp.MustCompile(`\b(?:keep|kept|preserve|preserved|retain|retained|leave|(?:didn't|did not|don't|do not) (?:touch|delete|remove|modify|change)) (.+)$`)
+	nextPredicate    = regexp.MustCompile(
+		` (?:and|but) (?:then )?(?:deleted|removed|changed|updated|disabled|uninstalled|modified|cleaned|moved|` +
+			`added|created|fixed|replaced|renamed|refactored|introduced|implemented|wrote|rewrote)\b`)
+	keptObject = regexp.MustCompile(`\b(?:keep|kept|preserve|preserved|retain|retained|leave|(?:didn't|did not|don't|do not) (?:touch|delete|remove|modify|change)) (.+)$`)
 	// "left" needs a preservation cue: it can also introduce a TODO or remaining step.
 	leftObject    = regexp.MustCompile(`\bleft (.+?) (?:untouched|intact|unchanged|alone|in place|as is|for now)\b`)
-	keptPassive   = regexp.MustCompile(`\b(?:was|were|is|are) (?:kept|retained|preserved)\b`)
+	keptPassive   = regexp.MustCompile(`\b(?:was|were|is|are) (?:kept|retained|preserved|left in place|left as is)\b`)
 	keptState     = regexp.MustCompile(`\b(?:untouched|intact|unchanged|out of scope|off limits|left alone|not (?:touched|modified|deleted|removed)|deferred|excluded|preserved|retained|kept)\b`)
 	manualRequest = regexp.MustCompile(
 		`(?:\bplease |\b(?:can|could|once|after|when) you )(?:try|test|verify)\b|` +
@@ -142,7 +146,15 @@ func matchesDeferredObject(object string, context []string) bool {
 	for i := len(context) - 1; i >= 0; i-- {
 		part := context[i]
 		if offer := destructiveOffer.FindStringSubmatch(part); offer != nil {
-			offered := topicToken.FindAllString(offer[1], -1)
+			// In "delete X and keep Y", Y remains protected even if X is a pronoun.
+			objects := offerKeep.Split(offer[1], 2)
+			if len(objects) == 2 && sharesObjectTerm(terms, objects[1]) {
+				return true
+			}
+			if offerPronoun.MatchString(objects[0]) {
+				return false
+			}
+			offered := topicToken.FindAllString(objects[0], -1)
 			terms = slices.DeleteFunc(terms, func(tok string) bool { return slices.Contains(offered, tok) })
 			continue
 		}
@@ -159,11 +171,18 @@ func matchesDeferredObject(object string, context []string) bool {
 		} else if deferredScope.MatchString(part) {
 			kept = part
 		}
-		for _, tok := range topicToken.FindAllString(kept, -1) {
-			if len(tok) >= 2 && englishTerm.MatchString(tok) && !englishStop.MatchString(tok) &&
-				!objectModifier.MatchString(tok) && slices.Contains(terms, tok) {
-				return true
-			}
+		if sharesObjectTerm(terms, kept) {
+			return true
+		}
+	}
+	return false
+}
+
+func sharesObjectTerm(terms []string, kept string) bool {
+	for _, tok := range topicToken.FindAllString(kept, -1) {
+		if len(tok) >= 2 && englishTerm.MatchString(tok) && !englishStop.MatchString(tok) &&
+			!objectModifier.MatchString(tok) && slices.Contains(terms, tok) {
+			return true
 		}
 	}
 	return false

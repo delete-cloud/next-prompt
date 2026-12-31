@@ -93,6 +93,7 @@ func TestEnglishDetailFollowup(t *testing.T) {
 		{"Can you explain the index, then remove it?", reply, "question"},
 		{"Can you explain the index, also delete it?", reply, "question"},
 		{"Can you delete the old index now?", reply, "question"},
+		{"Can you delete, then recreate the index?", "The old index still exists.", "question"},
 		{"Can you first delete the old index?", reply, "question"},
 		{"Can you safely delete the old index?", reply, "question"},
 		{"Can you check the index and delete it?", reply, "question"},
