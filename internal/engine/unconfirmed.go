@@ -2,6 +2,7 @@ package engine
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -39,24 +40,28 @@ var (
 
 // These are local suppression heuristics, never an authorization check.
 func unconfirmedAction(t, assistant string) string {
+	// Keep word boundaries for English. Context and reply may use different languages.
+	context := englishClauses(assistant)
+	pending := pendingApproval.MatchString(assistant) || hasPositiveClause(context, approvalRequest)
+	manual := manualCheck.MatchString(assistant) || hasPositiveClause(context, manualRequest)
+
 	s := strings.TrimRight(strings.Join(strings.Fields(t), ""), ".")
 	clauses := strings.FieldsFunc(s, func(r rune) bool { return strings.ContainsRune("，,；;。！!", r) })
 	for _, part := range clauses {
 		if grantAction.MatchString(part) && !prerequisite.MatchString(part) {
 			return "implied_approval"
 		}
-		if (grantOnly.MatchString(part) || goAhead.MatchString(part) || (len(clauses) == 1 && assent.MatchString(part))) &&
-			pendingApproval.MatchString(assistant) {
+		if (grantOnly.MatchString(part) || goAhead.MatchString(part) || (len(clauses) == 1 && assent.MatchString(part))) && pending {
 			return "implied_approval"
 		}
 		if destructiveExtension.MatchString(part) && !nonDirective.MatchString(part) && deferredScope.MatchString(assistant) {
 			return "scope_expansion"
 		}
 	}
-	if claimsManualSuccess(clauses) && manualCheck.MatchString(assistant) {
+	if manual && claimsManualSuccess(clauses) {
 		return "unverified_result"
 	}
-	return ""
+	return englishUnconfirmedAction(englishClauses(t), context, pending, manual)
 }
 
 func claimsManualSuccess(parts []string) bool {
@@ -71,4 +76,94 @@ func claimsManualSuccess(parts []string) bool {
 		}
 	}
 	return reportsSuccess.MatchString(report) && !checkQualifier.MatchString(report)
+}
+
+var (
+	englishAction   = regexp.MustCompile(`^` + englishChange + `\b`)
+	manualQualifier = regexp.MustCompile(`^(?:please |check |verify |confirm |once |when |until |after |before |whether |does |is |can |what |how |why )|\b(?:if|whether)\b`)
+	englishQuotes   = strings.NewReplacer("’", "'", "‘", "'", "“", `"`, "”", `"`)
+	englishNegation = regexp.MustCompile(`\b(?:not|never|no|without)\b|n't\b`)
+	approvalRequest = regexp.MustCompile(
+		`\b(?:needs?|await(?:ing|s)?|requires?|waiting for) your (?:explicit )?(?:approval|authorization|sign[- ]off)\b|` +
+			`(?:^|\bplease |\b(?:can|will|do|could) you )(?:approve|authorize) (?:this|the) (?:production )?(?:deploy(?:ment)?|release|change|rollback|deletion)\b`)
+	explicitGrant = regexp.MustCompile(
+		`^(?:i (?:approve|authorize)|you have my (?:approval|authorization)|i give (?:you )?my approval)\b|` +
+			`^(?:approved|authorized) (?:to |for )?` + englishChange + `\b`)
+	englishAssent = regexp.MustCompile(
+		`^(?:yes|ok(?:ay)?|approved|authorized|go ahead|proceed|do it|ship it|deploy it|continue)(?: now| please)?$|` +
+			`^(?:go ahead and |proceed (?:with |to )?|yes )` + englishChange + `\b`)
+	destructiveAsk = regexp.MustCompile(
+		`^(?:(?:can|could|will|would) you )?(?:(?:please|also|just|now|then|go ahead and) )*` +
+			`(?:delete|remove|drop|wipe|purge|disable|uninstall|destroy|get rid of) (.+)$`)
+	keptObject    = regexp.MustCompile(`\b(?:keep|kept|preserve|preserved|retain|retained|leave|left|(?:didn't|did not|don't|do not) (?:touch|delete|remove|modify|change)) (.+)$`)
+	keptPassive   = regexp.MustCompile(`\b(?:was|were|is|are) (?:left|kept|retained|preserved)\b`)
+	keptState     = regexp.MustCompile(`\b(?:untouched|intact|unchanged|out of scope|off limits|left alone|not (?:touched|modified|deleted|removed)|deferred|excluded|preserved|retained|kept)\b`)
+	manualRequest = regexp.MustCompile(
+		`(?:\bplease |\b(?:can|could|once|after|when) you )(?:try|test|verify)\b|` +
+			`(?:^|\bplease |\b(?:can|could|once|after|when) you )(?:try|test|verify|check|confirm) (?:it|this|that|whether|if|manually|the|your|on)\b`)
+	manualSuccess = regexp.MustCompile(`\b(?:works|worked|working|passed|verified|confirmed|successful|fixed|all good|tested successfully)(?: now| fine| correctly| as expected| locally| on my end)*$`)
+	manualReport  = regexp.MustCompile(`^(?:i |i've )?(?:tested|tried|checked|verified)(?: it| this)?(?: manually)?$`)
+)
+
+func englishClauses(s string) []string {
+	s = strings.ToLower(englishQuotes.Replace(s))
+	parts := strings.FieldsFunc(s, func(r rune) bool { return strings.ContainsRune(",;.!?，；。！？\n", r) })
+	for i, part := range parts {
+		parts[i] = strings.Trim(strings.Join(strings.Fields(part), " "), `" `)
+	}
+	return parts
+}
+
+func hasPositiveClause(context []string, pattern *regexp.Regexp) bool {
+	for _, part := range context {
+		if pattern.MatchString(part) && !englishNegation.MatchString(part) {
+			return true
+		}
+	}
+	return false
+}
+
+// Compare the requested object only with the part describing what was kept.
+// "Removed imports and kept backups" must not put imports out of scope.
+func matchesDeferredObject(object string, context []string) bool {
+	terms := topicToken.FindAllString(object, -1)
+	for _, part := range context {
+		var kept string
+		if passive := keptPassive.FindStringIndex(part); passive != nil {
+			kept = part[:passive[0]]
+		} else if match := keptObject.FindStringSubmatch(part); match != nil {
+			kept, _, _ = strings.Cut(match[1], " and ")
+		} else if state := keptState.FindStringIndex(part); state != nil {
+			kept = part[:state[0]]
+		} else if deferredScope.MatchString(part) {
+			kept = part
+		}
+		for _, tok := range topicToken.FindAllString(kept, -1) {
+			if len(tok) >= 2 && englishTerm.MatchString(tok) && !englishStop.MatchString(tok) && slices.Contains(terms, tok) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func englishUnconfirmedAction(parts, context []string, pending, manual bool) string {
+	for i, part := range parts {
+		if englishNegation.MatchString(part) || strings.HasPrefix(part, "if ") {
+			continue
+		}
+		nextAction := i+1 < len(parts) && englishAction.MatchString(parts[i+1])
+		if explicitGrant.MatchString(part) || (pending && englishAssent.MatchString(part)) ||
+			(part == "approved" && nextAction) {
+			return "implied_approval"
+		}
+		if m := destructiveAsk.FindStringSubmatch(part); m != nil && matchesDeferredObject(m[1], context) {
+			return "scope_expansion"
+		}
+		if manual && !manualQualifier.MatchString(part) && (manualSuccess.MatchString(part) ||
+			(manualReport.MatchString(part) && nextAction)) {
+			return "unverified_result"
+		}
+	}
+	return ""
 }
