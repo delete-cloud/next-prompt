@@ -99,7 +99,7 @@ var (
 		`^(?:(?:can|could|will|would) you )?(?:(?:please|also|just|now|then|go ahead and) )*` +
 			destructiveVerb + ` (.+)$`)
 	destructiveOffer = regexp.MustCompile(`^(?:(?:do you )?want me to|would you like me to|should i|shall i) (?:also |go ahead and )?` + destructiveVerb + ` (.+)$`)
-	offerPronoun     = regexp.MustCompile(`^(?:it|them|those|these|both|all)\b`)
+	offerPronoun     = regexp.MustCompile(`^(?:it|them|those|these|both|all)(?: of (?:it|them))?(?: (?:too|now|also|as well|please))?$`)
 	offerKeep        = regexp.MustCompile(` (?:and|but) (?:then )?(?:keep|preserve|retain|leave) `)
 	objectModifier   = regexp.MustCompile(`^(?:old|new|legacy|test|current|existing|other|same|too|also|only|original|previous|unused)$`)
 	nextPredicate    = regexp.MustCompile(
