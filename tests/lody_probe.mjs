@@ -44,10 +44,13 @@ async function loadBundle(dir, filenames, select, description) {
 }
 
 function registryExport(values) {
-  // Ignore the string exclusion list. Only the regular registry reuses the
-  // hardcoded agent objects. Compat is a separate input to the same ID map.
-  const lists = values.filter(value => Array.isArray(value) &&
-    !value.every(item => typeof item === "string"));
+  // Only the exclusion list may contain strings. Never discard an empty
+  // export or a second string list as if it were another exclusion list.
+  const arrays = values.filter(Array.isArray);
+  const lists = arrays.filter(list => !list.every(item => typeof item === "string"));
+  if (arrays.some(list => !list.length) || arrays.length - lists.length > 1) {
+    throw new Error("Malformed registry export: empty list or multiple string lists");
+  }
   if (!lists.length) return;
   for (const list of lists) {
     if (!list.every(agent => typeof agent?.id === "string" && agent.id && agent.version && agent.distribution)) {
@@ -157,14 +160,16 @@ async function loadNpmCacheHelper(bundles, resolvedSetting) {
     throw new Error(`Expected one withLodyNpmCacheForNpx declaration, found ${declarations.length}`);
   }
   const { file, source } = declarations[0];
-  const wired = /withLodyNpmCacheForNpx\s*\([\s\S]{0,200}?withDefaultAcpPathEntries\s*\(\s*mergeACPProcessEnv\s*\(/;
+  const helperSource = bundles.runner.includes(file) ? "acp-runner" : bundles.start.includes(file) ? "start" : "setting";
+  // The nested environment pipeline must be the second argument of this call.
+  const wired = /\bwithLodyNpmCacheForNpx\s*\(\s*[\w$]+(?:\.[\w$]+)*\s*,\s*withDefaultAcpPathEntries\s*\(\s*mergeACPProcessEnv\s*\(/;
   // Older setting bundles export the helper for use by the startup bundle.
   const exported = bundles.setting.includes(file) && typeof resolvedSetting.withLodyNpmCacheForNpx === "function";
   const launchSources = exported ? sources : declarations;
   if (!launchSources.some(bundle => wired.test(bundle.source))) {
     throw new Error(`Lody ${file} no longer applies withLodyNpmCacheForNpx to ACP launch env`);
   }
-  if (exported) return resolvedSetting.withLodyNpmCacheForNpx;
+  if (exported) return { helperSource, withLodyNpmCacheForNpx: resolvedSetting.withLodyNpmCacheForNpx };
   const getLodyDataDir = await loadBundle(
     bundles.dir, bundles.installationProfile, installationProfileExport, "getLodyDataDir export",
   );
@@ -179,7 +184,7 @@ async function loadNpmCacheHelper(bundles, resolvedSetting) {
   if (typeof fn !== "function") {
     throw new Error(`Failed to instantiate withLodyNpmCacheForNpx from ${file}`);
   }
-  return fn;
+  return { helperSource, withLodyNpmCacheForNpx: fn };
 }
 
 function seedBinary(manager, root, agent) {
@@ -206,7 +211,10 @@ async function probe(bundles, dataDir) {
     resolveACPProcessLaunch, resolveACPProcessLaunchAsync, getAcpBinaryManager,
     withDefaultAcpPathEntries, mergeACPProcessEnv,
   } = resolvedSetting;
-  const withLodyNpmCacheForNpx = await loadNpmCacheHelper(bundles, resolvedSetting);
+  const { helperSource, withLodyNpmCacheForNpx } = await loadNpmCacheHelper(bundles, resolvedSetting);
+  if (helperSource === "acp-runner" && !compat.length) {
+    throw new Error("Missing compat registry export for acp-runner layout");
+  }
 
   const manager = getAcpBinaryManager();
   manager.fetchImpl = () => { throw new Error("network download forbidden in tests"); };
@@ -246,7 +254,7 @@ async function probe(bundles, dataDir) {
     },
   });
   return {
-    lodyCliDir: bundles.dir, registryCount: registry.length, counts, agents, compatAgents, customProbe,
+    lodyCliDir: bundles.dir, helperSource, registryCount: registry.length, counts, agents, compatAgents, customProbe,
     platform: process.platform, arch: process.arch,
   };
 }

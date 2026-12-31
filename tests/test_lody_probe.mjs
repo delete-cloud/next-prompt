@@ -73,6 +73,7 @@ export { withLodyNpmCacheForNpx as w };
     }
     assert.equal(result.status, 0, result.stderr);
     const data = JSON.parse(result.stdout);
+    assert.equal(data.helperSource, owner);
     assert.equal(data.registryCount, 2);
     assert.deepEqual(data.counts, { binary: 0, npx: 2, uvx: 0, local: 0 });
     assert.deepEqual(data.agents.map(a => a.id), ["one", "two"]);
@@ -93,6 +94,9 @@ export { withLodyNpmCacheForNpx as w };
 run({ owner: "setting" });
 run({ owner: "start" });
 run({ owner: "acp-runner", extra: compat });
+run({ owner: "acp-runner", extra: "export const compat = [];", error: /Malformed registry/ });
+run({ owner: "acp-runner", extra: 'export const compat = ["a","b","c","d","e","f"];', error: /Malformed registry/ });
+run({ owner: "acp-runner", error: /Missing compat/ });
 run({ extra: 'export const compat = [agent("one")];', error: /Duplicate.*one/ });
 run({ extra: 'export const compat = [agent("three"), agent("three")];', error: /Duplicate.*three/ });
 run({ extra: 'export const compat = [agent("three"), {}];', error: /Malformed registry/ });
@@ -100,4 +104,8 @@ run({ extra: 'export const other = [...hardcoded, agent("other")];', error: /Exp
 run({ owner: "acp-runner", duplicate: true, error: /Expected one.*withLodyNpmCacheForNpx/ });
 run({ owner: "acp-runner", runner: helper.replace("const NPX_COMMAND_NAMES", "const OTHER"), error: /Expected declaration of NPX_COMMAND_NAMES/ });
 run({ owner: "acp-runner", wired: false, error: /no longer applies/ });
-console.log("ok   [probe] rejects duplicate IDs, ambiguous exports and broken wiring");
+run({ owner: "acp-runner", extra: compat, wired: false, runner: helper + `
+withLodyNpmCacheForNpx(cmd, env);
+const startup = withDefaultAcpPathEntries(mergeACPProcessEnv(launch, base), id);
+`, error: /no longer applies/ });
+console.log("ok   [probe] rejects missing or malformed compat, duplicate IDs, ambiguous exports and broken wiring");

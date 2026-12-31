@@ -460,7 +460,7 @@ def run_matrix(repo, sandbox, probe, checks):
         with checks.case(LODY, f"{agent['id']}: exact {agent['kind']} launch spec and environment"):
             verify_launch(agent, probe, sandbox)
     compat = probe["compatAgents"]
-    if compat:
+    if probe["helperSource"] == "acp-runner" or compat:
         with checks.case(LODY, "six unique compat IDs disjoint from the regular registry"):
             ids = [agent["id"] for agent in compat]
             assert len(ids) == len(COMPAT) and set(ids) == set(COMPAT), ids
