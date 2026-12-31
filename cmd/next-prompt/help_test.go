@@ -18,7 +18,7 @@ var helpGroups = []struct{ title, names string }{
 	{"Setup & Integrations", "setup ui install uninstall status doctor"},
 	{"Daily Controls", "on off native last paste notify"},
 	{"Models & History", "model models judge probe history seed"},
-	{"Evaluation & Maintenance", "report replay ignore prune version update"},
+	{"Evaluation & Maintenance", "report experience replay ignore prune version update"},
 	{"Host Adapters & Internal", "hook worker turn-start turn accepted acp-shim np-acp claude-shim"},
 }
 
@@ -86,7 +86,7 @@ func TestCommandFlagSets(t *testing.T) {
 		"setup":   "api-key api-key-env api-key-stdin base-url clear-api-key dual-auth force install model no-probe protocol provider",
 		"install": "only refresh", "uninstall": "only", "status": "json", "doctor": "days probe",
 		"last": "json max-age source terminal", "paste": "clipboard-only max-age source terminal", "models": "all json provider", "probe": "runs", "seed": "days",
-		"report": "all days judge show", "replay": "days judge limit models run scope show since", "ignore": "reason", "prune": "days dry-run", "version": "check", "update": "apply check json",
+		"report": "all days judge show", "experience": "days html split", "replay": "days judge limit models run scope show since", "ignore": "reason", "prune": "days dry-run", "version": "check", "update": "apply check json",
 		"hook": "event marker source", "accepted": "source via", "acp-shim": "always real runner source", "np-acp": "source", "ui": "no-open port",
 	}
 	for _, group := range groups {
@@ -100,7 +100,7 @@ func TestCommandFlagSets(t *testing.T) {
 			}
 		}
 	}
-	for _, args := range [][]string{{"help", "unknown"}, {"unknown"}, {"help", "setup", "extra"}, {"last", "--days", "3"}, {"last", "--clipboard-only"}, {"paste", "--json"}, {"model", "--provider", "custom"}, {"version", "--all"}, {"update", "--all"}, {"update", "--check", "--apply"}, {"uninstall", "--refresh"}, {"status", "--probe"}, {"report", "--limit", "1"}, {"setup", "--bogus"}, {"replay", "--show=15"}} {
+	for _, args := range [][]string{{"help", "unknown"}, {"unknown"}, {"help", "setup", "extra"}, {"last", "--days", "3"}, {"last", "--clipboard-only"}, {"paste", "--json"}, {"model", "--provider", "custom"}, {"version", "--all"}, {"update", "--all"}, {"update", "--check", "--apply"}, {"uninstall", "--refresh"}, {"status", "--probe"}, {"report", "--limit", "1"}, {"experience", "--split", "bad"}, {"experience", "--html="}, {"setup", "--bogus"}, {"replay", "--show=15"}} {
 		if code, out := runRuntimeCLI(t, args...); code != 2 || out == "" {
 			t.Errorf("%q = %d, %q", args, code, out)
 		}
@@ -315,5 +315,41 @@ func TestGoreleaserArchiveIncludesDocsAndAssets(t *testing.T) {
 		if matched[want] > 1 {
 			t.Errorf(".goreleaser.yaml archives.files matched %q %d times (overlapping globs: %v)", want, matched[want], patterns)
 		}
+	}
+}
+
+func TestExperienceReadOnlyCLI(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("NEXT_PROMPT_HOME", dir)
+	log := filepath.Join(dir, "events.jsonl")
+	ignored := filepath.Join(dir, "ignored.json")
+	data := `{"kind":"stop","stop_id":"a","sid":"excluded","ts":1}
+{"kind":"stop","stop_id":"b","sid":"kept","ts":1}
+{"kind":"prediction","stop_id":"b","filter":"none","ts":2}
+`
+	files := map[string]string{log: data, ignored: `{"v":1,"sids":["excluded"]}`}
+	for path, body := range files {
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	html := filepath.Join(t.TempDir(), "out.html")
+	code, out := runRuntimeCLI(t, "experience", "--days", "100000", "--split", "2025-01-01T00:00:00Z", "--html", html)
+	if code != 0 || !strings.Contains(out, "Stops 1 -> prediction 1") || !strings.Contains(out, "before/unversioned") {
+		t.Fatalf("experience (%d) %s", code, out)
+	}
+	if b, err := os.ReadFile(html); err != nil || !strings.Contains(string(b), "silence/none") {
+		t.Fatalf("export: %v", err)
+	}
+	if code, _ := runRuntimeCLI(t, "experience", "--html", log); code != 1 {
+		t.Fatalf("log overwrite exit %d", code)
+	}
+	for path, body := range files {
+		if b, err := os.ReadFile(path); err != nil || string(b) != body {
+			t.Fatalf("changed %s: %v", path, err)
+		}
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != len(files) {
+		t.Fatalf("unexpected writes %v, %v", entries, err)
 	}
 }
