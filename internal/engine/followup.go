@@ -29,13 +29,15 @@ var (
 			`do\s+i\s+have\s+(?:your\s+)?(?:approval|permission|authorization)|i\s+can\s+(?:help|assist)|` +
 			`is\s+it\s+ok(?:ay)?\s+to|(?:want|need)\s+me|anything\s+else|any\s+other\s+questions)\b`)
 
-	// Match a command at the head of a request or a separate directive.
-	// A bare "and" also joins verbs inside explanations ("how to stop and restart").
+	// A command can start a request or follow a clause boundary. Require
+	// an argument or end of question after the verb, not a list separator.
+	englishRequest   = regexp.MustCompile(`(?i)^` + englishModal + ` (?:you|we) `)
 	englishActionAsk = regexp.MustCompile(
-		`(?i)(?:^` + englishModal + ` (?:you|we) |(?:, *(?:and )?(?:then )?|\band then ))` +
-			`(?:(?:please|now|just|also|directly|go ahead and) )*` + englishChange + `\b`)
+		`(?i)(?:^|(?:, *(?:and )?|\band )(?:then )?)` +
+			`(?:(?:please|first|safely|now|just|also|directly|go ahead and) )*` + englishChange + `(?: |[?？]$)`)
+	englishInfinitive = regexp.MustCompile(`(?i)\bhow to ` + englishChange + `$`)
 	englishPassiveAsk = regexp.MustCompile(
-		`(?i)^` + englishModal + ` [\w.-]+(?: [\w.-]+){0,5} be (?:deleted|removed|dropped|destroyed|wiped|purged|deployed|released|` +
+		`(?i)^(?:can(?:'t)?|could(?:n't)?) [\w.-]+(?: [\w.-]+){0,5} be (?:deleted|removed|dropped|destroyed|wiped|purged|deployed|released|` +
 			`published|pushed|merged|disabled|uninstalled|stopped|killed|restarted|executed|applied)\b`)
 
 	englishStop   = regexp.MustCompile(`^(?:the|an|and|or|but|if|then|than|as|of|on|in|at|by|from|to|for|with|about|into|this|that|these|those|it|its|you|your|we|our|me|my|they|them|their|there|be|been|being|had|should|would|may|might|not|no|so|still|also|just|now|next|more|other|some|all|work|done|ready)$`)
@@ -90,8 +92,18 @@ func isEnglishFollowup(t, assistant string) bool {
 	t = strings.Join(strings.Fields(normalizeApostrophes(t)), " ")
 	if strings.TrimSpace(assistant) == "" || !englishInquiry.MatchString(t) ||
 		agentOffer.MatchString(t) || englishOffer.MatchString(t) ||
-		englishActionAsk.MatchString(t) || englishPassiveAsk.MatchString(t) || len(word.FindAllStringIndex(t, 4)) < 4 {
+		englishPassiveAsk.MatchString(t) || len(word.FindAllStringIndex(t, 4)) < 4 {
 		return false
+	}
+	if prefix := englishRequest.FindStringIndex(t); prefix != nil {
+		request := t[prefix[1]:]
+		for _, action := range englishActionAsk.FindAllStringIndex(request, -1) {
+			// "how to stop and then restart" coordinates infinitives, whereas
+			// "check the index and delete it" requests two independent actions.
+			if request[action[0]] == ',' || !englishInfinitive.MatchString(strings.TrimSpace(request[:action[0]])) {
+				return false
+			}
+		}
 	}
 	terms := topicToken.FindAllString(strings.ToLower(t), -1)
 	for _, tok := range topicToken.FindAllString(strings.ToLower(stripURLs(assistant)), -1) {

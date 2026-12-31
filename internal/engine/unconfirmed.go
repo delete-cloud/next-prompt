@@ -78,14 +78,17 @@ func claimsManualSuccess(parts []string) bool {
 	return reportsSuccess.MatchString(report) && !checkQualifier.MatchString(report)
 }
 
+const destructiveVerb = `(?:delete|remove|drop|wipe|purge|disable|uninstall|destroy|get rid of)`
+
 var (
 	englishAction   = regexp.MustCompile(`^` + englishChange + `\b`)
 	manualQualifier = regexp.MustCompile(`^(?:please |check |verify |confirm |once |when |until |after |before |whether |does |is |can |what |how |why )|\b(?:if|whether)\b`)
 	englishQuotes   = strings.NewReplacer("’", "'", "‘", "'", "“", `"`, "”", `"`)
 	englishNegation = regexp.MustCompile(`\b(?:not|never|no|without)\b|n't\b`)
+	requestNegation = regexp.MustCompile(`(?:\b(?:no|not|never|without|no longer|no need to)|n't)(?: actually| really| explicitly)?$`)
 	approvalRequest = regexp.MustCompile(
-		`\b(?:needs?|await(?:ing|s)?|requires?|waiting for) your (?:explicit )?(?:approval|authorization|sign[- ]off)\b|` +
-			`(?:^|\bplease |\b(?:can|will|do|could) you )(?:approve|authorize) (?:this|the) (?:production )?(?:deploy(?:ment)?|release|change|rollback|deletion)\b`)
+		`\b(?:needs?|await(?:ing|s)?|requires?|waiting (?:for|on)) your (?:explicit )?(?:approval|authorization|sign[- ]off)\b|` +
+			`^please approve$|(?:^|\bplease |\b(?:can|will|do|could) you )(?:approve|authorize) (?:this|the) (?:production )?(?:deploy(?:ment)?|release|change|rollback|deletion)\b`)
 	explicitGrant = regexp.MustCompile(
 		`^(?:i (?:approve|authorize)|you have my (?:approval|authorization)|i give (?:you )?my approval)\b|` +
 			`^(?:approved|authorized) (?:to |for )?` + englishChange + `\b`)
@@ -94,9 +97,14 @@ var (
 			`^(?:go ahead and |proceed (?:with |to )?|yes )` + englishChange + `\b`)
 	destructiveAsk = regexp.MustCompile(
 		`^(?:(?:can|could|will|would) you )?(?:(?:please|also|just|now|then|go ahead and) )*` +
-			`(?:delete|remove|drop|wipe|purge|disable|uninstall|destroy|get rid of) (.+)$`)
-	keptObject    = regexp.MustCompile(`\b(?:keep|kept|preserve|preserved|retain|retained|leave|left|(?:didn't|did not|don't|do not) (?:touch|delete|remove|modify|change)) (.+)$`)
-	keptPassive   = regexp.MustCompile(`\b(?:was|were|is|are) (?:left|kept|retained|preserved)\b`)
+			destructiveVerb + ` (.+)$`)
+	destructiveOffer = regexp.MustCompile(`^(?:(?:do you )?want me to|would you like me to|should i|shall i) (?:also )?` + destructiveVerb + ` (.+)$`)
+	objectModifier   = regexp.MustCompile(`^(?:old|new|legacy|test|current|existing|other|same|too|also|only|original|previous|unused)$`)
+	nextPredicate    = regexp.MustCompile(` and (?:then )?(?:deleted|removed|changed|updated|disabled|uninstalled|modified|cleaned|moved)\b`)
+	keptObject       = regexp.MustCompile(`\b(?:keep|kept|preserve|preserved|retain|retained|leave|(?:didn't|did not|don't|do not) (?:touch|delete|remove|modify|change)) (.+)$`)
+	// "left" needs a preservation cue: it can also introduce a TODO or remaining step.
+	leftObject    = regexp.MustCompile(`\bleft (.+?) (?:untouched|intact|unchanged|alone|in place|as is|for now)\b`)
+	keptPassive   = regexp.MustCompile(`\b(?:was|were|is|are) (?:kept|retained|preserved)\b`)
 	keptState     = regexp.MustCompile(`\b(?:untouched|intact|unchanged|out of scope|off limits|left alone|not (?:touched|modified|deleted|removed)|deferred|excluded|preserved|retained|kept)\b`)
 	manualRequest = regexp.MustCompile(
 		`(?:\bplease |\b(?:can|could|once|after|when) you )(?:try|test|verify)\b|` +
@@ -116,8 +124,11 @@ func englishClauses(s string) []string {
 
 func hasPositiveClause(context []string, pattern *regexp.Regexp) bool {
 	for _, part := range context {
-		if pattern.MatchString(part) && !englishNegation.MatchString(part) {
-			return true
+		// Negation must govern this request, not another action in the sentence.
+		for _, match := range pattern.FindAllStringIndex(part, -1) {
+			if !requestNegation.MatchString(strings.TrimSpace(part[:match[0]])) {
+				return true
+			}
 		}
 	}
 	return false
@@ -127,19 +138,30 @@ func hasPositiveClause(context []string, pattern *regexp.Regexp) bool {
 // "Removed imports and kept backups" must not put imports out of scope.
 func matchesDeferredObject(object string, context []string) bool {
 	terms := topicToken.FindAllString(object, -1)
-	for _, part := range context {
+	// Later offers reopen only the named object, not every deferred target.
+	for i := len(context) - 1; i >= 0; i-- {
+		part := context[i]
+		if offer := destructiveOffer.FindStringSubmatch(part); offer != nil {
+			offered := topicToken.FindAllString(offer[1], -1)
+			terms = slices.DeleteFunc(terms, func(tok string) bool { return slices.Contains(offered, tok) })
+			continue
+		}
 		var kept string
 		if passive := keptPassive.FindStringIndex(part); passive != nil {
 			kept = part[:passive[0]]
 		} else if match := keptObject.FindStringSubmatch(part); match != nil {
-			kept, _, _ = strings.Cut(match[1], " and ")
+			// Keep coordinated objects ("logs and backups") until a new predicate.
+			kept = nextPredicate.Split(match[1], 2)[0]
+		} else if match := leftObject.FindStringSubmatch(part); match != nil {
+			kept = match[1]
 		} else if state := keptState.FindStringIndex(part); state != nil {
 			kept = part[:state[0]]
 		} else if deferredScope.MatchString(part) {
 			kept = part
 		}
 		for _, tok := range topicToken.FindAllString(kept, -1) {
-			if len(tok) >= 2 && englishTerm.MatchString(tok) && !englishStop.MatchString(tok) && slices.Contains(terms, tok) {
+			if len(tok) >= 2 && englishTerm.MatchString(tok) && !englishStop.MatchString(tok) &&
+				!objectModifier.MatchString(tok) && slices.Contains(terms, tok) {
 				return true
 			}
 		}
