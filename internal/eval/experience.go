@@ -86,27 +86,34 @@ var (
 		"不得不", " ", "没问题", " ", "能不能", " ",
 	)
 	negation      = regexp.MustCompile(`(?i)不|别|没|禁止|无需|取消|勿|莫|\b(?:no|not|never|without|cannot|[a-z]+n['’]t)\b`)
-	clauseBreak   = regexp.MustCompile(`[,。;!?、\n]+`)
-	meaningTokens = regexp.MustCompile(`第[一二三四五六七八九十两0-9]+|(?:方案|选项|步骤)\s*[一二三四五六七八九十两A-Za-z0-9]+|` +
-		`[一二三四五六七八九十两0-9]+(?:次|个|步|条)|(?i:\boption\s+[a-z0-9]+)|\pN+(?:[.,]\pN+)*|[\pS#%&*/@_!<>=:~-]+`)
+	meaningTokens = regexp.MustCompile(`第\s*[一二三四五六七八九十两0-9]+|(?:方案|选项|步骤)\s*[一二三四五六七八九十两a-z0-9]+|` +
+		`[一二三四五六七八九十两0-9]+\s*(?:次|个|步|条)|\boption\s+[a-z0-9]+|\pN+(?:[.,]\pN+)*|!=|:=|::|[\pS#%&*/@_<>=~-]+`)
 )
 
-// Record the clause index of each negation, including repeated negations.
-func negativeClauses(s string) []int {
-	var positions []int
-	for i, clause := range clauseBreak.Split(s, -1) {
-		for range negation.FindAllStringIndex(nonNegatives.Replace(clause), -1) {
-			positions = append(positions, i)
-		}
+// Keep one short target per negation so punctuation and introductory
+// phrases can change without moving the apparent scope of a negation.
+func negativeTargets(s string) []string {
+	s = nonNegatives.Replace(s)
+	var targets []string
+	for _, match := range negation.FindAllStringIndex(s, -1) {
+		targets = append(targets, store.RunePrefix(engine.ComparablePrompt(s[match[1]:]), 3))
 	}
-	return positions
+	return targets
+}
+
+func reversalTokens(s string) []string {
+	tokens := meaningTokens.FindAllString(s, -1)
+	for i, token := range tokens {
+		tokens[i] = strings.Join(strings.Fields(token), "")
+	}
+	return tokens
 }
 
 func reversalFlag(a, b string) bool {
 	normalize := func(s string) string {
 		s = strings.ReplaceAll(norm.NFKC.String(s), "−", "-")
 		s = strings.ReplaceAll(s, "`", "")
-		return strings.TrimRight(strings.TrimSpace(s), "!~")
+		return strings.TrimRight(strings.ToLower(s), " \t\r\n.,。!?;:、~")
 	}
 	a, b = normalize(a), normalize(b)
 	// A single inserted 别 can straddle a word boundary (e.g. 分区 + 别删).
@@ -122,8 +129,8 @@ func reversalFlag(a, b string) bool {
 			}
 		}
 	}
-	return !slices.Equal(negativeClauses(a), negativeClauses(b)) ||
-		!slices.Equal(meaningTokens.FindAllString(a, -1), meaningTokens.FindAllString(b, -1))
+	return !slices.Equal(negativeTargets(a), negativeTargets(b)) ||
+		!slices.Equal(reversalTokens(a), reversalTokens(b))
 }
 
 // RecordTurnEnd appends a backfill and its stop together. It does not
