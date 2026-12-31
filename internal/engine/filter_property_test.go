@@ -77,7 +77,8 @@ func FuzzFilterReasonClosedSet(f *testing.F) {
 	f.Add("A", "选 A 还是 B？")
 	reasons := map[string]bool{"": true, "empty": true, "none": true, "meta": true, "formatting": true, "label": true,
 		"error_text": true, "too_long": true, "too_few_words": true, "multi_sentence": true, "question": true,
-		"evaluative": true, "agent_voice": true, "empty_wait": true, "self_action": true}
+		"evaluative": true, "agent_voice": true, "empty_wait": true, "self_action": true,
+		"implied_approval": true, "scope_expansion": true, "unverified_result": true}
 	f.Fuzz(func(t *testing.T, text, assistant string) {
 		got := FilterReason(text, assistant)
 		if !reasons[got] {

@@ -74,6 +74,8 @@
 
 ### 4.1 上下文段落（`context.go`）
 
+空输入框的下一步建议（`prompt.go`）优先贴合用户原意。若回答中缺少影响决策的信息，可用用户口吻点名追问影响、风险、依据、边界条件或兼容性。若可能漏掉前置条件，可提出有本轮依据的只读核查。风格样本只供模仿措辞，不能作为同意的依据。禁止代授权高风险操作、擅自扩大删改范围、虚构手动验证结果、空泛反问、助手口吻和寒暄。只写一句（最多 12 个英文词或 30 个汉字），没有合适建议时输出 `<next>NONE</next>`。生成约束与下游启发式过滤都不能替代实际授权。
+
 按前缀稳定度从静到动分两段拼装，以最大化 LLM KV Cache 命中率：
 - **稳定前缀（`CacheBlocks` / `CachePrefix`；仅当 `provider == "anthropic"`（Anthropic 官方 `messages` 协议）时按块独立发送并在末块附加 `cache_control: {"type": "ephemeral"}`，利用 20-block lookback 实现增量命中；通用的 `custom` + `protocol: "messages"` 网关不会附加 `cache_control`）**：
   - `<style_samples>`：最多 25 条去重短消息（不足时由 `style_seed.json` 补齐）；在存在至少 5 条当日零点前的样本时按本地自然日冻结，使同一天内跨会话共享全局前缀；处于热锚点跑道内的活跃会话通过 `prefix_style_day` 跨午夜延续同一份快照，避免深夜打穿 KV 缓存。
@@ -83,7 +85,7 @@
   - 末尾单行输出约束 `Reply with <next>…</next> only.`。
 - OpenAI / Magpie 的 `chat` 与 `responses` 请求附带按会话 ID 生成的 `prompt_cache_key` 以提升集群路由粘性。
 
-### 4.2 输出清洗与过滤（`filter.go` + `wait.go`）
+### 4.2 输出清洗与过滤（`filter.go`、`followup.go`、`unconfirmed.go`、`wait.go`）
 
 提取最后一个 `<next>...</next>` 内容并剥离成对引号后，依次检查以下过滤规则（命中即抑制展示并记录 `filter`）：
 - `empty` / `truncated` / `no_model` / `daily_cap` / `shadow_cap` / `inter_agent`（Lody agent 间派发消息自动跳过，不调用模型）
@@ -94,9 +96,13 @@
 - `error_text`（含 `api error` / `prompt is too long` / `request timed out` 等）
 - `too_long`（超过 100 字符或 `words*5 + cjk*2 > 60`）
 - `too_few_words`（无 CJK 字符、少于 2 个英文词、非 `/` 命令、不在 `allowedSingle` 白名单，且非助手明确给出选项后的单字母/数字回复）
-- `multi_sentence` / `question`（放行带问号的试探性猜测与委婉指令） / `evaluative` / `agent_voice`（精确区分助手汇报口吻与用户状态陈述）
+- `multi_sentence` / `question`（保留试探性猜测、委婉指令。具体追问要求上轮回答非空且未命中助手反问特征，通过后仍需接受后续检查。）
+  - 中文单句至少含 6 个 CJK 字符，询问具体影响、依据、办法或兼容性等，并与上轮回答有共同词语或指向列出的事项。
+  - 英文单句（无 CJK 字符）至少 4 词，以 `what`、`why`、`which`、`can`、`any` 等疑问词或助动词开头，与去除 URL 的上轮回答至少共享一个英文实词或标识符（忽略大小写，排除常见停用词、纯数字和单字符）。
+- `evaluative` / `agent_voice`（区分助手汇报口吻与用户状态陈述）
 - `empty_wait`（纯等待话术，除非助手最后在发问）
 - `self_action`（用户宣告自己去做的动作，除非助手最后在发问）
+- `implied_approval`（代用户同意操作或在待授权时直接确认）、`scope_expansion`（把暂缓的对象一并删改）、`unverified_result`（需要用户验证时提前声称成功）。这些规则仅按文本线索抑制建议，不能证明已获授权或已验证。
 - `style_copy`（原样照抄了某条风格样本，而且其中的仓库、分支、主机、编号或英文里程碑（如 `Phase G`、`PR #14`、`3.1.2`）等标识符在当前会话上下文里从未出现；`继续`、`push 并开 PR`、`再跑 10 次` 这类通用回复不受影响）
 
 ---
