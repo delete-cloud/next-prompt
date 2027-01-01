@@ -75,6 +75,16 @@ LOCAL = {
     "opencode": ("opencode", ["acp"]),
     "stakpak": ("stakpak", ["acp"]),
 }
+# Nightly resolves these legacy IDs alongside the regular 39 but does not
+# advertise them in the registry. Keep them out of the install/exec matrix.
+COMPAT = {
+    "pi-acp": ("npx", "pi-acp", []),
+    "kimi": ("local", "kimi", ["acp"]),
+    "kimi-code": ("local", "kimi", ["acp"]),
+    "dimcode": ("npx", "dimcode", ["acp"]),
+    "minimax-code": ("npx", "@minimax-ai/code-acp", ["acp"]),
+    "devin": ("binary", "bin/devin", ["acp"]),
+}
 REGISTRY_ENV = {
     "auggie": {"AUGMENT_DISABLE_AUTO_UPDATE": "1"},
     "factory-droid": {"DROID_DISABLE_AUTO_UPDATE": "true", "FACTORY_DROID_AUTO_UPDATE_ENABLED": "false"},
@@ -347,33 +357,36 @@ def verify_registry(probe):
             and not any(diff.values())), f"expected 39 {counts}; got {probe['registryCount']} {probe['counts']}; {diff}"
 
 
-def verify_launch(agent, probe, sandbox):
+def verify_launch(agent, probe, sandbox, compat=False):
     agent_id, kind, version = agent["id"], agent["kind"], agent["version"]
+    if compat:
+        expected_kind, command, args = COMPAT[agent_id]
+        assert kind == expected_kind, (agent_id, kind, expected_kind)
+    elif kind == "uvx":
+        command, args = "uvx", [f"fast-agent-acp=={version}", "-x"]
+    else:
+        command, args = {"binary": BINARY, "npx": NPX, "local": LOCAL}[kind][agent_id]
     expected_env = dict(sandbox.env, **REGISTRY_ENV.get(agent_id, {}))
     expected_env["PATH"] = os.pathsep.join(map(str, [*sandbox.home_paths, sandbox.path]))
+    if agent_id in {"kimi", "kimi-code"}:
+        expected_env["PATH"] = str(sandbox.home / ".kimi-code/bin") + os.pathsep + expected_env["PATH"]
     if os.environ.get("LODY_CLI_DIR"):
         expected_env["LODY_CLI_DIR"] = os.environ["LODY_CLI_DIR"]
     if kind == "binary":
-        pattern, args = BINARY[agent_id]
         platform = {"win32": "windows"}.get(probe["platform"], probe["platform"])
         arch = {"arm64": "aarch64", "x64": "x86_64"}[probe["arch"]]
         root = sandbox.lody / "acp-bin" / agent_id / version / f"{platform}-{arch}"
-        paths = list(root.glob(pattern))
+        paths = list(root.glob(command))
         assert len(paths) == 1 and paths[0].is_file(), paths
         command = str(paths[0])
     elif kind == "npx":
-        command = "npx"
-        package, tail = NPX[agent_id]
+        package, command = command, "npx"
         prefix = []
         if agent_id == "claude-p":
             package += f"-{probe['platform']}-{probe['arch']}"
             prefix = ["--registry=https://registry.npmjs.org/"]
-        args = [*prefix, "--prefer-offline", "-y", f"{package}@{version}", *tail]
+        args = [*prefix, "--prefer-offline", "-y", f"{package}@{version}", *args]
         expected_env.update({key: str(sandbox.cache) for key in CACHE_KEYS})
-    elif kind == "uvx":
-        command, args = "uvx", [f"fast-agent-acp=={version}", "-x"]
-    else:
-        command, args = LOCAL[agent_id]
     assert (agent["command"], agent["args"]) == (command, args), (
         f"expected {[command, *args]!r}, got {[agent['command'], *agent['args']]!r}"
     )
@@ -446,6 +459,15 @@ def run_matrix(repo, sandbox, probe, checks):
     for agent in agents:
         with checks.case(LODY, f"{agent['id']}: exact {agent['kind']} launch spec and environment"):
             verify_launch(agent, probe, sandbox)
+    compat = probe["compatAgents"]
+    if probe["helperSource"] == "acp-runner" or compat:
+        with checks.case(LODY, "six unique compat IDs disjoint from the regular registry"):
+            ids = [agent["id"] for agent in compat]
+            assert len(ids) == len(COMPAT) and set(ids) == set(COMPAT), ids
+            assert set(ids).isdisjoint(agent["id"] for agent in agents), ids
+        for agent in compat:
+            with checks.case(LODY, f"compat {agent['id']}: exact {agent['kind']} launch spec and environment"):
+                verify_launch(agent, probe, sandbox, compat=True)
     if checks.failures:
         return
 
