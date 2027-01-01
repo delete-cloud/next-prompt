@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/delete-cloud/next-prompt/internal/engine"
 	"github.com/delete-cloud/next-prompt/internal/eval"
@@ -196,6 +197,28 @@ func reportCommand(f *flag.FlagSet) invocation {
 		}
 		return eval.ValidateNonNegativeInt("show", *show)
 	}, run: func(a store.App, _ []string) (int, error) { return 0, eval.Report(a, *days, *show, *all, *judge) }}
+}
+
+func experienceCommand(f *flag.FlagSet) invocation {
+	days := f.Float64("days", 7, "days of stops to include")
+	html := f.String("html", "", "export anonymous aggregates to a new HTML file")
+	cut := f.String("split", "", "split each filter version by stop time (RFC3339)")
+	var split time.Time
+	return invocation{validate: func([]string) error {
+		if setFlag(f, "split") {
+			t, err := time.Parse(time.RFC3339, *cut)
+			if err != nil || t.IsZero() {
+				return errors.New("--split requires an RFC3339 timestamp")
+			}
+			split = t
+		}
+		if setFlag(f, "html") && strings.TrimSpace(*html) == "" {
+			return errors.New("--html requires a path")
+		}
+		return eval.ValidatePositiveDays(*days)
+	}, run: func(a store.App, _ []string) (int, error) {
+		return 0, eval.Experience(a, *days, split, *html)
+	}}
 }
 
 func replayCommand(flags *flag.FlagSet) invocation {

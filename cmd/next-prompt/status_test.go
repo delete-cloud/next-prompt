@@ -123,8 +123,8 @@ func TestMainFlagValidationHistoryAndHelpUsage(t *testing.T) {
 	t.Setenv("NEXT_PROMPT_HOME", a.Data)
 	t.Setenv("HOME", a.Home)
 
-	// 1. Positive-finite --days across prune, doctor, report, seed, replay.
-	for _, cmd := range []string{"prune", "doctor", "report", "seed", "replay"} {
+	// 1. Positive-finite --days across prune, doctor, report, experience, seed, replay.
+	for _, cmd := range []string{"prune", "doctor", "report", "experience", "seed", "replay"} {
 		for _, bad := range []string{"0", "-5", "NaN", "Inf", "-Inf"} {
 			args := []string{cmd, "--days", bad}
 			if cmd == "replay" {

@@ -49,6 +49,7 @@ var groups = []commandGroup{
 	}},
 	{"Evaluation & Maintenance", []command{
 		{"report", "[options]", "Summarize prediction accuracy, usage and acceptance.", "report --days 14 --show 10", reportCommand},
+		{"experience", "[options]", "Review handoff, text matches, fallback, latency and filters offline.", "experience --days 14 --html experience.html", experienceCommand},
 		{"replay", "(--models <a,b> | --run <name>) [options]", "Compare models on past turns or inspect a saved run.", "replay --models openai:gpt-4o-mini,openai:gpt-4o --limit 10", replayCommand},
 		{"ignore", "[options] <session-id>...", "Exclude sessions from style samples and evaluation.", "ignore --reason demo 3f4b2a", ignoreCommand},
 		{"prune", "[options]", "Compact old events while preserving ignore records.", "prune --days 90 --dry-run", pruneCommand},
