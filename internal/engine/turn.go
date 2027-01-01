@@ -20,6 +20,8 @@ import (
 
 var ErrStaleDelivery = errors.New("stale delivery")
 
+const filterVersion = "r4"
+
 func stopID(source, sid string, ts float64) string {
 	return store.SHA1Hex(fmt.Sprintf("%s|%s|%f", source, sid, ts))[:16]
 }
@@ -314,7 +316,8 @@ func SuggestWithPrior(a store.App, ctx context.Context, stop store.Record, cfg s
 		recordHerdrClear(a, HerdrTerminalID(stop["host"]), source, sid, nil)
 		return nil
 	}
-	base := store.Record{"v": 1, "kind": "prediction", "stop_id": stop["stop_id"], "source": source, "sid": sid}
+	base := store.Record{"v": 1, "kind": "prediction", "filter_version": filterVersion,
+		"stop_id": stop["stop_id"], "source": source, "sid": sid}
 	if mode == DeliveryShadow {
 		base["shadow"] = true
 	}

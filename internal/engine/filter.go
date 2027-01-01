@@ -297,7 +297,7 @@ func FilterReason(t, assistant string) string {
 		return "too_few_words"
 	case hasMultipleSentences(t):
 		return "multi_sentence"
-	case isFilteredQuestion(t, cjkCount):
+	case isFilteredQuestion(t, cjkCount) && !isDetailFollowup(t, assistant, cjkCount):
 		return "question"
 	case evaluative.MatchString(norm):
 		return "evaluative"
@@ -308,7 +308,7 @@ func FilterReason(t, assistant string) string {
 	case isSelfAction(t) && !agentAsks(assistant):
 		return "self_action"
 	default:
-		return ""
+		return unconfirmedAction(t, assistant)
 	}
 }
 

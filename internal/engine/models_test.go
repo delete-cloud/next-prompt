@@ -227,6 +227,70 @@ func TestPredictionFallbackUsageAndTruncation(t *testing.T) {
 	}
 }
 
+func TestPredictionTimingEvents(t *testing.T) {
+	testutil.ClearModelEnv(t)
+	const delay = 20 * time.Millisecond
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ Model string }
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		if req.Model == "slow" {
+			time.Sleep(delay)
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprint(w, `{"choices":[{"finish_reason":"stop","message":{"content":"<next>run the tests</next>"}}]}`)
+	}))
+	defer server.Close()
+
+	for _, tc := range []struct {
+		name, models string
+		failures     int
+	}{
+		{"primary", `["custom:fast"]`, 0},
+		{"fallback", `["custom:slow","custom:fast"]`, 1},
+		{"api_error", `["custom:slow","custom:slow"]`, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := testutil.ScratchApp(t)
+			cfg := store.Configuration{
+				"model":     json.RawMessage(tc.models),
+				"providers": json.RawMessage(fmt.Sprintf(`{"custom":{"protocol":"chat","base_url":%q,"api_key":"test"}}`, server.URL)),
+			}
+			stop, err := RecordTurnEnd(a, store.Record{"sid": tc.name, "assistant": "Changes ready."}, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := Suggest(a, context.Background(), stop, cfg, nil, nil, DeliveryShadow, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			events, err := a.Events(0)
+			if err != nil || len(events) != 2 {
+				t.Fatalf("events=%v err=%v", events, err)
+			}
+			e := events[1]
+			if e["kind"] != "prediction" || e["filter_version"] != "r4" || e["stop_id"] != stop["stop_id"] {
+				t.Fatalf("prediction metadata: %v", e)
+			}
+			total := store.Number(e["total_ms"], -1)
+			// Bound only the time spent in failing calls, independent of host speed.
+			minFailed := float64(tc.failures * int(delay.Milliseconds()))
+			if tc.name == "api_error" {
+				if _, ok := e["ms"]; ok || e["filter"] != "api_error" || total < minFailed {
+					t.Fatalf("failed chain timing: %v", e)
+				}
+				return
+			}
+			ms := store.Number(e["ms"], -1)
+			if ms < 0 || total-ms < minFailed || e["filter"] != nil || len(store.List(e["fallback_from"])) != tc.failures {
+				t.Fatalf("successful chain timing: %v", e)
+			}
+		})
+	}
+}
+
 func TestNoModelClearsAndRecords(t *testing.T) {
 	t.Setenv("NEXT_PROMPT_MODEL", "")
 	t.Setenv("NP_SHADOW_MODEL", "")
@@ -247,6 +311,7 @@ func TestNoModelClearsAndRecords(t *testing.T) {
 	}
 	events, err := a.Events(0)
 	if err != nil || len(events) != 2 || events[1]["kind"] != "prediction" ||
+		events[1]["filter_version"] != "r4" || events[1]["total_ms"] != nil || events[1]["ms"] != nil ||
 		events[1]["filter"] != "no_model" || events[1]["stop_id"] != stop["stop_id"] ||
 		!reflect.DeepEqual(delivered, store.Record{"type": "clear", "session": "no-model", "reason": "no_model"}) {
 		t.Fatalf("events = %#v, message = %#v, error = %v", events, delivered, err)

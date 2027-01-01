@@ -231,6 +231,7 @@ func predictWithCacheAbort(parent context.Context, parts contextParts, cacheKey,
 		return store.Record{"text": nil, "filter": "no_model"}
 	}
 	var failures []string
+	chainStart := time.Now()
 	for i, model := range models {
 		if shouldAbort != nil && shouldAbort() {
 			return store.Record{"text": nil, "filter": "policy_suppressed"}
@@ -273,6 +274,7 @@ func predictWithCacheAbort(parent context.Context, parts contextParts, cacheKey,
 			raw = store.RunePrefix(result.Text, 400)
 		}
 		rec := store.Record{"text": text, "filter": store.Optional(reason), "ms": time.Since(start).Milliseconds(),
+			"total_ms": time.Since(chainStart).Milliseconds(),
 			"model_id": model, "model": store.StringOr(result.Model, model), "raw": raw,
 			"usage": result.Usage, "truncated": result.Truncated}
 		if len(failures) > 0 {
@@ -281,5 +283,6 @@ func predictWithCacheAbort(parent context.Context, parts contextParts, cacheKey,
 		return rec
 	}
 	return store.Record{"text": nil, "filter": "api_error", "model_id": models[0],
-		"error": store.RunePrefix(strings.Join(failures, "; "), 600)}
+		"total_ms": time.Since(chainStart).Milliseconds(),
+		"error":    store.RunePrefix(strings.Join(failures, "; "), 600)}
 }
