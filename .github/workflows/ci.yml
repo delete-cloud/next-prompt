@@ -114,6 +114,10 @@ jobs:
           node-version: '22'
 
       - name: Run full test suite (go vet, go test -race, black-box & standalone E2E)
+        env:
+          # The 8-core self-hosted M1 Air also runs daily UI/remote sessions;
+          # cap Go parallelism so go test -race leaves headroom on the machine.
+          GOMAXPROCS: '6'
         run: sh tests/run.sh
 
   test-windows:
